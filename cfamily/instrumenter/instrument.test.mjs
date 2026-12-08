@@ -79,6 +79,25 @@ test("C: arrays of numbers get the array probe; char arrays stay strings", () =>
 	);
 });
 
+test("C: an array of a type from a system header keeps the ordinary probe", () => {
+	// The stubbed headers leave these types unknown; clang recovers them as
+	// `int[2]` and `const int[2]` and marks the declarations invalid.
+	const source = `#include <pthread.h>
+#include <stddef.h>
+int main(void) {
+	static pthread_mutex_t locks[2] = {0};
+	const size_t sizes[2] = {1, 2};
+	int counts[2] = {3, 4};
+	return (int)sizes[0] + counts[0] + (&locks[0] == &locks[1]);
+}
+`;
+	const result = run(source, "c");
+	assert.match(result.generated, /"locks", locks\);/);
+	assert.match(result.generated, /"sizes", sizes\);/);
+	assert.ok(!/"(locks|sizes)", "/.test(result.generated), result.generated);
+	assert.match(result.generated, /"counts", "int\[2\]", counts\);/);
+});
+
 test("scalarArrayType takes flat arrays of numbers only", () => {
 	assert.equal(scalarArrayType("int[4]"), "int[4]");
 	assert.equal(scalarArrayType("const unsigned long[2]"), "const unsigned long[2]");

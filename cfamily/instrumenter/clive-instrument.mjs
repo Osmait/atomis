@@ -147,8 +147,13 @@ export function instrument(source, options) {
 		const id = probeId(uri, startByte, endByte, name);
 		const active =
 			!reason && (autoInspect || manualIds.includes(id));
+		// A type from a stubbed header is unknown to this pass: clang marks
+		// the declaration invalid and recovers its type as `int`, so a
+		// `pthread_mutex_t[2]` would look like an `int[2]`.
 		const arrayType =
-			lang === "c" ? scalarArrayType(varDecl.type?.qualType) : undefined;
+			lang === "c" && !varDecl.isInvalid
+				? scalarArrayType(varDecl.type?.qualType)
+				: undefined;
 		if (active)
 			insertions.push({
 				offset: statementEnd,
