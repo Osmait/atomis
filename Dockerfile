@@ -72,9 +72,12 @@ RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/
 
 # The LSP servers the editor speaks to. rust-analyzer rides the toolchain
 # (rustup proxies it through /usr/local/cargo/bin); the TS and Python ones
-# land in /usr/local/lib/node_modules beside npm.
+# land in /usr/local/lib/node_modules beside npm. The TS server brings no
+# TypeScript of its own: a session has no node_modules, so it falls back to
+# whatever `require('typescript')` finds from its install — a global one
+# beside it. 5.x, because TypeScript 7 ships no tsserver.js.
 RUN rustup component add rust-analyzer \
-    && npm install -g typescript-language-server@6.0.0 pyright@1.1.413
+    && npm install -g typescript-language-server@6.0.0 typescript@5.9.3 pyright@1.1.413
 
 # gopls for Go's editor features: the last release that builds with this
 # Go (0.17 needs 1.23).
@@ -89,6 +92,18 @@ RUN corepack prepare --activate && pnpm install --frozen-lockfile && pnpm build
 # as a symlink — which would arrive in the runtime image pointing at nothing.
 RUN cp -rL /src/node_modules/typescript /opt/typescript \
     && cp -rL /src/node_modules/typescript-ast /opt/typescript-ast
+
+# The same trap for the launchers npm puts in /usr/local/bin: each is a
+# relative symlink into lib/node_modules, and a symlink NAMED in a COPY is
+# dereferenced — it arrived as a plain copy of its script, whose relative
+# require() then looked beside /usr/local/bin and failed. pyright, the TS
+# language server and npm itself were all dead in the image. A directory
+# COPY keeps the links inside it as links, so stage them in one.
+RUN mkdir /opt/node-bin \
+    && cp -P /usr/local/bin/npm /usr/local/bin/npx \
+        /usr/local/bin/typescript-language-server \
+        /usr/local/bin/pyright /usr/local/bin/pyright-langserver \
+        /opt/node-bin/
 
 # ── run ──────────────────────────────────────────────────────────────────
 # Trixie, not bookworm: C and C++ sessions need clang 15+, and bookworm's
@@ -120,16 +135,11 @@ COPY --from=build /usr/local/bin/node /usr/local/bin/node
 COPY --from=build /usr/local/bin/zls /usr/local/bin/zls
 COPY --from=build /usr/local/bin/gopls /usr/local/bin/gopls
 COPY --from=build /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/
-# npm/npx and the global language servers live inside this tree; the bin
-# entries below are relative symlinks into it and survive the copy as links.
+# npm/npx and the global language servers live inside this tree; their
+# launchers are relative symlinks into it, copied as a directory so they
+# stay links (see /opt/node-bin in the build stage).
 COPY --from=build /usr/local/lib/node_modules /usr/local/lib/node_modules
-COPY --from=build \
-    /usr/local/bin/npm \
-    /usr/local/bin/npx \
-    /usr/local/bin/typescript-language-server \
-    /usr/local/bin/pyright \
-    /usr/local/bin/pyright-langserver \
-    /usr/local/bin/
+COPY --from=build /opt/node-bin/ /usr/local/bin/
 RUN ln -s /opt/zig/zig /usr/local/bin/zig \
     && ln -s /usr/local/go/bin/go /usr/local/bin/go \
     && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
