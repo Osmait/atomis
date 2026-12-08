@@ -272,6 +272,8 @@ impl LspRegistry {
             let proxy = self.proxies.lock().await.remove(&key);
             if let Some(proxy) = proxy {
                 proxy.close().await;
+                // Its pages were mapped, and so out of the cache's reach.
+                crate::page_cache::rearm();
             }
         }
     }

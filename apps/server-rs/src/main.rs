@@ -176,9 +176,11 @@ async fn main() {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 every.tick().await;
+                let mut any_stopped = false;
                 if let Some(idle) = lsp_idle {
                     let stopped = registry.lsp_registry.reap_idle(idle).await;
                     if stopped > 0 {
+                        any_stopped = true;
                         tracing::info!(stopped, "stopped idle language servers");
                     }
                 }
@@ -187,6 +189,7 @@ async fn main() {
                 )
                 .await;
                 if stopped > 0 {
+                    any_stopped = true;
                     tracing::info!(stopped, "stopped idle zig compile servers");
                 }
                 let stopped = languages::instrument_worker::reap_idle(
@@ -194,11 +197,15 @@ async fn main() {
                 )
                 .await;
                 if stopped > 0 {
+                    any_stopped = true;
                     tracing::info!(stopped, "stopped idle instrumenter workers");
                 }
                 // Last, so whatever the reapers just stopped is gone from
                 // the cache's way: a process alive keeps its mapped pages.
                 if let Some(idle) = cache_idle {
+                    if any_stopped {
+                        page_cache::rearm();
+                    }
                     page_cache::tick(idle, &cache_roots).await;
                 }
             }

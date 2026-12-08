@@ -40,6 +40,13 @@ pub fn touch() {
     PASSES.store(0, Ordering::Relaxed);
 }
 
+/// A process went away — a language server, a worker, a compile server:
+/// what it had mapped could not be dropped while it ran, and can now. The
+/// quiet spell goes on; its passes start over, so the next tick takes them.
+pub fn rearm() {
+    PASSES.store(0, Ordering::Relaxed);
+}
+
 /// `ATOMIS_RELEASE_CACHE_SECS`: quiet seconds before the cache is released.
 /// Unset, empty, `0` or `off` keeps the cache.
 pub fn idle_from_env() -> Option<Duration> {
@@ -118,7 +125,10 @@ pub async fn tick(idle: Duration, roots: &[PathBuf]) {
     let roots = roots.to_vec();
     let before = crate::metrics::cgroup_memory();
     let started = std::time::Instant::now();
-    let Ok(files) = tokio::task::spawn_blocking(move || release(&roots)).await else {
+    // A run starting mid-walk stops it: the compiler it is about to read
+    // should not be dropped from under it.
+    let quiet_still = move || LAST_ACTIVITY_MS.load(Ordering::Relaxed) == last;
+    let Ok(files) = tokio::task::spawn_blocking(move || release(&roots, &quiet_still)).await else {
         return;
     };
     // Activity that arrived during the walk starts a new quiet spell: the
@@ -140,11 +150,15 @@ pub async fn tick(idle: Duration, roots: &[PathBuf]) {
 }
 
 /// Walks every root and advises the kernel to drop each regular file's
-/// cached pages. Returns how many files it reached.
-pub fn release(roots: &[PathBuf]) -> usize {
+/// cached pages, for as long as `go_on` says so. Returns how many files it
+/// reached.
+pub fn release(roots: &[PathBuf], go_on: &dyn Fn() -> bool) -> usize {
     let mut files = 0;
     let mut stack: Vec<PathBuf> = roots.to_vec();
     while let Some(path) = stack.pop() {
+        if !go_on() {
+            break;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -224,7 +238,9 @@ mod tests {
         // A FIFO would block a plain open; it must be passed over.
         let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
         unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
-        assert_eq!(release(std::slice::from_ref(&dir)), 2);
+        assert_eq!(release(std::slice::from_ref(&dir), &|| true), 2);
+        // Activity mid-walk stops it before the next entry.
+        assert_eq!(release(std::slice::from_ref(&dir), &|| false), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -276,13 +276,19 @@ describe("useRuntimeSocket", () => {
 		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
 		act(() => {
 			hide(false);
+			rendered.result.current.sendRuntime({ type: "input.update", text: "42" });
 			rendered.result.current.sendRuntime({ type: "run.request", version: 2 });
 		});
 		expect(FakeWebSocket.instances).toHaveLength(2);
 		act(() => socket()?.opens());
-		const kinds = parsed(socket()).map((message) => message.type);
-		expect(kinds).toContain("document.update");
-		expect(kinds.at(-1)).toBe("run.request");
+		const sent = parsed(socket()) as (SentMessage & { text?: string })[];
+		const kinds = sent.map((message) => message.type);
+		expect(kinds.slice(-2)).toEqual(["input.update", "run.request"]);
+		expect(sent.at(-2)?.text).toBe("42");
+		// The run is of the version the reattach pushed, or the server refuses it.
+		const pushed = sent.findLast((message) => message.type === "document.update");
+		expect(pushed?.version).toBeGreaterThan(2);
+		expect(sent.at(-1)?.version).toBe(pushed?.version);
 	});
 
 	test("a run in flight holds an idle tab open", async () => {

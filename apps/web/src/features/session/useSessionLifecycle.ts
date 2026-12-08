@@ -1,5 +1,5 @@
 import { useCallback, useRef } from "react";
-import type { CreateSessionResponse, Language } from "@atomis/protocol";
+import { MAX_INPUT_BYTES, type CreateSessionResponse, type Language } from "@atomis/protocol";
 
 import { apiFetch } from "../../shared/api/client.js";
 import { WEB_LANGUAGE_PACKS } from "../editor/languagePacks.js";
@@ -53,7 +53,18 @@ interface SessionLifecycleOptions {
 	closeRuntime: () => void;
 	resetRuntime: () => void;
 	closePicker: () => void;
+	/**
+	 * A scratch session's state that lives only on the server: its Input
+	 * and its dependencies. Recovery carries them into the new session —
+	 * an idle tab lets its socket go, the server drops the session after
+	 * the reconnect grace, and the files alone would come back without
+	 * the Input typed or the packages added since it was created.
+	 */
+	scratchStateRef?: React.RefObject<{ input: string; dependencies: string[] }>;
 }
+
+/** protocol.rs MAX_SESSION_DEPENDENCIES: more and the request is refused. */
+const MAX_SESSION_DEPENDENCIES = 16;
 
 /**
  * Opening a session, and swapping the one underneath the window.
@@ -85,6 +96,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 		closeRuntime,
 		resetRuntime,
 		closePicker,
+		scratchStateRef,
 	} = options;
 
 	/**
@@ -197,9 +209,21 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 					if (!response.ok) throw new Error(`Could not preserve recovery workspace (${response.status})`);
 					workspace = ((await response.json()) as { workspace: { id: string } }).workspace.id;
 				}
+				// A workspace keeps its own Input and manifest; a scratch
+				// session's go with it, so they travel in the request.
+				const scratch = workspace ? undefined : scratchStateRef?.current;
+				const input = scratch?.input && new TextEncoder().encode(scratch.input).length <= MAX_INPUT_BYTES
+					? scratch.input
+					: undefined;
+				const dependencies = scratch?.dependencies.slice(0, MAX_SESSION_DEPENDENCIES) ?? [];
 				const response = await apiFetch("/api/sessions", {
 					method: "POST", headers: { "content-type": "application/json" },
-					body: JSON.stringify({ language: previous.language, ...(workspace ? { workspace } : { files }) }),
+					body: JSON.stringify({
+						language: previous.language,
+						...(workspace
+							? { workspace }
+							: { files, ...(input ? { input } : {}), ...(dependencies.length ? { dependencies } : {}) }),
+					}),
 				});
 				if (!response.ok) throw new Error(`Session recovery failed (${response.status})`);
 				const created = (await response.json()) as CreateSessionResponse;
@@ -218,7 +242,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 		};
 		recoveryRef.current = attempt().finally(() => { recoveryRef.current = undefined; });
 		return recoveryRef.current;
-	}, [adoptSession, closeRuntime, filesRef, lspClientsRef, resetRuntime, sessionRef, setCapabilities, setPeek, setStatus, setSwitching]);
+	}, [adoptSession, closeRuntime, filesRef, lspClientsRef, resetRuntime, scratchStateRef, sessionRef, setCapabilities, setPeek, setStatus, setSwitching]);
 
 	/** Tears down what is bound to the current session before the next. */
 	const leaveSession = useCallback(

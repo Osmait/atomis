@@ -7,7 +7,7 @@ import type { Settings } from "../../shared/stores/settings.js";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear(); });
 
-function mount(persistent = false) {
+function mount(persistent = false, scratch?: { input: string; dependencies: string[] }) {
   const old = { sessionId: "old", language: "py", documentUri: "file:///old/main.py", initialSource: "original",
     ...(persistent ? {workspace: {id: "original-workspace", name: "My work"}} : {}),
   } as CreateSessionResponse;
@@ -22,6 +22,7 @@ function mount(persistent = false) {
     lspClientsRef:{current:{}}, setProjectFiles: vi.fn(), setSettings: vi.fn(),setStartupError:vi.fn(),
     onSwitchFailed:vi.fn(),setSwitching:vi.fn(),setCapabilities:vi.fn(),setStatus:vi.fn(),setPeek:vi.fn(),
     resetToEntry:vi.fn(),closeRuntime:vi.fn(),resetRuntime:vi.fn(),closePicker:vi.fn(),
+    ...(scratch ? { scratchStateRef: { current: scratch } } : {}),
   };
   const rendered=renderHook(()=>useSessionLifecycle(options));
   return {rendered, options, old};
@@ -67,4 +68,25 @@ test("a failed recovery preserves the local files and old session for retry",asy
   expect(options.setProjectFiles).not.toHaveBeenCalled();
   expect(options.closeRuntime).not.toHaveBeenCalled();
   expect(options.setSwitching).toHaveBeenLastCalledWith(false);
+});
+
+test("scratch recovery carries the Input and the dependencies the session had", async()=>{
+  const deps = Array.from({length: 20}, (_, i) => `pkg${i}`);
+  const {rendered, options}=mount(false, {input: "3 4\n", dependencies: ["requests", ...deps]});
+  const created={sessionId:"new",language:"py",files:options.filesRef.current,initialSource:"local edits",documentUri:"file:///new/main.py"};
+  const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
+  await act(()=>rendered.result.current.recoverSession(false));
+  const body=JSON.parse(fetch.mock.calls[0]?.[1].body ?? "{}");
+  expect(body.input).toBe("3 4\n");
+  // The server refuses more than 16, and the whole request with them.
+  expect(body.dependencies).toHaveLength(16);
+  expect(body.dependencies[0]).toBe("requests");
+});
+
+test("a persistent workspace keeps its own Input and manifest", async()=>{
+  const {rendered, options}=mount(true, {input: "typed", dependencies: ["requests"]});
+  const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve({sessionId:"new",language:"py",files:options.filesRef.current})});
+  vi.stubGlobal("fetch",fetch);
+  await act(()=>rendered.result.current.recoverSession(false));
+  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace"});
 });

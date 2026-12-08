@@ -68,6 +68,7 @@ const QUEUE_LIMIT = 256;
 
 interface QueuedMessage {
 	type?: string;
+	text?: string;
 	path?: string;
 	source?: string;
 	newPath?: string;
@@ -136,9 +137,9 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const pausedRef = useRef(false);
 	/** Between an idle tab waking and its socket opening. */
 	const wakingRef = useRef(false);
-	/** A run or cancel asked for while an idle tab wakes — the click that
-	 * woke it — sent once the socket is open. */
-	const afterOpenRef = useRef<QueuedMessage | undefined>(undefined);
+	/** What an idle tab is asked for while it wakes — the latest Input,
+	 * then the run or cancel of the click that woke it — sent once open. */
+	const afterOpenRef = useRef<{ input?: QueuedMessage; run?: QueuedMessage }>({});
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -179,12 +180,16 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			}
 			// Only while an idle tab wakes, which is seconds: a run asked for
 			// during a real outage is a moment that has passed.
-			if (
-				(typed.type === "run.request" || typed.type === "run.cancel") &&
-				(pausedRef.current || wakingRef.current)
-			) {
-				afterOpenRef.current = typed;
-				return;
+			if (pausedRef.current || wakingRef.current) {
+				// Input is state, not a moment: the run after it must read it.
+				if (typed.type === "input.update") {
+					afterOpenRef.current.input = typed;
+					return;
+				}
+				if (typed.type === "run.request" || typed.type === "run.cancel") {
+					afterOpenRef.current.run = typed;
+					return;
+				}
 			}
 			// Away (screen lock, restart mid-flight): edits and file
 			// operations queue and replay on reattach, in order, with the
@@ -235,7 +240,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			pendingRef.current = [];
 			for (const queued of pending) socket.send(JSON.stringify(queued));
 			const afterOpen = afterOpenRef.current;
-			afterOpenRef.current = undefined;
+			afterOpenRef.current = {};
 			wakingRef.current = false;
 			const entryQueued = pending.some(
 				(queued) =>
@@ -266,7 +271,13 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						: { baseRevision: revisionRef.current }),
 				});
 			}
-			if (afterOpen) socket.send(JSON.stringify(afterOpen));
+			if (afterOpen.input) socket.send(JSON.stringify(afterOpen.input));
+			// The push above may have moved the version past the one the run
+			// was asked at, and the server refuses a run of a stale version.
+			if (afterOpen.run)
+				socket.send(JSON.stringify(afterOpen.run.type === "run.request"
+					? { ...afterOpen.run, version: versionRef.current }
+					: afterOpen.run));
 		});
 		socket.addEventListener("message", (message) => {
 			if (disposed || runtimeRef.current !== socket) return;
@@ -424,7 +435,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	useEffect(() => {
 		pausedRef.current = false;
 		wakingRef.current = false;
-		afterOpenRef.current = undefined;
+		afterOpenRef.current = {};
 		setPaused(false);
 	}, [session]);
 

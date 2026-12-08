@@ -435,6 +435,9 @@ export function App(): React.JSX.Element {
 		mode: stdinMode,
 		setMode: setStdinMode,
 	} = useRunInput(session, sendRuntime);
+	// What a recovered scratch session must not lose: read at recovery time.
+	const scratchStateRef = useRef({ input: "", dependencies: [] as string[] });
+	scratchStateRef.current = { input, dependencies: runtime.deps.map((dependency) => dependency.name) };
 	/** The interactive run whose input was ended with EOF: no more to type. */
 	const [stdinClosedRun, setStdinClosedRun] = useState<string>();
 	// Open while the run the server opened stdin for is the one running —
@@ -616,6 +619,7 @@ export function App(): React.JSX.Element {
 		setSwitching,
 		settingsRef,
 		versionRef,
+		scratchStateRef,
 	});
 	recoverSessionRef.current = recoverSession;
 
