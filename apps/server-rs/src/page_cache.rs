@@ -27,7 +27,15 @@ use std::time::Duration;
 /// When anything last used a toolchain or editor, in Unix milliseconds.
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 /// Passes made since that activity: none, the first, both.
-static PASSES: AtomicU8 = AtomicU8::new(0);
+///
+/// A server starts with both done: nothing has been read into the cache
+/// yet, and walking the trees anyway only fills the kernel's dentry and
+/// inode caches, which the container is billed for too. Measured on
+/// Railway, where every wake from sleep is a fresh start: a boot-time
+/// pass took 2.2 s and raised the cgroup from 13 to 70 MB.
+static PASSES: AtomicU8 = AtomicU8::new(DONE);
+/// Both passes made: nothing more until the next activity.
+const DONE: u8 = 2;
 /// Bumped by every touch and rearm: a walk that finishes after one of them
 /// must not count its pass against the reset it did not see.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -127,7 +135,7 @@ fn pass_due(quiet: Duration, idle: Duration, passes: u8, runs_in_flight: i64) ->
     match passes {
         0 => quiet >= idle,
         1 => quiet >= idle + SECOND_PASS_AFTER,
-        _ => false,
+        DONE.. => false,
     }
 }
 
@@ -235,6 +243,13 @@ mod tests {
         assert!(pass_due(at(180), idle, 1, 0));
         assert!(!pass_due(at(9999), idle, 2, 0));
         assert!(!pass_due(at(9999), idle, 0, 1));
+    }
+
+    #[test]
+    fn a_fresh_server_has_nothing_to_release() {
+        // At start the clock says "quiet since 1970"; the passes say done.
+        let since_epoch = Duration::from_millis(crate::util::now_ms());
+        assert!(!pass_due(since_epoch, Duration::from_secs(120), DONE, 0));
     }
 
     #[test]
