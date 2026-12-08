@@ -77,6 +77,17 @@ What dominates the bill, from the measurements:
   the number, and it stays until the service sleeps;
   `ATOMIS_RELEASE_CACHE_SECS` gives it back once the server goes quiet.
 
+### Sleeping
+
+Serverless sleeps the service after roughly ten minutes without outbound
+packets, and wakes it in about 1.5 s on the next request. An open websocket
+keeps it awake — the proxy's keepalives count as traffic — so a tab left
+open would bill all day. The web client closes its runtime socket, and with
+it the language servers, once its tab has been hidden for 5 minutes or
+untouched for 30 (never during a run), and reconnects on the first key,
+click or return to the tab; a session the server dropped while asleep is
+recovered as after any restart.
+
 ## Monitoring
 
 Railway's service metrics show CPU, memory and network from outside. The

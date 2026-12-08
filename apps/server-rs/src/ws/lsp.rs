@@ -348,6 +348,7 @@ impl LspProxy {
             }
         }
         let proxy = Arc::clone(self);
+        let own_sink = Arc::clone(&sink);
         let pump = tokio::spawn(async move {
             while let Some(Ok(message)) = stream.next().await {
                 match message {
@@ -375,6 +376,17 @@ impl LspProxy {
                     _ => {}
                 }
             }
+            // The editor has gone. Answer its close and let the connection
+            // go: holding the sink kept the TCP connection open until the
+            // session itself expired, and on a host that sleeps idle
+            // services an open connection is traffic. The language server
+            // stays for a reconnect, which brings a socket of its own.
+            let mut state = proxy.state.lock().await;
+            if state.socket.as_ref().is_some_and(|current| Arc::ptr_eq(current, &own_sink)) {
+                state.socket = None;
+            }
+            drop(state);
+            let _ = own_sink.lock().await.close().await;
         });
         // Socket and pump swap together under one lock: a reconnect replaces
         // both, and the previous socket's pump stops writing into the shared

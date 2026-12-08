@@ -6,8 +6,13 @@
 // the editor no longer showed.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import type { CreateSessionResponse } from "@atomis/protocol";
-import { useRuntimeSocket } from "./useRuntimeSocket.js";
+import type { CreateSessionResponse, Language } from "@atomis/protocol";
+import {
+	HIDDEN_PAUSE_MS,
+	INACTIVE_PAUSE_MS,
+	shouldPauseForIdle,
+	useRuntimeSocket,
+} from "./useRuntimeSocket.js";
 
 interface SentMessage {
 	type?: string;
@@ -54,7 +59,13 @@ class FakeWebSocket {
 
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>) {
+interface MountExtras {
+	busyRef?: { current: boolean };
+	onIdlePause?: (languages: Language[]) => void;
+	lspClientsRef?: { current: Record<string, { dispose: () => void }> };
+}
+
+function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: MountExtras = {}) {
 	vi.stubGlobal("WebSocket", FakeWebSocket as never);
 	FakeWebSocket.instances = [];
 	const session = {
@@ -72,9 +83,11 @@ function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>) {
 			entryRef: { current: "main.zig" },
 			versionRef: { current: 1 },
 			revisionRef,
-			lspClientsRef: { current: {} },
+			lspClientsRef: (extras.lspClientsRef ?? { current: {} }) as never,
 			setStatus: () => {},
 			...(onSessionExpired ? { onSessionExpired } : {}),
+			...(extras.busyRef ? { busyRef: extras.busyRef } : {}),
+			...(extras.onIdlePause ? { onIdlePause: extras.onIdlePause } : {}),
 	};
 	const rendered = renderHook(() => useRuntimeSocket(options));
 	return { rendered, revisionRef, socket: () => FakeWebSocket.instances.at(-1) };
@@ -234,4 +247,77 @@ describe("useRuntimeSocket", () => {
 		});
 		expect(socket()?.sent.length).toBe(before);
 	});
+
+	test("a tab hidden for a while lets go of its socket, without a retry", async () => {
+		vi.useFakeTimers();
+		const dispose = vi.fn();
+		const onIdlePause = vi.fn();
+		const lspClientsRef = { current: { py: { dispose } } };
+		const { socket } = mount(undefined, { onIdlePause, lspClientsRef });
+		act(() => socket()?.opens());
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
+		expect(socket()?.readyState).toBe(3);
+		expect(dispose).toHaveBeenCalled();
+		expect(onIdlePause).toHaveBeenCalledWith(["py"]);
+		expect(lspClientsRef.current).toEqual({});
+		// Its close is not a crash: no reconnect, however long it waits.
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		hide(false);
+	});
+
+	test("coming back reattaches, pushes the screen and sends the run that woke it", async () => {
+		vi.useFakeTimers();
+		const { rendered, socket } = mount();
+		act(() => socket()?.opens());
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
+		act(() => {
+			hide(false);
+			rendered.result.current.sendRuntime({ type: "run.request", version: 2 });
+		});
+		expect(FakeWebSocket.instances).toHaveLength(2);
+		act(() => socket()?.opens());
+		const kinds = parsed(socket()).map((message) => message.type);
+		expect(kinds).toContain("document.update");
+		expect(kinds.at(-1)).toBe("run.request");
+	});
+
+	test("a run in flight holds an idle tab open", async () => {
+		vi.useFakeTimers();
+		const busyRef = { current: true };
+		const { socket } = mount(undefined, { busyRef });
+		act(() => socket()?.opens());
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 60_000));
+		expect(socket()?.readyState).toBe(1);
+		busyRef.current = false;
+		await act(() => vi.advanceTimersByTimeAsync(30_000));
+		expect(socket()?.readyState).toBe(3);
+		hide(false);
+	});
 });
+
+describe("shouldPauseForIdle", () => {
+	const base = { now: 10_000_000, hiddenSince: undefined, lastInput: 10_000_000, busy: false };
+	test("hidden long enough pauses; hidden briefly does not", () => {
+		expect(shouldPauseForIdle({ ...base, hiddenSince: base.now - HIDDEN_PAUSE_MS })).toBe(true);
+		expect(shouldPauseForIdle({ ...base, hiddenSince: base.now - HIDDEN_PAUSE_MS + 1 })).toBe(false);
+	});
+	test("visible but untouched for long pauses", () => {
+		expect(shouldPauseForIdle({ ...base, lastInput: base.now - INACTIVE_PAUSE_MS })).toBe(true);
+		expect(shouldPauseForIdle({ ...base, lastInput: base.now - INACTIVE_PAUSE_MS + 1 })).toBe(false);
+	});
+	test("never while busy", () => {
+		expect(shouldPauseForIdle({ ...base, busy: true, hiddenSince: 0, lastInput: 0 })).toBe(false);
+	});
+});
+
+/** Flips the page's visibility the way a browser does: state, then event. */
+function hide(hidden: boolean): void {
+	Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (hidden ? "hidden" : "visible") });
+	document.dispatchEvent(new Event("visibilitychange"));
+}
+

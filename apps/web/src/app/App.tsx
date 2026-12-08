@@ -299,6 +299,9 @@ export function App(): React.JSX.Element {
 	);
 
 	const recoverSessionRef = useRef<(unsaved: boolean) => Promise<void>>(async () => {});
+	// Read by the idle watch at its own pace, so a ref rather than a dep.
+	const runBusyRef = useRef(false);
+	runBusyRef.current = isBusy(runState);
 	const { sendRuntime, closeRuntime } = useRuntimeSocket({
 		session,
 		handleRuntimeEvent,
@@ -311,6 +314,12 @@ export function App(): React.JSX.Element {
 		lspClientsRef,
 		setStatus,
 		onSessionExpired: useCallback((unsaved: boolean) => recoverSessionRef.current(unsaved), []),
+		busyRef: runBusyRef,
+		// The language servers an idle tab let go of come back with the
+		// next edit, the same way as those the server stopped for idleness.
+		onIdlePause: useCallback((languages: Language[]) => {
+			for (const language of languages) lspPausedRef.current.add(language);
+		}, []),
 	});
 
 	const ensureLspClient = useCallback(

@@ -14,6 +14,44 @@ import type { Settings } from "../../shared/stores/settings.js";
 const MAX_RETRY_MS = 10_000;
 
 /**
+ * An open socket keeps a hosted server awake: Railway (and hosts like it)
+ * sleep a service only after minutes without a packet, and the proxy's
+ * keepalives on a live websocket are packets. Measured there, a tab left
+ * open never let the service sleep, billing whatever memory the last
+ * session had pulled in — ~0.9 GB after some C — around the clock. So a
+ * tab that nobody is looking at lets go: hidden this long, or visible but
+ * untouched this long, and the socket closes until someone comes back.
+ */
+export const HIDDEN_PAUSE_MS = 5 * 60_000;
+export const INACTIVE_PAUSE_MS = 30 * 60_000;
+/** How often the tab asks itself whether it is idle. */
+const IDLE_CHECK_MS = 30_000;
+
+/**
+ * Whether an idle tab should let its socket go. A run in flight holds it —
+ * an interactive program or a server in "Run as a server" mode can sit
+ * quietly for a long time and still be the thing the person is using.
+ */
+export function shouldPauseForIdle({
+	now,
+	hiddenSince,
+	lastInput,
+	busy,
+}: {
+	now: number;
+	hiddenSince: number | undefined;
+	lastInput: number;
+	busy: boolean;
+}): boolean {
+	if (busy) return false;
+	if (hiddenSince !== undefined && now - hiddenSince >= HIDDEN_PAUSE_MS) return true;
+	return now - lastInput >= INACTIVE_PAUSE_MS;
+}
+
+/** What counts as someone being there. */
+const PRESENCE_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart", "focus"] as const;
+
+/**
  * Messages worth keeping while the socket is away. Edits and file
  * operations are the user's work: dropped, the server compiles stale code
  * after a reconnect and a file created offline "does not exist". Runs and
@@ -52,6 +90,11 @@ interface RuntimeSocketOptions {
 	lspClientsRef: React.RefObject<Partial<Record<Language, LspClient>>>;
 	setStatus: (status: string) => void;
 	onSessionExpired?: (unsaved: boolean) => Promise<void>;
+	/** True while a run is in flight: an idle tab does not let go then. */
+	busyRef?: React.RefObject<boolean>;
+	/** Told which language clients the idle pause closed, so the next edit
+	 * in each restarts its server, as after the server's own idle stop. */
+	onIdlePause?: (languages: Language[]) => void;
 }
 
 /**
@@ -76,6 +119,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		lspClientsRef,
 		setStatus,
 		onSessionExpired,
+		busyRef,
+		onIdlePause,
 	} = options;
 	const runtimeRef = useRef<WebSocket | undefined>(undefined);
 	const [reconnect, setReconnect] = useState(0);
@@ -86,6 +131,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
 	);
+	/** Closed for idleness; reopens at the first sign of someone. */
+	const [paused, setPaused] = useState(false);
+	const pausedRef = useRef(false);
+	/** Between an idle tab waking and its socket opening. */
+	const wakingRef = useRef(false);
+	/** A run or cancel asked for while an idle tab wakes — the click that
+	 * woke it — sent once the socket is open. */
+	const afterOpenRef = useRef<QueuedMessage | undefined>(undefined);
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -124,6 +177,15 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				socket.send(JSON.stringify(typed));
 				return;
 			}
+			// Only while an idle tab wakes, which is seconds: a run asked for
+			// during a real outage is a moment that has passed.
+			if (
+				(typed.type === "run.request" || typed.type === "run.cancel") &&
+				(pausedRef.current || wakingRef.current)
+			) {
+				afterOpenRef.current = typed;
+				return;
+			}
 			// Away (screen lock, restart mid-flight): edits and file
 			// operations queue and replay on reattach, in order, with the
 			// versions and base revisions they were built with — a stale
@@ -153,7 +215,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	);
 
 	useEffect(() => {
-		if (!session) return;
+		if (!session || paused) return;
 		const socket = new WebSocket(websocketUrl("/ws/runtime", session));
 		let disposed = false;
 		runtimeRef.current = socket;
@@ -172,6 +234,9 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			const pending = pendingRef.current;
 			pendingRef.current = [];
 			for (const queued of pending) socket.send(JSON.stringify(queued));
+			const afterOpen = afterOpenRef.current;
+			afterOpenRef.current = undefined;
+			wakingRef.current = false;
 			const entryQueued = pending.some(
 				(queued) =>
 					queued.type === "document.update" &&
@@ -201,6 +266,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						: { baseRevision: revisionRef.current }),
 				});
 			}
+			if (afterOpen) socket.send(JSON.stringify(afterOpen));
 		});
 		socket.addEventListener("message", (message) => {
 			if (disposed || runtimeRef.current !== socket) return;
@@ -281,6 +347,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		lspClientsRef,
 		reconnect,
 		onSessionExpired,
+		paused,
 		revisionRef,
 		sendRuntime,
 		session,
@@ -289,6 +356,77 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		serveRef,
 		versionRef,
 	]);
+
+	// The idle watch: hidden for a while, or untouched for longer, closes
+	// the socket; the first sign of someone reopens it. A reopen goes
+	// through the ordinary reattach — queued edits replay, and a session the
+	// server dropped while asleep surfaces as a 404 and is recovered.
+	useEffect(() => {
+		if (!session) return;
+		let hiddenSince = document.visibilityState === "hidden" ? Date.now() : undefined;
+		let lastInput = Date.now();
+		const resume = (): void => {
+			if (!pausedRef.current) return;
+			pausedRef.current = false;
+			wakingRef.current = true;
+			// Counted as a reattach: the open handler pushes what is on screen.
+			retryRef.current = Math.max(retryRef.current, 1);
+			setPaused(false);
+		};
+		const pause = (): void => {
+			const socket = runtimeRef.current;
+			pausedRef.current = true;
+			setPaused(true);
+			// Disowned first, as in closeRuntime: its close must not be
+			// taken for a crash and scheduled for a retry.
+			runtimeRef.current = undefined;
+			if (retryTimerRef.current !== undefined) {
+				clearTimeout(retryTimerRef.current);
+				retryTimerRef.current = undefined;
+			}
+			socket?.close();
+			const languages = Object.keys(lspClientsRef.current) as Language[];
+			for (const client of Object.values(lspClientsRef.current)) client?.dispose();
+			lspClientsRef.current = {};
+			onIdlePause?.(languages);
+			setStatus("Disconnected while idle — reconnects when you come back");
+		};
+		const present = (): void => {
+			lastInput = Date.now();
+			resume();
+		};
+		const visibility = (): void => {
+			if (document.visibilityState === "hidden") {
+				hiddenSince ??= Date.now();
+				return;
+			}
+			hiddenSince = undefined;
+			present();
+		};
+		const check = (): void => {
+			if (pausedRef.current) return;
+			if (shouldPauseForIdle({ now: Date.now(), hiddenSince, lastInput, busy: busyRef?.current ?? false }))
+				pause();
+		};
+		const timer = setInterval(check, IDLE_CHECK_MS);
+		document.addEventListener("visibilitychange", visibility);
+		for (const name of PRESENCE_EVENTS)
+			window.addEventListener(name, present, { capture: true, passive: true });
+		return () => {
+			clearInterval(timer);
+			document.removeEventListener("visibilitychange", visibility);
+			for (const name of PRESENCE_EVENTS)
+				window.removeEventListener(name, present, { capture: true });
+		};
+	}, [busyRef, lspClientsRef, onIdlePause, session, setStatus]);
+
+	// A different session starts awake.
+	useEffect(() => {
+		pausedRef.current = false;
+		wakingRef.current = false;
+		afterOpenRef.current = undefined;
+		setPaused(false);
+	}, [session]);
 
 	/**
 	 * Drops the current connection. Used when the session underneath is
