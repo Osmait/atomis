@@ -159,6 +159,14 @@ pub fn release(roots: &[PathBuf]) -> usize {
     files
 }
 
+/// Linux only: macOS has no `posix_fadvise`, and there the desktop app is
+/// the only build — nobody bills its cache.
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn advise_dontneed(path: &Path) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(file) = std::fs::OpenOptions::new()
@@ -205,6 +213,7 @@ mod tests {
         assert_eq!(roots, vec![PathBuf::from("/data"), PathBuf::from("/usr")]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn release_reaches_regular_files_and_skips_links() {
         let dir = std::env::temp_dir().join(format!("atomis-page-cache-{}", std::process::id()));
