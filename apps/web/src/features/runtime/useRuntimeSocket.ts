@@ -138,8 +138,9 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	/** Between an idle tab waking and its socket opening. */
 	const wakingRef = useRef(false);
 	/** What an idle tab is asked for while it wakes — the latest Input,
-	 * then the run or cancel of the click that woke it — sent once open. */
-	const afterOpenRef = useRef<{ input?: QueuedMessage; run?: QueuedMessage }>({});
+	 * installs and removals, then the run or cancel of the click that woke
+	 * it — sent once open. */
+	const afterOpenRef = useRef<{ input?: QueuedMessage; deps?: QueuedMessage[]; run?: QueuedMessage }>({});
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -184,6 +185,11 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				// Input is state, not a moment: the run after it must read it.
 				if (typed.type === "input.update") {
 					afterOpenRef.current.input = typed;
+					return;
+				}
+				// The panel already cleared the name it was typed into.
+				if (typed.type === "deps.add" || typed.type === "deps.remove") {
+					(afterOpenRef.current.deps ??= []).push(typed);
 					return;
 				}
 				if (typed.type === "run.request" || typed.type === "run.cancel") {
@@ -272,6 +278,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				});
 			}
 			if (afterOpen.input) socket.send(JSON.stringify(afterOpen.input));
+			for (const action of afterOpen.deps ?? []) socket.send(JSON.stringify(action));
 			// The push above may have moved the version past the one the run
 			// was asked at, and the server refuses a run of a stale version.
 			if (afterOpen.run)

@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import type { CreateSessionResponse, Language } from "@atomis/protocol";
-import { useSessionLifecycle } from "./useSessionLifecycle.js";
+import type { CreateSessionResponse, Dependency, Language } from "@atomis/protocol";
+import { recoveryDependencies, useSessionLifecycle } from "./useSessionLifecycle.js";
 import type { Settings } from "../../shared/stores/settings.js";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear(); });
 
-function mount(persistent = false, scratch?: { input: string; dependencies: string[] }) {
+function mount(persistent = false, scratch?: { input: string; dependencies: Dependency[] }) {
   const old = { sessionId: "old", language: "py", documentUri: "file:///old/main.py", initialSource: "original",
     ...(persistent ? {workspace: {id: "original-workspace", name: "My work"}} : {}),
   } as CreateSessionResponse;
@@ -71,8 +71,8 @@ test("a failed recovery preserves the local files and old session for retry",asy
 });
 
 test("scratch recovery carries the Input and the dependencies the session had", async()=>{
-  const deps = Array.from({length: 20}, (_, i) => `pkg${i}`);
-  const {rendered, options}=mount(false, {input: "3 4\n", dependencies: ["requests", ...deps]});
+  const deps = Array.from({length: 20}, (_, i) => ({name: `pkg${i}`, version: ""}));
+  const {rendered, options}=mount(false, {input: "3 4\n", dependencies: [{name: "requests", version: "==2.32.5"}, ...deps]});
   const created={sessionId:"new",language:"py",files:options.filesRef.current,initialSource:"local edits",documentUri:"file:///new/main.py"};
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
   await act(()=>rendered.result.current.recoverSession(false));
@@ -80,11 +80,25 @@ test("scratch recovery carries the Input and the dependencies the session had", 
   expect(body.input).toBe("3 4\n");
   // The server refuses more than 16, and the whole request with them.
   expect(body.dependencies).toHaveLength(16);
-  expect(body.dependencies[0]).toBe("requests");
+  expect(body.dependencies[0]).toBe("requests==2.32.5");
+});
+
+test("recovered dependencies keep their versions and never fail the request", ()=>{
+  expect(recoveryDependencies("go", [{name: "github.com/google/uuid", version: "v1.3.0"}]))
+    .toEqual(["github.com/google/uuid@v1.3.0"]);
+  expect(recoveryDependencies("ts", [{name: "@types/node", version: "^22.0.0"}, {name: "zod", version: ""}]))
+    .toEqual(["@types/node@^22.0.0", "zod"]);
+  expect(recoveryDependencies("rust", [{name: "serde", version: "1.0"}])).toEqual(["serde@1.0"]);
+  // A range the add command cannot take keeps the package; a marker the
+  // catalog left in the name is dropped instead of refusing the recovery.
+  expect(recoveryDependencies("py", [{name: "requests", version: ">=2.32.5"}, {name: "colorama;", version: ""}]))
+    .toEqual(["requests"]);
+  expect(recoveryDependencies("zig", [{name: "https://example.com/x.tar.gz", version: "0.1.0"}]))
+    .toEqual(["https://example.com/x.tar.gz"]);
 });
 
 test("a persistent workspace keeps its own Input and manifest", async()=>{
-  const {rendered, options}=mount(true, {input: "typed", dependencies: ["requests"]});
+  const {rendered, options}=mount(true, {input: "typed", dependencies: [{name: "requests", version: ""}]});
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve({sessionId:"new",language:"py",files:options.filesRef.current})});
   vi.stubGlobal("fetch",fetch);
   await act(()=>rendered.result.current.recoverSession(false));

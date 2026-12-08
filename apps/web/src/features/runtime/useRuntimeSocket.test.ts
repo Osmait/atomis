@@ -277,14 +277,15 @@ describe("useRuntimeSocket", () => {
 		act(() => {
 			hide(false);
 			rendered.result.current.sendRuntime({ type: "input.update", text: "42" });
+			rendered.result.current.sendRuntime({ type: "deps.add", name: "requests" });
 			rendered.result.current.sendRuntime({ type: "run.request", version: 2 });
 		});
 		expect(FakeWebSocket.instances).toHaveLength(2);
 		act(() => socket()?.opens());
 		const sent = parsed(socket()) as (SentMessage & { text?: string })[];
 		const kinds = sent.map((message) => message.type);
-		expect(kinds.slice(-2)).toEqual(["input.update", "run.request"]);
-		expect(sent.at(-2)?.text).toBe("42");
+		expect(kinds.slice(-3)).toEqual(["input.update", "deps.add", "run.request"]);
+		expect(sent.at(-3)?.text).toBe("42");
 		// The run is of the version the reattach pushed, or the server refuses it.
 		const pushed = sent.findLast((message) => message.type === "document.update");
 		expect(pushed?.version).toBeGreaterThan(2);

@@ -10,6 +10,7 @@ import React, {
 import { createPortal } from "react-dom";
 import type {
 	CreateSessionResponse,
+	Dependency,
 	Language,
 } from "@atomis/protocol";
 import type * as MonacoApi from "monaco-editor";
@@ -300,8 +301,13 @@ export function App(): React.JSX.Element {
 
 	const recoverSessionRef = useRef<(unsaved: boolean) => Promise<void>>(async () => {});
 	// Read by the idle watch at its own pace, so a ref rather than a dep.
+	// Installing counts: closing the socket cancels the install, and a
+	// session's seeded installs would not resume after it.
 	const runBusyRef = useRef(false);
-	runBusyRef.current = isBusy(runState);
+	const depsBusy = runtime.depsState === "installing" || runtime.depsState === "removing";
+	useEffect(() => {
+		runBusyRef.current = isBusy(runState) || depsBusy;
+	}, [runState, depsBusy]);
 	const { sendRuntime, closeRuntime } = useRuntimeSocket({
 		session,
 		handleRuntimeEvent,
@@ -436,8 +442,10 @@ export function App(): React.JSX.Element {
 		setMode: setStdinMode,
 	} = useRunInput(session, sendRuntime);
 	// What a recovered scratch session must not lose: read at recovery time.
-	const scratchStateRef = useRef({ input: "", dependencies: [] as string[] });
-	scratchStateRef.current = { input, dependencies: runtime.deps.map((dependency) => dependency.name) };
+	const scratchStateRef = useRef<{ input: string; dependencies: Dependency[] }>({ input: "", dependencies: [] });
+	useEffect(() => {
+		scratchStateRef.current = { input, dependencies: runtime.deps };
+	}, [input, runtime.deps]);
 	/** The interactive run whose input was ended with EOF: no more to type. */
 	const [stdinClosedRun, setStdinClosedRun] = useState<string>();
 	// Open while the run the server opened stdin for is the one running —

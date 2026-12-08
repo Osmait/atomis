@@ -28,6 +28,9 @@ use std::time::Duration;
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 /// Passes made since that activity: none, the first, both.
 static PASSES: AtomicU8 = AtomicU8::new(0);
+/// Bumped by every touch and rearm: a walk that finishes after one of them
+/// must not count its pass against the reset it did not see.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Releases made since the server started, for /api/metrics.
 pub static RELEASES: AtomicU64 = AtomicU64::new(0);
 
@@ -37,14 +40,28 @@ const SECOND_PASS_AFTER: Duration = Duration::from_secs(60);
 /// Records activity: a run, an editor message, a new session.
 pub fn touch() {
     LAST_ACTIVITY_MS.store(crate::util::now_ms(), Ordering::Relaxed);
-    PASSES.store(0, Ordering::Relaxed);
+    rearm();
 }
 
 /// A process went away — a language server, a worker, a compile server:
 /// what it had mapped could not be dropped while it ran, and can now. The
 /// quiet spell goes on; its passes start over, so the next tick takes them.
 pub fn rearm() {
-    PASSES.store(0, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    PASSES.store(0, Ordering::SeqCst);
+}
+
+/// Counts a finished pass, unless a touch or rearm came after the walk
+/// began: then the passes stay at zero and the next tick walks again.
+fn count_pass(generation: u64, passes: u8) {
+    if PASSES
+        .compare_exchange(passes, passes + 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+        && GENERATION.load(Ordering::SeqCst) != generation
+    {
+        // A reset landed between the walk's end and the count: undo it.
+        PASSES.store(0, Ordering::SeqCst);
+    }
 }
 
 /// `ATOMIS_RELEASE_CACHE_SECS`: quiet seconds before the cache is released.
@@ -116,9 +133,10 @@ fn pass_due(quiet: Duration, idle: Duration, passes: u8, runs_in_flight: i64) ->
 
 /// Called from the server's housekeeping tick; releases when a pass is due.
 pub async fn tick(idle: Duration, roots: &[PathBuf]) {
+    let generation = GENERATION.load(Ordering::SeqCst);
     let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
     let quiet = Duration::from_millis(crate::util::now_ms().saturating_sub(last));
-    let passes = PASSES.load(Ordering::Relaxed);
+    let passes = PASSES.load(Ordering::SeqCst);
     if !pass_due(quiet, idle, passes, crate::metrics::METRICS.runs_in_flight()) {
         return;
     }
@@ -131,11 +149,9 @@ pub async fn tick(idle: Duration, roots: &[PathBuf]) {
     let Ok(files) = tokio::task::spawn_blocking(move || release(&roots, &quiet_still)).await else {
         return;
     };
-    // Activity that arrived during the walk starts a new quiet spell: the
-    // pass it interrupted does not count against it.
-    if LAST_ACTIVITY_MS.load(Ordering::Relaxed) == last {
-        PASSES.store(passes + 1, Ordering::Relaxed);
-    }
+    // Activity or a process stopping during the walk starts the passes
+    // over: the pass it interrupted does not count against them.
+    count_pass(generation, passes);
     RELEASES.fetch_add(1, Ordering::Relaxed);
     let after = crate::metrics::cgroup_memory();
     let mb = |bytes: Option<u64>| bytes.map(|b| b / 1_048_576);
@@ -219,6 +235,20 @@ mod tests {
         assert!(pass_due(at(180), idle, 1, 0));
         assert!(!pass_due(at(9999), idle, 2, 0));
         assert!(!pass_due(at(9999), idle, 0, 1));
+    }
+
+    #[test]
+    fn a_reset_during_a_walk_is_not_lost() {
+        // The language server stops while the second walk runs.
+        PASSES.store(1, Ordering::SeqCst);
+        let generation = GENERATION.load(Ordering::SeqCst);
+        rearm();
+        count_pass(generation, 1);
+        assert_eq!(PASSES.load(Ordering::SeqCst), 0);
+        // A walk with nothing in between counts.
+        let generation = GENERATION.load(Ordering::SeqCst);
+        count_pass(generation, 0);
+        assert_eq!(PASSES.load(Ordering::SeqCst), 1);
     }
 
     #[test]

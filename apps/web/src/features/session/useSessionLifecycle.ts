@@ -1,5 +1,5 @@
 import { useCallback, useRef } from "react";
-import { MAX_INPUT_BYTES, type CreateSessionResponse, type Language } from "@atomis/protocol";
+import { isDependencyName, MAX_INPUT_BYTES, type CreateSessionResponse, type Dependency, type Language } from "@atomis/protocol";
 
 import { apiFetch } from "../../shared/api/client.js";
 import { WEB_LANGUAGE_PACKS } from "../editor/languagePacks.js";
@@ -60,11 +60,31 @@ interface SessionLifecycleOptions {
 	 * the reconnect grace, and the files alone would come back without
 	 * the Input typed or the packages added since it was created.
 	 */
-	scratchStateRef?: React.RefObject<{ input: string; dependencies: string[] }>;
+	scratchStateRef?: React.RefObject<{ input: string; dependencies: Dependency[] }>;
 }
 
 /** protocol.rs MAX_SESSION_DEPENDENCIES: more and the request is refused. */
 const MAX_SESSION_DEPENDENCIES = 16;
+
+/** What re-adds each declared dependency at the version its manifest had:
+ * a bare name would let `go get` or `npm install` move it to the latest.
+ * A pin the add command cannot take (a `>=` range) falls back to the name;
+ * an entry it cannot take at all (a requirement with an environment
+ * marker) is left out, so it cannot fail the whole recovery. */
+export function recoveryDependencies(language: Language, dependencies: Dependency[]): string[] {
+	return dependencies
+		.flatMap(({ name, version }) => {
+			const pinned = !version.trim()
+				? name
+				: language === "py"
+					? `${name}${version.trim()}`
+					: language === "zig"
+						? name
+						: `${name}@${version.trim()}`;
+			return [pinned, name].find((spec) => isDependencyName(spec)) ?? [];
+		})
+		.slice(0, MAX_SESSION_DEPENDENCIES);
+}
 
 /**
  * Opening a session, and swapping the one underneath the window.
@@ -215,7 +235,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 				const input = scratch?.input && new TextEncoder().encode(scratch.input).length <= MAX_INPUT_BYTES
 					? scratch.input
 					: undefined;
-				const dependencies = scratch?.dependencies.slice(0, MAX_SESSION_DEPENDENCIES) ?? [];
+				const dependencies = scratch ? recoveryDependencies(previous.language, scratch.dependencies) : [];
 				const response = await apiFetch("/api/sessions", {
 					method: "POST", headers: { "content-type": "application/json" },
 					body: JSON.stringify({
