@@ -251,6 +251,7 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         if text.len() > MAX_RUNTIME_MESSAGE_BYTES {
             break;
         }
+        crate::page_cache::touch();
         let parsed: Result<RuntimeClientMessage, _> = serde_json::from_str(&text);
         let message = match parsed {
             Ok(message) => message,

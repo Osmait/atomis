@@ -295,6 +295,10 @@ const dependencyName = z
 	.max(214)
 	.regex(/^[^-\s"'`$;&|<>()][^\s"'`$;&|<>()]*$/);
 
+/** Whether the server would take `name` for an add (protocol.rs). */
+export const isDependencyName = (name: string): boolean =>
+	dependencyName.safeParse(name).success;
+
 export const runtimeClientMessageSchema = z.discriminatedUnion("type", [
 	z
 		.object({

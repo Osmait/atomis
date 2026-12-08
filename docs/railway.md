@@ -26,6 +26,8 @@ Resource knobs, all optional:
 | `ATOMIS_LSP_IDLE_SECS` | `600` | stop a language server its editor has not used for this long; the next edit starts a new one. `0` keeps them while the tab is open |
 | `ATOMIS_MAX_CONCURRENT_RUNS` | unlimited | a hard ceiling on runs at once; the rest queue. Measured on 2 vCPU it raised the median run (cheap runs wait behind Zig builds), so set it only to bound memory on a very small plan |
 | `ATOMIS_GOPLS_MEMLIMIT` | `128MiB` | gopls's soft memory limit (`GOMEMLIMIT`); `off` leaves Go's default |
+| `ATOMIS_RELEASE_CACHE_SECS` | off (`120` in the image) | after this many seconds with no run, edit or editor traffic, drop the page cache of the toolchains, the app and the data directory (two passes, a minute apart). Railway bills the cache as memory: measured there, a server with no sessions left still billed 1.17 GB until it slept. The next run after a release reads its compiler from disk again |
+| `ATOMIS_RELEASE_CACHE_PATHS` | `/usr:/opt:$ATOMIS_ROOT:$XDG_DATA_HOME:$XDG_CACHE_HOME:$HOME:$TMPDIR` | colon-separated trees that release walks |
 | `ATOMIS_ZIG_INCREMENTAL` | on | `0` builds Zig with `zig build` every run instead of keeping incremental compile servers (~120 MB each, two per Zig session, stopped after 10 idle minutes) |
 
 Railway mounts volumes owned by root. The image starts as root only for
@@ -69,6 +71,22 @@ What dominates the bill, from the measurements:
   holds its compile servers, ~120 MB each, while it is in use.
 - **The idle server** is a few MB and close to zero CPU: with Serverless on,
   a personal instance spends most of the month asleep.
+- **The page cache.** The bill is the cgroup's `memory.current`, which
+  counts every cached file the sessions read — compilers, standard
+  libraries, build output. After a session of C or Rust that is most of
+  the number, and it stays until the service sleeps;
+  `ATOMIS_RELEASE_CACHE_SECS` gives it back once the server goes quiet.
+
+### Sleeping
+
+Serverless sleeps the service after roughly ten minutes without outbound
+packets, and wakes it in about 1.5 s on the next request. An open websocket
+keeps it awake — the proxy's keepalives count as traffic — so a tab left
+open would bill all day. The web client closes its runtime socket, and with
+it the language servers, once its tab has been hidden for 5 minutes or
+untouched for 30 (never during a run), and reconnects on the first key,
+click or return to the tab; a session the server dropped while asleep is
+recovered as after any restart.
 
 ## Monitoring
 

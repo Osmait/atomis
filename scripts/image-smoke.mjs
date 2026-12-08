@@ -8,7 +8,10 @@
 // switches its language off, and a session asked for in that language comes
 // back silently in another one — so this checks the language of every
 // session it gets before trusting the run, then that the run succeeded and
-// reported probe values. Exits non-zero naming what failed.
+// reported probe values. Then the editor half: each language's server must
+// answer `initialize` — a launcher copied as a plain file instead of a link
+// once left pyright and the TS server dead in the image while every run
+// still passed. Exits non-zero naming what failed.
 
 const LANGUAGES = {
 	zig: "main.zig",
@@ -76,7 +79,41 @@ async function runOnce(language, entry) {
 	socket.close();
 	if (result.exitCode !== 0) return `run failed: exit ${result.exitCode} ${result.reason ?? ""}`.trim();
 	if (values === 0) return "the run reported no probe values";
-	return undefined;
+	return lspAnswers(session, file);
+}
+
+const LSP_TIMEOUT_MS = 120_000;
+
+/** Opens the session's language server and waits for its `initialize` answer. */
+async function lspAnswers(session, file) {
+	const url = new URL("/ws/lsp", base);
+	url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+	url.searchParams.set("sessionId", session.sessionId);
+	url.searchParams.set("token", session.authToken);
+	url.searchParams.set("lang", session.language);
+	if (token) url.searchParams.set("t", token);
+	const socket = new WebSocket(url, { headers: { origin: base } });
+	const answer = new Promise((resolve) => {
+		socket.addEventListener("message", (event) => {
+			const message = JSON.parse(String(event.data));
+			if (message.id === 1) resolve(message.error ? `language server refused initialize: ${message.error.message}` : undefined);
+		});
+		socket.addEventListener("close", (event) => resolve(`language server closed (${event.code} ${event.reason})`));
+	});
+	await new Promise((resolve, reject) => {
+		socket.addEventListener("open", resolve, { once: true });
+		socket.addEventListener("error", reject, { once: true });
+	});
+	const rootUri = file.uri.slice(0, file.uri.length - file.path.length - 1);
+	socket.send(JSON.stringify({
+		jsonrpc: "2.0", id: 1, method: "initialize",
+		params: { processId: null, rootUri, capabilities: {}, workspaceFolders: [{ uri: rootUri, name: "smoke" }] },
+	}));
+	const timer = setTimeout(() => socket.close(), LSP_TIMEOUT_MS);
+	const problem = await answer;
+	clearTimeout(timer);
+	socket.close();
+	return problem;
 }
 
 // All at once: each language runs in its own session.

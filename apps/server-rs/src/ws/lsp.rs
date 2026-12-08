@@ -272,6 +272,8 @@ impl LspRegistry {
             let proxy = self.proxies.lock().await.remove(&key);
             if let Some(proxy) = proxy {
                 proxy.close().await;
+                // Its pages were mapped, and so out of the cache's reach.
+                crate::page_cache::rearm();
             }
         }
     }
@@ -335,6 +337,7 @@ impl LspProxy {
 
     async fn attach(self: &Arc<Self>, socket: WebSocket) {
         self.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
+        crate::page_cache::touch();
         let (sink, mut stream) = socket.split();
         let sink = Arc::new(Mutex::new(sink));
         {
@@ -347,6 +350,7 @@ impl LspProxy {
             }
         }
         let proxy = Arc::clone(self);
+        let own_sink = Arc::clone(&sink);
         let pump = tokio::spawn(async move {
             while let Some(Ok(message)) = stream.next().await {
                 match message {
@@ -363,6 +367,7 @@ impl LspProxy {
                             break;
                         }
                         proxy.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
+                        crate::page_cache::touch();
                         let mut state = proxy.state.lock().await;
                         if let Some(stdin) = state.child_stdin.as_mut() {
                             let _ = stdin.write_all(&LspFramer::frame(&value)).await;
@@ -373,6 +378,17 @@ impl LspProxy {
                     _ => {}
                 }
             }
+            // The editor has gone. Answer its close and let the connection
+            // go: holding the sink kept the TCP connection open until the
+            // session itself expired, and on a host that sleeps idle
+            // services an open connection is traffic. The language server
+            // stays for a reconnect, which brings a socket of its own.
+            let mut state = proxy.state.lock().await;
+            if state.socket.as_ref().is_some_and(|current| Arc::ptr_eq(current, &own_sink)) {
+                state.socket = None;
+            }
+            drop(state);
+            let _ = own_sink.lock().await.close().await;
         });
         // Socket and pump swap together under one lock: a reconnect replaces
         // both, and the previous socket's pump stops writing into the shared

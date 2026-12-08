@@ -15,6 +15,7 @@ mod http;
 mod exec;
 mod languages;
 mod metrics;
+mod page_cache;
 mod protocol;
 mod state;
 mod trace_export;
@@ -165,14 +166,21 @@ async fn main() {
     // indefinitely. Stop the unused ones.
     {
         let lsp_idle = ws::lsp::idle_timeout_from_env();
+        let cache_idle = page_cache::idle_from_env();
+        let cache_roots = page_cache::roots_from_env();
+        if let Some(idle) = cache_idle {
+            tracing::info!(secs = idle.as_secs(), roots = ?cache_roots, "page cache released after idle");
+        }
         let registry = Arc::clone(&state);
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
                 every.tick().await;
+                let mut any_stopped = false;
                 if let Some(idle) = lsp_idle {
                     let stopped = registry.lsp_registry.reap_idle(idle).await;
                     if stopped > 0 {
+                        any_stopped = true;
                         tracing::info!(stopped, "stopped idle language servers");
                     }
                 }
@@ -181,6 +189,7 @@ async fn main() {
                 )
                 .await;
                 if stopped > 0 {
+                    any_stopped = true;
                     tracing::info!(stopped, "stopped idle zig compile servers");
                 }
                 let stopped = languages::instrument_worker::reap_idle(
@@ -188,7 +197,16 @@ async fn main() {
                 )
                 .await;
                 if stopped > 0 {
+                    any_stopped = true;
                     tracing::info!(stopped, "stopped idle instrumenter workers");
+                }
+                // Last, so whatever the reapers just stopped is gone from
+                // the cache's way: a process alive keeps its mapped pages.
+                if let Some(idle) = cache_idle {
+                    if any_stopped {
+                        page_cache::rearm();
+                    }
+                    page_cache::tick(idle, &cache_roots).await;
                 }
             }
         });
