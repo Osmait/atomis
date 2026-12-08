@@ -189,7 +189,8 @@ ENV NODE_ENV=production \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH \
     XDG_DATA_HOME=/data \
-    XDG_CACHE_HOME=/data/cache
+    XDG_CACHE_HOME=/data/cache \
+    ATOMIS_RELEASE_CACHE_SECS=120
 
 # Workspaces, preferences and the compiler cache live in /data: mount a
 # volume there to keep them (`docker run -v atomis-data:/data`, a Railway

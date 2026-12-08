@@ -335,6 +335,7 @@ impl LspProxy {
 
     async fn attach(self: &Arc<Self>, socket: WebSocket) {
         self.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
+        crate::page_cache::touch();
         let (sink, mut stream) = socket.split();
         let sink = Arc::new(Mutex::new(sink));
         {
@@ -363,6 +364,7 @@ impl LspProxy {
                             break;
                         }
                         proxy.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
+                        crate::page_cache::touch();
                         let mut state = proxy.state.lock().await;
                         if let Some(stdin) = state.child_stdin.as_mut() {
                             let _ = stdin.write_all(&LspFramer::frame(&value)).await;

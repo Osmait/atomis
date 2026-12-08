@@ -1,0 +1,221 @@
+//! Gives the kernel's page cache back once the server has gone quiet.
+//!
+//! A container host bills the cgroup's `memory.current`, and that counts the
+//! page cache: every compiler, linker, standard library and build artifact a
+//! session read stays charged to the container after the session is gone.
+//! Measured on Railway, a server with no sessions left, no language servers
+//! and no Zig compilers still billed 1.17 GB until the platform put it to
+//! sleep — almost all of it clean cache that nothing was going to read.
+//! The kernel only reclaims it under memory pressure, and a container far
+//! below its limit never feels any.
+//!
+//! `posix_fadvise(POSIX_FADV_DONTNEED)` drops a file's clean cached pages and
+//! needs nothing but read access, so after a quiet spell the server walks
+//! the trees sessions read from and drops them. It starts writeback of dirty
+//! pages too, which the first pass cannot drop yet; a second pass a minute
+//! later takes them. Pages a live process has mapped stay, so a language
+//! server still running keeps its own binary.
+//!
+//! Off unless `ATOMIS_RELEASE_CACHE_SECS` is set: on a desktop the cache is
+//! shared with everything else the person runs, nobody bills it, and the
+//! next compile would only be slower for it. The container image sets it.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::time::Duration;
+
+/// When anything last used a toolchain or editor, in Unix milliseconds.
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+/// Passes made since that activity: none, the first, both.
+static PASSES: AtomicU8 = AtomicU8::new(0);
+/// Releases made since the server started, for /api/metrics.
+pub static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// How long after the first pass the second one runs.
+const SECOND_PASS_AFTER: Duration = Duration::from_secs(60);
+
+/// Records activity: a run, an editor message, a new session.
+pub fn touch() {
+    LAST_ACTIVITY_MS.store(crate::util::now_ms(), Ordering::Relaxed);
+    PASSES.store(0, Ordering::Relaxed);
+}
+
+/// `ATOMIS_RELEASE_CACHE_SECS`: quiet seconds before the cache is released.
+/// Unset, empty, `0` or `off` keeps the cache.
+pub fn idle_from_env() -> Option<Duration> {
+    parse_idle(std::env::var("ATOMIS_RELEASE_CACHE_SECS").ok().as_deref())
+}
+
+fn parse_idle(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match raw.parse::<u64>() {
+        Ok(0) | Err(_) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// The trees to walk: `ATOMIS_RELEASE_CACHE_PATHS` (colon-separated), else
+/// where toolchains, the app, sessions and the data directory live.
+pub fn roots_from_env() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("ATOMIS_RELEASE_CACHE_PATHS") {
+        let roots: Vec<PathBuf> = raw
+            .split(':')
+            .filter(|part| !part.trim().is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !roots.is_empty() {
+            return roots;
+        }
+    }
+    let mut roots: Vec<PathBuf> = vec!["/usr".into(), "/opt".into()];
+    for var in ["ATOMIS_ROOT", "XDG_DATA_HOME", "XDG_CACHE_HOME", "HOME"] {
+        if let Some(value) = std::env::var_os(var) {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    roots.push(std::env::temp_dir());
+    dedupe(roots)
+}
+
+/// Drops nested roots: walking /data and then /data/cache does it twice.
+fn dedupe(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots.sort();
+    roots.dedup();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if !kept.iter().any(|outer| root.starts_with(outer)) {
+            kept.push(root);
+        }
+    }
+    kept
+}
+
+/// Whether a pass is due, given the quiet time so far. Runs in flight hold
+/// it off whatever the clock says: an interactive program or a server in
+/// "Run as a server" mode can run for an hour without new activity.
+fn pass_due(quiet: Duration, idle: Duration, passes: u8, runs_in_flight: i64) -> bool {
+    if runs_in_flight > 0 {
+        return false;
+    }
+    match passes {
+        0 => quiet >= idle,
+        1 => quiet >= idle + SECOND_PASS_AFTER,
+        _ => false,
+    }
+}
+
+/// Called from the server's housekeeping tick; releases when a pass is due.
+pub async fn tick(idle: Duration, roots: &[PathBuf]) {
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    let quiet = Duration::from_millis(crate::util::now_ms().saturating_sub(last));
+    let passes = PASSES.load(Ordering::Relaxed);
+    if !pass_due(quiet, idle, passes, crate::metrics::METRICS.runs_in_flight()) {
+        return;
+    }
+    let roots = roots.to_vec();
+    let before = crate::metrics::cgroup_memory();
+    let started = std::time::Instant::now();
+    let Ok(files) = tokio::task::spawn_blocking(move || release(&roots)).await else {
+        return;
+    };
+    // Activity that arrived during the walk starts a new quiet spell: the
+    // pass it interrupted does not count against it.
+    if LAST_ACTIVITY_MS.load(Ordering::Relaxed) == last {
+        PASSES.store(passes + 1, Ordering::Relaxed);
+    }
+    RELEASES.fetch_add(1, Ordering::Relaxed);
+    let after = crate::metrics::cgroup_memory();
+    let mb = |bytes: Option<u64>| bytes.map(|b| b / 1_048_576);
+    tracing::info!(
+        pass = passes + 1,
+        files,
+        ms = started.elapsed().as_millis() as u64,
+        before_mb = mb(before),
+        after_mb = mb(after),
+        "released page cache"
+    );
+}
+
+/// Walks every root and advises the kernel to drop each regular file's
+/// cached pages. Returns how many files it reached.
+pub fn release(roots: &[PathBuf]) -> usize {
+    let mut files = 0;
+    let mut stack: Vec<PathBuf> = roots.to_vec();
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                stack.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        } else if meta.is_file() && advise_dontneed(&path) {
+            files += 1;
+        }
+    }
+    files
+}
+
+fn advise_dontneed(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid open descriptor; the call only advises the kernel.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_is_opt_in() {
+        assert_eq!(parse_idle(None), None);
+        assert_eq!(parse_idle(Some("")), None);
+        assert_eq!(parse_idle(Some("0")), None);
+        assert_eq!(parse_idle(Some("off")), None);
+        assert_eq!(parse_idle(Some("soon")), None);
+        assert_eq!(parse_idle(Some(" 120 ")), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn two_passes_per_quiet_spell_and_none_while_running() {
+        let idle = Duration::from_secs(120);
+        let at = Duration::from_secs;
+        assert!(!pass_due(at(119), idle, 0, 0));
+        assert!(pass_due(at(120), idle, 0, 0));
+        assert!(!pass_due(at(150), idle, 1, 0));
+        assert!(pass_due(at(180), idle, 1, 0));
+        assert!(!pass_due(at(9999), idle, 2, 0));
+        assert!(!pass_due(at(9999), idle, 0, 1));
+    }
+
+    #[test]
+    fn nested_roots_are_walked_once() {
+        let roots = dedupe(vec!["/data/cache".into(), "/usr".into(), "/data".into(), "/usr".into()]);
+        assert_eq!(roots, vec![PathBuf::from("/data"), PathBuf::from("/usr")]);
+    }
+
+    #[test]
+    fn release_reaches_regular_files_and_skips_links() {
+        let dir = std::env::temp_dir().join(format!("atomis-page-cache-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        std::fs::write(dir.join("nested/b"), b"b").unwrap();
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        // A FIFO would block a plain open; it must be passed over.
+        let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
+        unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(release(std::slice::from_ref(&dir)), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -90,12 +90,18 @@ impl Drop for Queued {
 }
 
 impl Metrics {
+    /// Runs compiling or executing right now.
+    pub fn runs_in_flight(&self) -> i64 {
+        self.runs_in_flight.load(Ordering::Relaxed)
+    }
+
     pub fn run_queued(&self) -> Queued {
         self.runs_queued.fetch_add(1, Ordering::Relaxed);
         Queued
     }
 
     pub fn run_started(&self) -> InFlight {
+        crate::page_cache::touch();
         self.runs_in_flight.fetch_add(1, Ordering::Relaxed);
         InFlight
     }
@@ -107,6 +113,7 @@ impl Metrics {
         wall_seconds: f64,
         result: &crate::protocol::RunResult,
     ) {
+        crate::page_cache::touch();
         let entry = &self.languages[index(language)];
         let outcome = match state {
             TerminalState::Succeeded => 0,
@@ -169,6 +176,11 @@ fn cgroup() -> Option<(f64, u64)> {
         .parse::<u64>()
         .ok()?;
     Some((usage as f64 / 1e6, memory))
+}
+
+/// The container's billed memory alone, for logs that want a before/after.
+pub(crate) fn cgroup_memory() -> Option<u64> {
+    cgroup().map(|(_, memory)| memory)
 }
 
 /// This process alone, plus the children it has reaped: every compiler and
@@ -266,6 +278,12 @@ pub fn render(gauges: &Gauges) -> String {
         header(&mut out, "atomis_cgroup_memory_bytes", "gauge", "Memory of the whole container, as the host bills it.");
         let _ = writeln!(out, "atomis_cgroup_memory_bytes {memory}");
     }
+    header(&mut out, "atomis_page_cache_releases_total", "counter", "Idle passes that gave the page cache back (ATOMIS_RELEASE_CACHE_SECS).");
+    let _ = writeln!(
+        out,
+        "atomis_page_cache_releases_total {}",
+        crate::page_cache::RELEASES.load(Ordering::Relaxed)
+    );
     out
 }
 
