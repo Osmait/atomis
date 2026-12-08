@@ -324,6 +324,9 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			for (const client of Object.values(lspClientsRef.current))
 				client?.dispose();
 			lspClientsRef.current = {};
+			// The server cancels an install or removal when its socket goes:
+			// left "installing", the idle pause would never let the tab sleep.
+			handleRuntimeEvent({ type: "deps.state", state: "idle" });
 
 			const attempt = (retryRef.current += 1);
 			const delay = Math.min(1000 * 2 ** (attempt - 1), MAX_RETRY_MS);

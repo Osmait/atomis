@@ -6,7 +6,7 @@
 // the editor no longer showed.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import type { CreateSessionResponse, Language } from "@atomis/protocol";
+import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
 import {
 	HIDDEN_PAUSE_MS,
 	INACTIVE_PAUSE_MS,
@@ -63,6 +63,7 @@ interface MountExtras {
 	busyRef?: { current: boolean };
 	onIdlePause?: (languages: Language[]) => void;
 	lspClientsRef?: { current: Record<string, { dispose: () => void }> };
+	handleRuntimeEvent?: (event: RuntimeServerEvent) => void;
 }
 
 function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: MountExtras = {}) {
@@ -77,7 +78,7 @@ function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: M
 	const revisionRef = { current: undefined as number | undefined };
 	const options = {
 			session,
-			handleRuntimeEvent: () => {},
+			handleRuntimeEvent: extras.handleRuntimeEvent ?? (() => {}),
 			settingsRef: { current: { autoRun: true } as never },
 			filesRef: { current: files as never },
 			entryRef: { current: "main.zig" },
@@ -290,6 +291,17 @@ describe("useRuntimeSocket", () => {
 		const pushed = sent.findLast((message) => message.type === "document.update");
 		expect(pushed?.version).toBeGreaterThan(2);
 		expect(sent.at(-1)?.version).toBe(pushed?.version);
+	});
+
+	test("a dropped socket ends the install it was running", () => {
+		vi.useFakeTimers();
+		const events: RuntimeServerEvent[] = [];
+		const { socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({ type: "deps.state", state: "installing", name: "requests" }));
+		act(() => socket()?.disconnects());
+		// The server cancelled it; a stale "installing" would hold the tab awake.
+		expect(events.at(-1)).toEqual({ type: "deps.state", state: "idle" });
 	});
 
 	test("a run in flight holds an idle tab open", async () => {
