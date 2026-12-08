@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { instrument } from "./clive-instrument.mjs";
+import { instrument, scalarArrayType } from "./clive-instrument.mjs";
 
 function run(source, lang) {
 	const dir = mkdtempSync(join(tmpdir(), "clive-test-"));
@@ -55,6 +55,104 @@ test("C: probes simple declarations and skips for-init", () => {
 	assert.ok(!/int i = 0; __atomis_probe/.test(result.generated));
 	const supported = result.probes.filter((probe) => probe.supported);
 	assert.equal(supported.length, 3);
+});
+
+test("C: arrays of numbers get the array probe; char arrays stay strings", () => {
+	const source = `int main(void) {
+	int list[] = {1, 2, 3, 4};
+	char word[] = "hi";
+	double grid[2][2] = {{1, 2}, {3, 4}};
+	return list[0] + word[0] + (int)grid[0][0];
+}
+`;
+	const result = run(source, "c");
+	assert.match(
+		result.generated,
+		/int list\[\] = \{1, 2, 3, 4\}; __atomis_probe_array\("[0-9a-f]+", 2, 6, "list", "int\[4\]", list\);/,
+	);
+	assert.match(result.generated, /char word\[\] = "hi"; __atomis_probe\("/);
+	// Nested arrays are not taken for flat ones.
+	assert.ok(!/"grid", "/.test(result.generated));
+	assert.equal(
+		(source.match(/\n/g) ?? []).length,
+		(result.generated.match(/\n/g) ?? []).length,
+	);
+});
+
+test("C: an array of a type from a system header keeps the ordinary probe", () => {
+	// The stubbed headers leave these types unknown; clang recovers them as
+	// `int[2]` and `const int[2]` and marks the declarations invalid.
+	const source = `#include <pthread.h>
+#include <stddef.h>
+int main(void) {
+	static pthread_mutex_t locks[2] = {0};
+	const size_t sizes[2] = {1, 2};
+	int counts[2] = {3, 4};
+	return (int)sizes[0] + counts[0] + (&locks[0] == &locks[1]);
+}
+`;
+	const result = run(source, "c");
+	assert.match(result.generated, /"locks", locks\);/);
+	assert.match(result.generated, /"sizes", sizes\);/);
+	assert.ok(!/"(locks|sizes)", "/.test(result.generated), result.generated);
+	assert.match(result.generated, /"counts", "int\[2\]", counts\);/);
+});
+
+test("scalarArrayType takes flat arrays of numbers only", () => {
+	assert.equal(scalarArrayType("int[4]"), "int[4]");
+	assert.equal(scalarArrayType("const unsigned long[2]"), "const unsigned long[2]");
+	assert.equal(scalarArrayType("unsigned char[3]"), "unsigned char[3]");
+	assert.equal(scalarArrayType("double[0]"), "double[0]");
+	assert.equal(scalarArrayType("char[3]"), undefined);
+	assert.equal(scalarArrayType("const char[3]"), undefined);
+	assert.equal(scalarArrayType("int[2][3]"), undefined);
+	assert.equal(scalarArrayType("struct point[2]"), undefined);
+	assert.equal(scalarArrayType("int *"), undefined);
+	assert.equal(scalarArrayType(undefined), undefined);
+});
+
+test("C: the array probe compiles and previews the elements", (t) => {
+	if (spawnSync("clang", ["--version"]).status !== 0) {
+		t.skip("clang is not installed");
+		return;
+	}
+	const source = `#include <stdio.h>
+int main(void) {
+	int list[] = {1, 2, 3, 4};
+	unsigned char bytes[] = {0, 255};
+	double rates[] = {1.5, -2};
+	long big[400] = {7};
+	char word[] = "hi";
+	printf("%d %d %g %ld %s\\n", list[0], bytes[1], rates[0], big[0], word);
+	return 0;
+}
+`;
+	const dir = mkdtempSync(join(tmpdir(), "clive-run-"));
+	try {
+		const result = run(source, "c");
+		const generated = join(dir, "main.c");
+		writeFileSync(generated, result.generated);
+		const header = fileURLToPath(new URL("../runtime/atomis_runtime.h", import.meta.url));
+		const binary = join(dir, "main");
+		const compiled = spawnSync("clang", ["-std=c17", "-Wall", "-Wextra", "-Werror",
+			"-Wno-unused-function", "-include", header, generated, "-o", binary], { encoding: "utf8" });
+		assert.equal(compiled.status, 0, compiled.stderr);
+		const ran = spawnSync(binary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"] });
+		assert.equal(ran.status, 0, ran.stderr);
+		const previews = Object.fromEntries(String(ran.output[3]).trim().split("\n")
+			.map((line) => JSON.parse(line)).map((probe) => [probe.name, probe]));
+		assert.equal(previews.list.preview, "{1, 2, 3, 4}");
+		assert.equal(previews.list.typeName, "int[4]");
+		assert.equal(previews.list.sizeBytes, 16);
+		assert.equal(previews.bytes.preview, "{0, 255}");
+		assert.equal(previews.rates.preview, "{1.5, -2}");
+		// Too long for one preview: it says so instead of cutting mid-number.
+		assert.match(previews.big.preview, /^\{7, 0, 0, .*0, …\}$/);
+		assert.ok(Buffer.byteLength(previews.big.preview) < 512);
+		assert.equal(previews.word.preview, '"hi"');
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("C: log markers use the comma operator and track loops", () => {

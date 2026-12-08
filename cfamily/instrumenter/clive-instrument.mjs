@@ -34,6 +34,23 @@ function probeId(uri, startByte, endByte, name) {
 	return fnv1a64(key) + fnv1a64(`${key}|2`);
 }
 
+/** A fixed-size, one-dimensional array of numbers, as clang prints its
+ * type (`int[4]`, `const unsigned long[2]`), or undefined. `_Generic` sees
+ * such an array as a bare pointer and has no preview for it, so C probes
+ * it with its own macro. Plain `char` arrays are strings: they keep the
+ * ordinary probe, which shows them as text. */
+export function scalarArrayType(qualType) {
+	const match =
+		/^((?:(?:const|volatile) )*(?:(?:signed|unsigned) )?(_Bool|bool|char|short|int|long|long long|float|double|long double))\[(\d+)\]$/.exec(
+			qualType ?? "",
+		);
+	if (!match) return undefined;
+	const [, element, base] = match;
+	if (base === "char" && !/\b(?:signed|unsigned) /.test(element))
+		return undefined;
+	return qualType;
+}
+
 function makeStubs(source) {
 	const stubDir = mkdtempSync(join(tmpdir(), "atomis-stubs-"));
 	for (const match of source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)) {
@@ -52,6 +69,7 @@ export function instrument(source, options) {
 	// must not silently turn instrumentation off.
 	if (
 		source.includes(' __atomis_probe("') ||
+		source.includes(' __atomis_probe_array("') ||
 		source.includes(", __atomis_log(") ||
 		source.includes(", __atomis_log_loop(")
 	)
@@ -129,10 +147,19 @@ export function instrument(source, options) {
 		const id = probeId(uri, startByte, endByte, name);
 		const active =
 			!reason && (autoInspect || manualIds.includes(id));
+		// A type from a stubbed header is unknown to this pass: clang marks
+		// the declaration invalid and recovers its type as `int`, so a
+		// `pthread_mutex_t[2]` would look like an `int[2]`.
+		const arrayType =
+			lang === "c" && !varDecl.isInvalid
+				? scalarArrayType(varDecl.type?.qualType)
+				: undefined;
 		if (active)
 			insertions.push({
 				offset: statementEnd,
-				text: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
+				text: arrayType
+					? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
+					: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
 			});
 		probes.push({
 			probeId: id,
