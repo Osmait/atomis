@@ -584,6 +584,9 @@ impl SessionManager {
         scaffold: crate::protocol::WorkspaceScaffold,
         workspace: Option<String>,
     ) -> Result<CreateSessionResponse, String> {
+        // Toolchain probes and the scaffold copy read into the page cache
+        // even if no socket ever opens: that is activity to release after.
+        crate::page_cache::touch();
         let id = random_hex(16);
         let token = random_base64url(32);
         let http_port = {
