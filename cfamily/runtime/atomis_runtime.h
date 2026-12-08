@@ -118,6 +118,63 @@ static void __atomis_probe_any(const char *id, int line, int col,
 	(void)type;
 }
 
+/* One array element, widened the way the scalar probes widen them. */
+static void __atomis_fmt_long(char *out, size_t cap, long value) {
+	snprintf(out, cap, "%ld", value);
+}
+static void __atomis_fmt_ulong(char *out, size_t cap, unsigned long value) {
+	snprintf(out, cap, "%lu", value);
+}
+static void __atomis_fmt_double(char *out, size_t cap, double value) {
+	snprintf(out, cap, "%g", value);
+}
+
+/* Appends one element to "{a, b"; false once the preview is full, leaving
+ * room for the ", …}" that says so. */
+static int __atomis_append_element(char *out, size_t *used, const char *item) {
+	size_t length = strlen(item);
+	if (*used + 2 + length + sizeof ", …}" >= __ATOMIS_MAX_PREVIEW) return 0;
+	if (*used > 1) {
+		out[(*used)++] = ',';
+		out[(*used)++] = ' ';
+	}
+	memcpy(out + *used, item, length);
+	*used += length;
+	out[*used] = '\0';
+	return 1;
+}
+
+static void __atomis_close_array(char *out, size_t used, int complete) {
+	strcpy(out + used, complete ? "}" : used > 1 ? ", …}" : "…}");
+}
+
+/* A fixed-size array of numbers, which `_Generic` would see as a bare
+ * pointer. The instrumenter only emits this for such arrays and passes the
+ * declared type, which the value no longer carries; sizeof still sees the
+ * whole array, so the count is the declared one. */
+#define __atomis_probe_array(id, line, col, name, type, v) do { \
+	char __atomis_preview[__ATOMIS_MAX_PREVIEW] = "{"; \
+	size_t __atomis_used = 1; \
+	int __atomis_complete = 1; \
+	for (size_t __atomis_i = 0; __atomis_i < sizeof(v) / sizeof((v)[0]); __atomis_i++) { \
+		char __atomis_item[64]; \
+		_Generic((v)[0], \
+			float: __atomis_fmt_double, double: __atomis_fmt_double, \
+			long double: __atomis_fmt_double, \
+			unsigned char: __atomis_fmt_ulong, unsigned short: __atomis_fmt_ulong, \
+			unsigned int: __atomis_fmt_ulong, unsigned long: __atomis_fmt_ulong, \
+			unsigned long long: __atomis_fmt_ulong, \
+			default: __atomis_fmt_long)(__atomis_item, sizeof __atomis_item, (v)[__atomis_i]); \
+		if (!__atomis_append_element(__atomis_preview, &__atomis_used, __atomis_item)) { \
+			__atomis_complete = 0; \
+			break; \
+		} \
+	} \
+	__atomis_close_array(__atomis_preview, __atomis_used, __atomis_complete); \
+	__atomis_emit(id, line, col, name, type, __atomis_preview, (int)sizeof(v), \
+		(int)_Alignof(__typeof__(v)), 0); \
+} while (0)
+
 #define __atomis_typename(v) _Generic((v), \
 	_Bool: "bool", \
 	char: "char", signed char: "signed char", \
