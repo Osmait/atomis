@@ -40,6 +40,34 @@ static RUN_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyL
     ))
 });
 
+/// One run at a time per project directory, across every session in it.
+///
+/// Every session of a persistent workspace has the workspace as its root,
+/// and a run is not self-contained there: it clears `generated/` and
+/// rebuilds into `target/`, `.zig-cache`, `zig-out`, the C PCH and Go's
+/// `importcfg`. A scheduler only waits for its own superseded run, so two
+/// tabs on one workspace with Auto Run used to build at once, one run's
+/// reset deleting the sources the other had just instrumented.
+///
+/// Weak, so an entry lives only while a run holds or waits for it: the
+/// unique root of every scratch session would otherwise stay here forever.
+static ROOT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn root_lock(root: &std::path::Path) -> Arc<Mutex<()>> {
+    let mut locks = ROOT_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = locks.get(root).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// What actually executes a run. Injected so the scheduler's gating —
 /// supersession, cancellation, panic recovery — is testable without a
 /// toolchain on the machine.
@@ -372,6 +400,11 @@ impl RunScheduler {
         let session = Arc::clone(&self.session);
         let mut settings = session.settings.lock().await.clone();
         settings.interactive = interactive;
+        // A server runs until stopped and an interactive program waits on a
+        // person: holding the root for either would stall every other run
+        // in the workspace for as long. They let go once their program is
+        // running — what they share with other runs is building it.
+        let long_running = interactive || settings.serve;
         if settings.serve {
             self.watch_idle_server(run_id.clone(), version, token.clone(), finished.clone());
         }
@@ -391,6 +424,9 @@ impl RunScheduler {
             let forward_session = Arc::clone(&session);
             let forward_run = run_id.clone();
             let forward_token = token.clone();
+            let root_held: Arc<std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>> =
+                Arc::default();
+            let release_root = Arc::clone(&root_held);
             let forwarder = tokio::spawn(async move {
                 // One span per state the runner reports, each closed by the
                 // next: the phases, as the runner itself sees them.
@@ -398,6 +434,12 @@ impl RunScheduler {
                 while let Some(event) = events_rx.recv().await {
                     if let RunnerEvent::State(state) = &event {
                         phase = Some(tracing::info_span!(parent: &phase_parent, "phase", label = ?state));
+                        if long_running && *state == RunState::Running {
+                            release_root
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                        }
                     }
                     let current = {
                         let inner = forward_scheduler.inner.lock().await;
@@ -422,9 +464,17 @@ impl RunScheduler {
             // stays inside the measured run; a run superseded while queued
             // leaves the queue without ever starting.
             let queued = crate::metrics::METRICS.run_queued();
+            // The root first: a run waiting for another session's build
+            // must not sit on one of the global slots meanwhile. Either
+            // wait ends at Stop or a superseding edit.
+            let root = root_lock(&session.root);
             let slot = async {
+                let root = tokio::select! {
+                    root = root.lock_owned() => root,
+                    () = token.cancelled() => return None,
+                };
                 tokio::select! {
-                    slot = RUN_SLOTS.acquire() => slot.ok(),
+                    slot = RUN_SLOTS.acquire() => slot.ok().map(|slot| (root, slot)),
                     () = token.cancelled() => None,
                 }
             }
@@ -433,8 +483,9 @@ impl RunScheduler {
             drop(queued);
             let in_flight = slot.as_ref().map(|_| crate::metrics::METRICS.run_started());
             let outcome = match slot {
-                Some(_slot) => {
-                    (scheduler.runner)(
+                Some((root, _slot)) => {
+                    *root_held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root);
+                    let outcome = (scheduler.runner)(
                         target,
                         Arc::clone(&session),
                         snapshot.clone(),
@@ -443,7 +494,9 @@ impl RunScheduler {
                         events_tx.clone(),
                     )
                     .instrument(tracing::info_span!("runner"))
-                    .await
+                    .await;
+                    root_held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    outcome
                 }
                 None => None,
             };
@@ -656,8 +709,13 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A root of its own: runs in one root wait for each other, and tests
+    /// sharing one would wait on each other's runners.
     fn test_session(settings: SessionSettings) -> Arc<Session> {
-        test_session_in(settings, std::path::PathBuf::from("/tmp/atomis-sched-test"))
+        test_session_in(
+            settings,
+            std::env::temp_dir().join(format!("atomis-sched-test-{}", crate::util::random_hex(8))),
+        )
     }
 
     pub(crate) fn test_session_in(settings: SessionSettings, root: std::path::PathBuf) -> Arc<Session> {
@@ -1019,6 +1077,128 @@ pub(crate) mod tests {
         scheduler.run(1, Some(Language::Zig)).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing starts once closed");
+    }
+
+    fn shared_root() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("atomis-shared-root-{}", crate::util::random_hex(8)))
+    }
+
+    /// Runs `hold` until cancelled, logging when it starts and ends; with
+    /// `server`, it reports its program running first, as a runner does.
+    fn holding_runner(log: Arc<std::sync::Mutex<Vec<String>>>, name: &'static str, server: bool) -> Runner {
+        Arc::new(move |_, _, _, _, cancel: CancellationToken, events: UnboundedSender<RunnerEvent>| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("{name} started"));
+                if server {
+                    let _ = events.send(RunnerEvent::State(RunState::Running));
+                }
+                cancel.cancelled().await;
+                log.lock().unwrap().push(format!("{name} ended"));
+                None
+            }) as RunnerFuture
+        })
+    }
+
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !condition() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Two tabs on one workspace: each session has its own scheduler, so
+    /// only the root can keep one run's reset of generated/ from deleting
+    /// what the other has just instrumented.
+    #[tokio::test]
+    async fn sessions_sharing_a_root_never_run_at_once() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root.clone()),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "first", false),
+        );
+        let second = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx,
+            holding_runner(Arc::clone(&log), "second", false),
+        );
+        first.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        second.run(1, Some(Language::Zig)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(*log.lock().unwrap(), ["first started"], "the second waits for the root");
+
+        first.cancel().await;
+        until("the second run starts", || log.lock().unwrap().len() == 3).await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended", "second started"]);
+        second.cancel().await;
+    }
+
+    /// Stop must not wait out another session's run, and a run stopped while
+    /// it waited never starts after it.
+    #[tokio::test]
+    async fn a_run_waiting_for_the_root_stops_at_once() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root.clone()),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "first", false),
+        );
+        let second = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx,
+            holding_runner(Arc::clone(&log), "second", false),
+        );
+        first.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        second.run(1, Some(Language::Zig)).await;
+        let waiting = second.inner.lock().await.finished.clone().unwrap();
+        second.cancel().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting.cancelled())
+            .await
+            .expect("the waiting run ends while the root is still taken");
+
+        first.cancel().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended"]);
+    }
+
+    /// A server holds the root while it builds, not for the hour it may
+    /// serve; a session with a root of its own never waits at all.
+    #[tokio::test]
+    async fn a_server_lets_go_of_the_root_once_running_and_other_roots_never_wait() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = RunScheduler::with_runner(
+            test_session_in(SessionSettings { serve: true, ..SessionSettings::default() }, root.clone()),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "server", true),
+        );
+        let neighbour = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "neighbour", false),
+        );
+        let scratch = RunScheduler::with_runner(
+            test_session(SessionSettings::default()),
+            tx,
+            holding_runner(Arc::clone(&log), "scratch", false),
+        );
+        server.run(1, Some(Language::Zig)).await;
+        until("the server starts", || log.lock().unwrap().len() == 1).await;
+        neighbour.run(1, Some(Language::Zig)).await;
+        scratch.run(1, Some(Language::Zig)).await;
+        until("both other runs start beside the server", || log.lock().unwrap().len() == 3).await;
+        for scheduler in [&server, &neighbour, &scratch] {
+            scheduler.cancel().await;
+        }
     }
 
     #[tokio::test]
