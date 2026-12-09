@@ -96,6 +96,9 @@ type collector struct {
 	probes      []Probe
 	insertions  []insertion
 	loops       []loopMeta
+	// Names the file's imports bind: `time` in `time.Since(t) < d` is a
+	// package, not a value to show.
+	packages map[string]bool
 }
 
 func (c *collector) active(id string) bool {
@@ -210,19 +213,62 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 	}
 }
 
-func firstIdent(expr ast.Expr) string {
-	name := ""
-	ast.Inspect(expr, func(node ast.Node) bool {
-		if name != "" {
-			return false
+// Go's predeclared names: none of them is a variable to show. `len` in
+// `for len(q) > 0` used to be passed as a value, which does not compile.
+var predeclared = map[string]bool{
+	"true": true, "false": true, "nil": true, "iota": true, "_": true,
+	"append": true, "cap": true, "clear": true, "close": true, "complex": true,
+	"copy": true, "delete": true, "imag": true, "len": true, "make": true,
+	"max": true, "min": true, "new": true, "panic": true, "print": true,
+	"println": true, "real": true, "recover": true,
+	"any": true, "bool": true, "byte": true, "comparable": true,
+	"complex64": true, "complex128": true, "error": true, "float32": true,
+	"float64": true, "int": true, "int8": true, "int16": true, "int32": true,
+	"int64": true, "rune": true, "string": true, "uint": true, "uint8": true,
+	"uint16": true, "uint32": true, "uint64": true, "uintptr": true,
+}
+
+func importedNames(file *ast.File) map[string]bool {
+	names := map[string]bool{}
+	for _, spec := range file.Imports {
+		if spec.Name != nil {
+			names[spec.Name.Name] = true
+			continue
 		}
-		if ident, ok := node.(*ast.Ident); ok {
-			name = ident.Name
-			return false
+		path := strings.Trim(spec.Path.Value, "`\"")
+		names[path[strings.LastIndex(path, "/")+1:]] = true
+	}
+	return names
+}
+
+// The variable a `for cond` loop is about: the leftmost operand, through
+// unary operators, parentheses, selectors and indexing down to a plain
+// name — `queue` in `queue.items[0] != nil`. A call, a builtin, a type or
+// a package gives none: only a name that can be a variable is passed on.
+func (c *collector) conditionVariable(expr ast.Expr) string {
+	for {
+		switch typed := expr.(type) {
+		case *ast.ParenExpr:
+			expr = typed.X
+		case *ast.UnaryExpr:
+			expr = typed.X
+		case *ast.StarExpr:
+			expr = typed.X
+		case *ast.BinaryExpr:
+			expr = typed.X
+		case *ast.SelectorExpr:
+			expr = typed.X
+		case *ast.IndexExpr:
+			expr = typed.X
+		case *ast.Ident:
+			if predeclared[typed.Name] || c.packages[typed.Name] {
+				return ""
+			}
+			return typed.Name
+		default:
+			return ""
 		}
-		return true
-	})
-	return name
+	}
 }
 
 func (c *collector) walk(node ast.Node) {
@@ -264,7 +310,7 @@ func (c *collector) walk(node ast.Node) {
 		position := c.fset.Position(typed.For)
 		variable := ""
 		if typed.Cond != nil {
-			variable = firstIdent(typed.Cond)
+			variable = c.conditionVariable(typed.Cond)
 		}
 		c.loops = append(c.loops, loopMeta{position.Line, position.Column, variable})
 		c.walkChildren(node)
@@ -337,6 +383,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		autoInspect: autoInspect,
 		manualIDs:   manual,
 		initStmts:   map[ast.Stmt]bool{},
+		packages:    importedNames(file),
 	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)

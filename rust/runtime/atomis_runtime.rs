@@ -6,20 +6,45 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const MAX_PREVIEW: usize = 512;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOCK: Mutex<()> = Mutex::new(());
 
+/// No `unsafe` anywhere in here: this module becomes part of the user's
+/// crate, and `#![forbid(unsafe_code)]` there would refuse it. The probe
+/// descriptor is reopened by path (/dev/fd works on Linux and macOS alike)
+/// instead of adopted from its number.
 fn write_fd(fd: i32, bytes: &[u8]) {
-    let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let _ = file.write_all(bytes);
-    let _ = file.flush();
+    static PROBES: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+    match fd {
+        1 => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(bytes);
+            let _ = out.flush();
+        }
+        2 => {
+            let _ = std::io::stderr().lock().write_all(bytes);
+        }
+        _ => {
+            let file = PROBES.get_or_init(|| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open("/dev/fd/3")
+                    .ok()
+                    .map(Mutex::new)
+            });
+            if let Some(file) = file {
+                if let Ok(mut file) = file.lock() {
+                    let _ = file.write_all(bytes);
+                    let _ = file.flush();
+                }
+            }
+        }
+    }
 }
 
 fn push_json_escaped(out: &mut String, value: &str) {

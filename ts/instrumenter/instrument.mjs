@@ -90,7 +90,29 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 		return { line: at.line + 1, column: at.character + 1 };
 	};
 
-	const recordProbe = (nameNode, statementEnd, reason) => {
+	// A statement may be the whole body of an `if`, `else` or loop. A marker
+	// appended after it as `; marker;` would then land outside that body —
+	// after an `if` with an `else` that is a syntax error, after a loop it
+	// runs once with the loop's variable gone — so such a statement is
+	// wrapped in braces with its marker.
+	const STATEMENT_LISTS = new Set([
+		ts.SyntaxKind.Block,
+		ts.SyntaxKind.SourceFile,
+		ts.SyntaxKind.CaseClause,
+		ts.SyntaxKind.DefaultClause,
+		ts.SyntaxKind.ModuleBlock,
+	]);
+	const appendStatement = (statement, text) => {
+		if (statement.parent && STATEMENT_LISTS.has(statement.parent.kind)) {
+			insertions.push({ offset: statement.end, text: `; ${text}` });
+			return;
+		}
+		insertions.push({ offset: statement.getStart(sourceFile), text: "{" });
+		insertions.push({ offset: statement.end, text: `; ${text}}` });
+	};
+
+	const recordProbe = (nameNode, statement, reason) => {
+		const statementEnd = statement.end;
 		const start = nameNode.getStart(sourceFile);
 		const startAt = position(start);
 		const endAt = position(nameNode.end);
@@ -106,10 +128,10 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 		const id = probeId(uri, range, name);
 		const active = !reason && (autoInspect || manual.has(id));
 		if (active)
-			insertions.push({
-				offset: statementEnd,
-				text: `; __atomis_probe(${JSON.stringify(id)}, ${range.startLine}, ${range.startColumn}, ${JSON.stringify(name)}, ${name});`,
-			});
+			appendStatement(
+				statement,
+				`__atomis_probe(${JSON.stringify(id)}, ${range.startLine}, ${range.startColumn}, ${JSON.stringify(name)}, ${name});`,
+			);
 		probes.push({
 			probeId: id,
 			name,
@@ -121,18 +143,29 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 		});
 	};
 
-	const firstIdentifier = (node) => {
-		if (ts.isIdentifier(node)) return node.getText(sourceFile);
-		let found = "";
-		node.forEachChild(function search(child) {
-			if (found) return;
-			if (ts.isIdentifier(child)) {
-				found = child.getText(sourceFile);
-				return;
-			}
-			child.forEachChild(search);
-		});
-		return found;
+	// The variable a `while` condition is about: the leftmost operand,
+	// through negation, parentheses and member access down to the receiver
+	// — `queue` in `queue.length > 0`. The first identifier anywhere used
+	// to be taken, so `this.running` became a bare `running` that does not
+	// exist. Only a plain name qualifies: `this`, a call or a literal give
+	// none.
+	const conditionVariable = (expression) => {
+		let node = expression;
+		for (;;) {
+			if (
+				ts.isParenthesizedExpression(node) ||
+				ts.isNonNullExpression(node) ||
+				ts.isAsExpression(node) ||
+				ts.isPropertyAccessExpression(node) ||
+				ts.isElementAccessExpression(node)
+			)
+				node = node.expression;
+			else if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node))
+				node = node.operand;
+			else if (ts.isBinaryExpression(node)) node = node.left;
+			else break;
+		}
+		return ts.isIdentifier(node) ? node.getText(sourceFile) : "";
 	};
 
 	const consoleFd = (call) =>
@@ -162,7 +195,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 			(ts.isWhileStatement(node) || ts.isDoStatement(node)) &&
 			node.expression
 		)
-			return firstIdentifier(node.expression);
+			return conditionVariable(node.expression);
 		return "";
 	};
 
@@ -175,7 +208,19 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 			ts.isDoStatement(node)
 		) {
 			const at = position(node.getStart(sourceFile));
-			loops.push({ line: at.line, column: at.column, variable: loopVariable(node) });
+			// A condition's variable is read inside the body, where a
+			// declaration of the same name may shadow it (and still be in its
+			// temporal dead zone); its read must never throw.
+			const variable = loopVariable(node);
+			const conditional = ts.isWhileStatement(node) || ts.isDoStatement(node);
+			loops.push({
+				line: at.line,
+				column: at.column,
+				variable,
+				value: variable && conditional
+					? `(() => { try { return ${variable}; } catch { return undefined; } })()`
+					: variable,
+			});
 			ts.forEachChild(node, visit);
 			loops.pop();
 			return;
@@ -187,16 +232,16 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 				const declaration = declarations[0];
 				if (ts.isIdentifier(declaration.name)) {
 					if (declaration.initializer)
-						recordProbe(declaration.name, node.end, "");
+						recordProbe(declaration.name, node, "");
 					else
 						recordProbe(
 							declaration.name,
-							node.end,
+							node,
 							"declaration without initializer",
 						);
-				} else recordProbe(declaration.name, node.end, "destructuring pattern");
+				} else recordProbe(declaration.name, node, "destructuring pattern");
 			} else if (declarations[0])
-				recordProbe(declarations[0].name, node.end, "multiple declaration");
+				recordProbe(declarations[0].name, node, "multiple declaration");
 		}
 
 		if (
@@ -208,15 +253,12 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 			const at = position(node.getStart(sourceFile));
 			const enclosing = loops.at(-1);
 			if (enclosing?.variable)
-				insertions.push({
-					offset: node.end,
-					text: `; __atomis_log_loop(${fd}, ${fileId}, ${at.line}, ${at.column}, ${enclosing.line}, ${enclosing.column}, ${JSON.stringify(enclosing.variable)}, ${enclosing.variable});`,
-				});
+				appendStatement(
+					node,
+					`__atomis_log_loop(${fd}, ${fileId}, ${at.line}, ${at.column}, ${enclosing.line}, ${enclosing.column}, ${JSON.stringify(enclosing.variable)}, ${enclosing.value});`,
+				);
 			else
-				insertions.push({
-					offset: node.end,
-					text: `; __atomis_log(${fd}, ${fileId}, ${at.line}, ${at.column});`,
-				});
+				appendStatement(node, `__atomis_log(${fd}, ${fileId}, ${at.line}, ${at.column});`);
 		}
 
 		// `xs.forEach(x => console.log(x))`: the call is an arrow's concise
