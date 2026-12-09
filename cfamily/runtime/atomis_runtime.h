@@ -37,13 +37,17 @@ static void __atomis_json_escape(char *out, size_t cap, const char *in) {
 	out[used] = '\0';
 }
 
+/* The editor orders probes by sequence, so every translation unit of a
+ * multi-file program must count on the same variable: this header is
+ * included into each `.c`, and a weak definition lets the linker keep one. */
+__attribute__((weak)) int __atomis_sequence = 0;
+
 /* size/align describe the declared type at the probe site (the macro passes
  * sizeof/_Alignof before _Generic widens the value); bits > 0 marks integer
  * probes so the editor can re-format them in hex/bin/oct. */
 static void __atomis_emit(const char *id, int line, int col, const char *name,
                            const char *type, const char *preview,
                            int size, int align, int bits) {
-	static int sequence;
 	char escaped[__ATOMIS_MAX_PREVIEW * 2];
 	char record[__ATOMIS_MAX_PREVIEW * 2 + 256];
 	char layout[96];
@@ -60,7 +64,7 @@ static void __atomis_emit(const char *id, int line, int col, const char *name,
 		"{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"%s\","
 		"\"name\":\"%s\",\"line\":%d,\"column\":%d,\"typeName\":\"%s\","
 		"\"preview\":\"%s\"%s,\"truncated\":false,\"sequence\":%d}\n",
-		id, name, line, col, type, escaped, layout, sequence++);
+		id, name, line, col, type, escaped, layout, __atomis_sequence++);
 	if (n > 0) {
 		ssize_t written = write(3, record, (size_t)n);
 		(void)written;

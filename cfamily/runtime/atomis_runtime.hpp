@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdio>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -105,8 +106,25 @@ void __atomis_probe(const char *id, int line, int col, const char *name,
 	                truncated, int(sizeof(T)), int(alignof(T)), bits);
 }
 
+namespace __atomis {
+
+// Markers go through C stdio, which the constructor above unbuffers. After
+// `std::ios::sync_with_stdio(false)` std::cout keeps its own buffer, so the
+// text a marker follows would arrive after it; flushing first keeps the order
+// in both modes (printf output is already out by then).
+inline std::FILE *marker_stream(int fd) {
+	if (fd == 1) {
+		std::cout.flush();
+		return stdout;
+	}
+	std::cerr.flush();
+	return stderr;
+}
+
+} // namespace __atomis
+
 inline void __atomis_log(int fd, int file_id, int line, int col) {
-	std::fprintf(fd == 1 ? stdout : stderr, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",
+	std::fprintf(__atomis::marker_stream(fd), "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",
 	             file_id, line, col);
 }
 
@@ -115,7 +133,7 @@ void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
                         int loop_col, const char *variable, const T &value) {
 	bool truncated = false;
 	const std::string preview = __atomis::preview_of(value, truncated);
-	std::fprintf(fd == 1 ? stdout : stderr,
+	std::fprintf(__atomis::marker_stream(fd),
 	             "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id, line,
 	             col, loop_line, loop_col, variable, preview.c_str());
 }
