@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import type { CreateSessionResponse, Dependency, Language } from "@atomis/protocol";
+import { isDependencyName, type CreateSessionResponse, type Dependency, type Language } from "@atomis/protocol";
 import { recoveryDependencies, useSessionLifecycle } from "./useSessionLifecycle.js";
 import type { Settings } from "../../shared/stores/settings.js";
 import { loadActiveWorkspace, saveActiveWorkspace } from "../../shared/stores/workspaces.js";
@@ -98,10 +98,14 @@ test("recovered dependencies keep their versions and never fail the request", ()
   expect(recoveryDependencies("ts", [{name: "@types/node", version: "^22.0.0"}, {name: "zod", version: ""}]))
     .toEqual(["@types/node@^22.0.0", "zod"]);
   expect(recoveryDependencies("rust", [{name: "serde", version: "1.0"}])).toEqual(["serde@1.0"]);
-  // A range the add command cannot take keeps the package; a marker the
-  // catalog left in the name is dropped instead of refusing the recovery.
+  // A range is a name uv takes as it is; a marker the catalog left in the
+  // name is dropped instead of refusing the recovery.
   expect(recoveryDependencies("py", [{name: "requests", version: ">=2.32.5"}, {name: "colorama;", version: ""}]))
-    .toEqual(["requests"]);
+    .toEqual(["requests>=2.32.5"]);
+  expect(recoveryDependencies("py", [{name: "fastapi", version: "[standard]>=0.115,<1"}]))
+    .toEqual(["fastapi[standard]>=0.115,<1"]);
+  // Not a version a command line should see: the bare name.
+  expect(recoveryDependencies("ts", [{name: "zod", version: "$(boom)"}])).toEqual(["zod"]);
   expect(recoveryDependencies("zig", [{name: "https://example.com/x.tar.gz", version: "0.1.0"}]))
     .toEqual(["https://example.com/x.tar.gz"]);
 });
@@ -176,4 +180,11 @@ test("a stale failure never clears the workspace a newer switch opened", async()
   expect(loadActiveWorkspace()).toBe("b");
   expect(options.onSwitchFailed).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test("the client takes the dependency names the server does (protocol.rs DependencyName)", ()=>{
+  for (const name of ["requests>=2.31", "fastapi[standard]>=0.115,<1", "serde@1.0", "@types/node@^22"])
+    expect(isDependencyName(name)).toBe(true);
+  for (const name of ["-x", "a b", "x;y", "$(x)", "a\u0007b", ""])
+    expect(isDependencyName(name)).toBe(false);
 });

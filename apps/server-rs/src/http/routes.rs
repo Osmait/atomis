@@ -75,7 +75,7 @@ pub(crate) async fn create_session(
             .into_response();
     }
     let raw = body.map(|Json(value)| value).unwrap_or(json!({}));
-    let request: protocol::CreateSessionRequest = match serde_json::from_value(raw) {
+    let mut request: protocol::CreateSessionRequest = match serde_json::from_value(raw) {
         Ok(request) => request,
         Err(_) => {
             return (
@@ -85,15 +85,17 @@ pub(crate) async fn create_session(
                 .into_response()
         }
     };
-    if let Some(dependencies) = &request.dependencies {
+    let mut dependencies: Vec<protocol::DependencyName> = Vec::new();
+    if let Some(requested) = request.dependencies.take() {
         if request.workspace.is_some() {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "A workspace installs its own dependencies" }))).into_response();
         }
-        if dependencies.len() > protocol::MAX_SESSION_DEPENDENCIES {
+        if requested.len() > protocol::MAX_SESSION_DEPENDENCIES {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Too many dependencies" }))).into_response();
         }
-        if let Some(error) = dependencies.iter().find_map(|name| protocol::validate_dependency_name(name).err()) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+        match requested.into_iter().map(protocol::DependencyName::try_from).collect() {
+            Ok(parsed) => dependencies = parsed,
+            Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
         }
     }
     if let Some(input) = &request.input {
@@ -128,10 +130,9 @@ pub(crate) async fn create_session(
                         state.collab.succeed(&workspace.id, &from, &response.session_id).await;
                     }
                 }
-                if let Some(dependencies) = request.dependencies.filter(|names| !names.is_empty()) {
+                if !dependencies.is_empty() {
                     if let Some(session) = state.sessions.authenticate(&response.session_id, &response.auth_token).await {
-                        *session.pending_dependencies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            dependencies.iter().map(|name| name.trim().to_string()).collect();
+                        *session.pending_dependencies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dependencies;
                     }
                 }
                 Json(response).into_response()
