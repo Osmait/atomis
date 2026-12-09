@@ -155,6 +155,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
 	const unacknowledgedRef = useRef(new Map<number, QueuedMessage>());
+	/** Per path, the version of its last update refused here for size. */
+	const refusedRef = useRef(new Map<string, number>());
 	const recoveringRef = useRef(false);
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
@@ -175,6 +177,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		refusedRef.current.clear();
 	}, [session]);
 
 	const sendRuntime = useCallback(
@@ -192,6 +195,13 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			const refusal =
 				typed.type === "document.update" ? runtimeLimitRefusal(typed) : undefined;
 			if (refusal) {
+				// Only the latest refused snapshot of a file is unsaved work:
+				// the earlier ones were never sent, so nothing would ever
+				// acknowledge them, and each holds a whole copy of the file.
+				const path = typed.path ?? "";
+				const earlier = refusedRef.current.get(path);
+				if (earlier !== undefined && earlier !== typed.version) unacknowledgedRef.current.delete(earlier);
+				if (typed.version !== undefined) refusedRef.current.set(path, typed.version);
 				setStatus(refusal);
 				return;
 			}

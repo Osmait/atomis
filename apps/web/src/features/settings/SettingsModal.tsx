@@ -229,6 +229,11 @@ export function SettingsModal({
 
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent): void => {
+			// Another dialog opened over this one (the command palette) owns
+			// the keyboard: its Tab walks its own results, its Escape closes it.
+			const active = document.activeElement;
+			const owner = active instanceof Element ? active.closest("[role='dialog']") : null;
+			if (owner && owner !== dialogRef.current) return;
 			if (event.key === "Escape") {
 				event.stopPropagation();
 				// While recording, Escape backs out of the recording only —

@@ -94,6 +94,23 @@ describe("SettingsModal focus", () => {
 		fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
 		expect(document.activeElement).toBe(last);
 	});
+
+	it("leaves the keyboard to a dialog opened over it", () => {
+		const onClose = vi.fn();
+		renderModal({ onClose });
+		const palette = document.createElement("div");
+		palette.setAttribute("role", "dialog");
+		const input = document.createElement("input");
+		palette.append(input);
+		document.body.append(palette);
+		input.focus();
+
+		fireEvent.keyDown(window, { key: "Tab" });
+		expect(document.activeElement).toBe(input);
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(onClose).not.toHaveBeenCalled();
+		palette.remove();
+	});
 });
 
 describe("SettingsModal state for assistive tech", () => {
