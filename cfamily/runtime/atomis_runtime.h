@@ -106,14 +106,21 @@ extern int sched_yield(void);
 
 /* A forked child has only the thread that forked: a flag another thread
  * held at that moment would stay held, and a store it was in the middle
- * of would stay odd. */
+ * of would stay odd. That store's fields are half replaced: the slot keeps
+ * nothing to send (its snapshot drops to what was sent) rather than pass
+ * them off as a whole hit; its next hit stores a whole one. A whole
+ * snapshot still waiting is still sent. */
 static void __atomis_after_fork(void) {
 	for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
 		struct __atomis_slot *slot = &__atomis_slots[i];
 		__atomic_store_n(&slot->writing, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&slot->sending, 0, __ATOMIC_RELAXED);
 		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
-		if (version & 1) __atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
+		if (version & 1) {
+			__atomic_store_n(&slot->snapshot, __atomic_load_n(&slot->sent, __ATOMIC_RELAXED),
+			                 __ATOMIC_RELAXED);
+			__atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
+		}
 	}
 }
 __attribute__((weak)) int __atomis_fork_handler = 0;

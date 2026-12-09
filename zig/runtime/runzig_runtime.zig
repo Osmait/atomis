@@ -385,18 +385,37 @@ fn send(event: []const u8, hits: u32) void {
 /// is there already. Writers take turns on `busy`; a contended one waits
 /// for the copy in progress, then stores its own if it is newer.
 fn publish(probe_state: *Probe, hit: u32, event: []const u8) void {
-    if (publishing > 0) {
+    // Counted before `busy` is taken and after it is let go: a signal
+    // handler that probes anywhere in between finds the count non-zero
+    // and never waits for a `busy` its own thread holds.
+    publishing += 1;
+    defer publishing -= 1;
+    if (publishing > 1) {
         // A signal handler on a thread inside `publish`: it must not wait
         // for the writer it interrupted, so it stores only if it is free.
         if (probe_state.busy.swap(true, .acquire)) return;
     } else {
         while (probe_state.busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     }
-    publishing += 1;
+    testInterrupt(probe_state);
     defer {
-        publishing -= 1;
+        testInterrupt(probe_state);
         probe_state.busy.store(false, .release);
     }
+    store(probe_state, hit, event);
+}
+
+/// Test builds: a "signal handler" run on this thread while it holds a
+/// `busy`, right after taking it and right before letting it go.
+var test_interrupt: if (@import("builtin").is_test) ?*const fn (*Probe) void else void =
+    if (@import("builtin").is_test) null else {};
+
+fn testInterrupt(probe_state: *Probe) void {
+    if (@import("builtin").is_test) if (test_interrupt) |interrupt| interrupt(probe_state);
+}
+
+/// `publish`'s copy, with `busy` held.
+fn store(probe_state: *Probe, hit: u32, event: []const u8) void {
     if (hit <= probe_state.snapshot.load(.monotonic)) return;
     const len = if (event.len <= MAX_PENDING_EVENT) event.len else 0;
     // Odd: a copy taken from here on is thrown away. A read-modify-write,
@@ -725,8 +744,11 @@ test "threads hitting one probe: its records leave in hit order, and the last ha
     flush();
     var hits_buffer: [4096]u32 = undefined;
     const sent = try sentHits(capture.buffered(), "stress", &hits_buffer);
-    // The first hundred as they came, the powers of two past them, the flush.
-    try std.testing.expect(sent.len > 100);
+    // Not a count of records: a hit can find another's newer value already
+    // stored (or the sender busy) and leave it to that one, so how many of
+    // the first hundred go out depends on the schedule. Their order and the
+    // last count do not.
+    try std.testing.expect(sent.len > 0);
     for (sent[0 .. sent.len - 1], sent[1..]) |before, after| {
         if (after <= before) {
             std.debug.print("records out of hit order: {d} then {d}\n", .{ before, after });
@@ -754,4 +776,33 @@ test "a hit that finds another writing the snapshot stores its own value after i
     worker.join();
     try std.testing.expectEqual(@as(u32, 1001), state.snapshot.load(.monotonic));
     try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceAsBytes(state.event[0..])[0..state.len.load(.monotonic)], "\"preview\":\"42\"") != null);
+}
+
+fn interruptOnce(probe_state: *Probe) void {
+    // The handler runs once per window, and not inside itself.
+    const self = struct {
+        var depth: u32 = 0;
+    };
+    if (self.depth > 0) return;
+    self.depth += 1;
+    defer self.depth -= 1;
+    interrupted += 1;
+    publish(probe_state, 1_000_000 + interrupted, "{}");
+}
+var interrupted: u32 = 0;
+
+test "a signal handler that probes while its thread holds the snapshot does not wait for it" {
+    const state = &ProbeState("interrupted").state;
+    test_interrupt = &interruptOnce;
+    defer test_interrupt = null;
+    interrupted = 0;
+    // Hangs here, on a `busy` this very thread holds, if the handler can
+    // find the count at zero.
+    publish(state, 7, "{\"preview\":\"7\"}");
+    // Interrupted right after taking `busy` and right before letting it go.
+    try std.testing.expectEqual(@as(u32, 2), interrupted);
+    // The handler's values were dropped; the interrupted store stands.
+    try std.testing.expectEqual(@as(u32, 7), state.snapshot.load(.monotonic));
+    try std.testing.expect(!state.busy.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), publishing);
 }

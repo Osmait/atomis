@@ -299,6 +299,38 @@ console.log(ref.deref() === undefined ? "freed" : "held");
 	assert.ok(big[0].preview.startsWith("{ payload: 'ppp"), big[0].preview);
 });
 
+test("runtime: past the budget an inspect hook that probes does not render its own value again", () => {
+	const functions = Array.from({ length: 101 }, (_, n) => `function f${n}(i) { const v${n} = i; return v${n}; }`);
+	const run = runWithRuntime(`${functions.join("\n")}
+const fs = [${functions.map((_, n) => `f${n}`).join(", ")}];
+for (let i = 0; i < 100; i++) for (const f of fs) f(i);
+let calls = 0;
+function spin() { const until = Date.now() + 150; while (Date.now() < until); }
+function poke() { const inner = calls; return inner; }
+function hold() {
+	const s = {
+		[Symbol.for("nodejs.util.inspect.custom")]() {
+			calls++;
+			// Bounded, so the old runtime's recursion ends.
+			if (calls < 4) { spin(); poke(); }
+			return "slow";
+		},
+	};
+	return s;
+}
+hold();
+spin();
+poke();
+console.log(calls);
+`);
+	// The hook ran past the flush interval and probed: that probe's flush
+	// rendered the same waiting value again, from inside its own render.
+	assert.match(run.stdout, /^1\n/);
+	const held = run.records.filter((record) => record.name === "s");
+	assert.equal(held.length, 1);
+	assert.equal(held[0].preview, "slow");
+});
+
 test("runtime: a plain object with many keys is previewed from its first keys", () => {
 	const run = runWithRuntime(`
 const wide = {};

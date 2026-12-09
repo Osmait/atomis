@@ -391,7 +391,7 @@ class InstrumentTests(unittest.TestCase):
             self.assertIn("error", answers[1])
 
 
-def _run_instrumented(source):
+def _run_instrumented(source, env=None, timeout=None):
     """Instruments `source` and runs it the way the server does: the real
     runtime on PYTHONPATH and fd 3 open for probe records. Returns stdout
     and the probe records."""
@@ -416,7 +416,7 @@ def _run_instrumented(source):
             process = subprocess.Popen(
                 [sys.executable, main],
                 cwd=directory,
-                env={**os.environ, "PYTHONPATH": directory},
+                env={**os.environ, "PYTHONPATH": directory, **(env or {})},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 # The pipe ends are close-on-exec; only the inheritable
@@ -432,12 +432,18 @@ def _run_instrumented(source):
             chunks = []
             reader = threading.Thread(target=lambda: chunks.append(probes.read()))
             reader.start()
-            stdout, stderr = process.communicate()
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                reader.join()
+                raise AssertionError("the program hung") from None
             reader.join()
             records = chunks[0]
         if process.returncode != 0:
             raise AssertionError(stderr.decode())
-    return stdout.decode(), [json.loads(line) for line in records.splitlines()]
+    return stdout.decode(errors="replace"), [json.loads(line) for line in records.splitlines()]
 
 
 class RuntimeTests(unittest.TestCase):
@@ -622,6 +628,60 @@ class RuntimeTests(unittest.TestCase):
             "LOUD \x1eATOMIS_LOG:0:11:1\x1f"
             "captured\n\x1eATOMIS_LOG:0:16:1\x1f",
         )
+
+    def test_a_marker_the_stream_cannot_encode_never_fails_the_print(self):
+        # An ASCII stdout: the loop value's preview cannot be encoded, the
+        # program's own text can. The print happens; the marker is dropped.
+        stdout, _ = _run_instrumented(
+            "for s in ['\u00e9']:\n"
+            "    print('ok')\n"
+            "print('after')\n",
+            env={"PYTHONIOENCODING": "ascii"},
+        )
+        self.assertEqual(stdout, "ok\nafter\n\x1eATOMIS_LOG:0:3:1\x1f")
+
+    def test_a_print_running_the_programs_code_writes_as_it_did(self):
+        # __str__ is the program's code: what it prints itself comes after
+        # the text print had written, and a failure halfway leaves that
+        # text written, as print does.
+        stdout, _ = _run_instrumented(
+            "class Loud:\n"
+            "    def __str__(self):\n"
+            "        print('inner')\n"
+            "        return 'loud'\n"
+            "class Bad:\n"
+            "    def __str__(self):\n"
+            "        raise ValueError('no')\n"
+            "print('prefix', Loud(), flush=True)\n"
+            "try:\n"
+            "    print('before', Bad())\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "print('a', end='')\n"
+            "print('b')\n"
+        )
+        self.assertEqual(
+            stdout,
+            "prefix inner\n\x1eATOMIS_LOG:0:3:9\x1floud\n\x1eATOMIS_LOG:0:8:1\x1f"
+            "before "
+            "a\x1eATOMIS_LOG:0:13:1\x1fb\n\x1eATOMIS_LOG:0:14:1\x1f",
+        )
+
+    def test_a_str_that_waits_on_a_printing_thread_does_not_hang(self):
+        # The program's __str__ waits for a thread that prints: run under
+        # the print lock, it would wait forever.
+        stdout, _ = _run_instrumented(
+            "import threading\n"
+            "class Waits:\n"
+            "    def __str__(self):\n"
+            "        worker = threading.Thread(target=lambda: print('worker'))\n"
+            "        worker.start()\n"
+            "        worker.join()\n"
+            "        return 'done'\n"
+            "print('value', Waits())\n",
+            timeout=20,
+        )
+        self.assertEqual(stdout, "value worker\ndone\n\x1eATOMIS_LOG:0:8:1\x1f")
 
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(

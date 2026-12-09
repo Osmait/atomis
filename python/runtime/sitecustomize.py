@@ -267,35 +267,85 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
         _write_marker(fd, _loop_marker(file_id, line, column, loop_line, loop_column, variable, value))
 
 
+# Values whose str() runs no code of the program's and cannot fail halfway:
+# a print of only these is formatted up front and written with its marker
+# in one write, under the lock.
+_PLAIN_TYPES = (str, int, float, bool, type(None), complex)
+_PRINT_KEYWORDS = frozenset(("sep", "end", "file", "flush"))
+
+
+def _plain_print(args, kwargs):
+    return (
+        _PRINT_KEYWORDS.issuperset(kwargs)
+        and all(type(arg) in _PLAIN_TYPES for arg in args)
+        and all(type(kwargs.get(key)) in (str, type(None)) for key in ("sep", "end"))
+    )
+
+
 def _marked(printer, fd, marker):
-    """The print the instrumented call makes. The builtin print, to the
-    stream the marker belongs on: its text is formatted first, by the
-    builtin itself, then written with the marker in ONE write under the
-    lock (print writes each argument, separator and ending apart). Any
-    other: called as written, the marker after it, as before. `marker()`
-    makes the marker once the text is formatted: a loop value's __repr__
-    runs after the arguments' __str__, as it did."""
+    """The print the instrumented call makes.
+
+    The builtin print of plain values (str, numbers, None) to the stream
+    the marker belongs on: its text is formatted first, then written with
+    the marker in ONE write under the lock (print writes each argument,
+    separator and ending apart, and another thread's line could land
+    between them and the marker).
+
+    Anything else runs exactly as before, the marker after it: a print of
+    the program's own, another stream, or a value whose __str__ is the
+    program's code. That code must run where print runs it, between the
+    writes (what it prints itself, or a failure halfway, show as they
+    did), and never under the lock: it could wait on a thread that is
+    printing. `marker()` makes the marker after the text, as before (a
+    loop value's __repr__ runs after the arguments' __str__), and outside
+    the lock for the same reason."""
 
     def marked(*args, **kwargs):
         stream = _stream(fd)
         target = kwargs.get("file")
         if target is None:
             target = sys.stdout
-        if printer is not _builtin_print or stream is None or target is not stream:
+        if (
+            printer is not _builtin_print
+            or stream is None
+            or target is not stream
+            or not _plain_print(args, kwargs)
+        ):
             result = printer(*args, **kwargs)
             if _stream(fd) is not None:
                 _write_marker(fd, marker())
             return result
-        text = io.StringIO()
-        _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
-        written = text.getvalue() + marker()
+        try:
+            text = io.StringIO()
+            _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
+            text = text.getvalue()
+            tail = marker()
+        except Exception:  # noqa: BLE001
+            # A huge int past the digit limit, say: let print fail as it
+            # does, having written what it writes before failing.
+            return _unmarked(args, kwargs, fd, marker)
         with _print_lock:
-            stream.write(written)
-            if kwargs.get("flush"):
-                stream.flush()
-        return None
+            try:
+                stream.write(text + tail)
+            except UnicodeEncodeError:
+                # Nothing was written (the text is encoded whole first).
+                # The program's own text fails as it did; a marker that
+                # the stream cannot encode is dropped, never the print.
+                pass
+            else:
+                if kwargs.get("flush"):
+                    stream.flush()
+                return None
+        return _unmarked(args, kwargs, fd, lambda: tail)
 
     return marked
+
+
+def _unmarked(args, kwargs, fd, marker):
+    """The builtin print as written, then the marker, best effort."""
+    _builtin_print(*args, **kwargs)
+    _write_marker(fd, marker())
+    return None
 
 
 def _print(printer, fd, file_id, line, column):

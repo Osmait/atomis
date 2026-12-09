@@ -120,13 +120,20 @@ inline thread_local slot *storing = nullptr;
 
 // A forked child has only the thread that forked: a flag another thread
 // held at that moment would stay held, and a store it was in the middle of
-// would stay odd.
+// would stay odd. That store's fields are half replaced: the slot keeps
+// nothing to send (its snapshot drops to what was sent) rather than pass
+// them off as a whole hit; its next hit stores a whole one. A whole
+// snapshot still waiting is still sent.
 inline void after_fork() {
 	for (slot &site : slots) {
 		site.writing.clear(std::memory_order_relaxed);
 		site.sending.clear(std::memory_order_relaxed);
 		const unsigned version = site.version.load(std::memory_order_relaxed);
-		if (version & 1) site.version.store(version + 1, std::memory_order_relaxed);
+		if (version & 1) {
+			site.snapshot.store(site.sent.load(std::memory_order_relaxed),
+			                    std::memory_order_relaxed);
+			site.version.store(version + 1, std::memory_order_relaxed);
+		}
 	}
 }
 struct WatchForks {
@@ -257,6 +264,12 @@ inline void drain(slot &site, bool final) {
 		    site.sent.load(std::memory_order_relaxed))
 			return;
 		if (site.sending.test_and_set(std::memory_order_seq_cst)) return;
+		// Let go however the round ends: a record that cannot be built
+		// (bad_alloc) must not keep every later hit of the slot unsent.
+		struct Release {
+			std::atomic_flag &flag;
+			~Release() { flag.clear(std::memory_order_seq_cst); }
+		} release{site.sending};
 		for (unsigned attempt = 0; attempt < 1024; ++attempt) {
 			const unsigned version = site.version.load(std::memory_order_acquire);
 			if (version & 1) {
@@ -291,7 +304,6 @@ inline void drain(slot &site, bool final) {
 			}
 			break;
 		}
-		site.sending.clear(std::memory_order_seq_cst);
 	}
 }
 
@@ -444,11 +456,21 @@ inline std::FILE *marker_stream(int fd) {
 	return stderr;
 }
 
+inline void write_marker(std::FILE *stream, int file_id, int line, int col) {
+	std::fprintf(stream, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f", file_id, line, col);
+}
+
+inline void write_loop_marker(std::FILE *stream, int file_id, int line,
+                              int col, int loop_line, int loop_col,
+                              const char *variable, const std::string &preview) {
+	std::fprintf(stream, "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id,
+	             line, col, loop_line, loop_col, variable, preview.c_str());
+}
+
 } // namespace __atomis
 
 inline void __atomis_log(int fd, int file_id, int line, int col) {
-	std::fprintf(__atomis::marker_stream(fd), "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",
-	             file_id, line, col);
+	__atomis::write_marker(__atomis::marker_stream(fd), file_id, line, col);
 }
 
 template <class T>
@@ -456,9 +478,8 @@ void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
                         int loop_col, const char *variable, const T &value) {
 	bool truncated = false;
 	const std::string preview = __atomis::preview_of(value, truncated);
-	std::fprintf(__atomis::marker_stream(fd),
-	             "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id, line,
-	             col, loop_line, loop_col, variable, preview.c_str());
+	__atomis::write_loop_marker(__atomis::marker_stream(fd), file_id, line, col,
+	                            loop_line, loop_col, variable, preview);
 }
 
 // Prints a thread may share with others. An instrumented statement that is
@@ -471,11 +492,26 @@ void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
 // evaluated before the call; only the loop variable a loop marker reads (and
 // previews) runs between the two, as it did before.
 //
+// Nothing of the program's runs while the lock is held: a custom
+// std::cout/cerr buffer's sync() is flushed before the lock is taken (the
+// marker flushed it before; another thread it waits for may need the
+// stream), and a loop value whose preview may run the program's own
+// operator<< gives the lock up before it is previewed (see
+// __atomis_log_loop_held).
+//
 // `std::cout << …` keeps the plain marker: the stream writes each `<<` on
 // its own, so its lines interleave between threads with or without one.
+namespace __atomis {
+inline std::FILE *hold(std::FILE *stream) {
+	flush_quietly(stream == stderr ? std::cerr : std::cout);
+	flockfile(stream);
+	return stream;
+}
+} // namespace __atomis
+
 __attribute__((format(printf, 1, 2))) inline int
 __atomis_printf_held(const char *format, ...) {
-	flockfile(stdout);
+	__atomis::hold(stdout);
 	va_list args;
 	va_start(args, format);
 	const int written = std::vprintf(format, args);
@@ -484,13 +520,13 @@ __atomis_printf_held(const char *format, ...) {
 }
 
 inline int __atomis_puts_held(const char *text) {
-	flockfile(stdout);
+	__atomis::hold(stdout);
 	return std::puts(text);
 }
 
 __attribute__((format(printf, 2, 3))) inline int
 __atomis_fprintf_held(std::FILE *stream, const char *format, ...) {
-	flockfile(stream);
+	__atomis::hold(stream);
 	va_list args;
 	va_start(args, format);
 	const int written = std::vfprintf(stream, format, args);
@@ -500,25 +536,48 @@ __atomis_fprintf_held(std::FILE *stream, const char *format, ...) {
 
 namespace __atomis {
 
-// Releases the lock a held print took, even when the loop variable's
-// preview throws: a stream left locked would stop every other thread.
+// Releases the lock a held print took, even when the marker throws
+// (bad_alloc): a stream left locked would stop every other thread.
 struct HeldStream {
 	int fd;
 	~HeldStream() { funlockfile(fd == 1 ? stdout : stderr); }
 };
 
+// A value whose preview runs only the standard library's formatting:
+// numbers, characters, text. Anything else (a class, an enum, a pointer)
+// may reach an operator<< of the program's own.
+template <class T>
+constexpr bool std_preview =
+    std::is_arithmetic_v<T> || is_char_array<T> ||
+    std::is_same_v<std::decay_t<T>, char *> ||
+    std::is_same_v<std::decay_t<T>, const char *> ||
+    std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>;
+
 } // namespace __atomis
 
 inline void __atomis_log_held(int fd, int file_id, int line, int col) {
 	const __atomis::HeldStream held{fd};
-	__atomis_log(fd, file_id, line, col);
+	__atomis::write_marker(fd == 1 ? stdout : stderr, file_id, line, col);
 }
 
+// The program's own operator<< must not run under the lock: it could wait
+// for another thread that is waiting for the stream. Such a value gives the
+// lock up first and is marked as before, after the print; only its line may
+// then be split from its marker by another thread's.
 template <class T>
 void __atomis_log_loop_held(int fd, int file_id, int line, int col,
                              int loop_line, int loop_col,
                              const char *variable, const T &value) {
-	const __atomis::HeldStream held{fd};
-	__atomis_log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
-	                  value);
+	std::FILE *const stream = fd == 1 ? stdout : stderr;
+	if constexpr (!__atomis::std_preview<T>) {
+		funlockfile(stream);
+		__atomis_log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
+		                  value);
+	} else {
+		const __atomis::HeldStream held{fd};
+		bool truncated = false;
+		const std::string preview = __atomis::preview_of(value, truncated);
+		__atomis::write_loop_marker(stream, file_id, line, col, loop_line,
+		                            loop_col, variable, preview);
+	}
 }

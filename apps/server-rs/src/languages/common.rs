@@ -946,6 +946,40 @@ pub fn report_aborted_tests(
 /// clock. Rust, go and ts already mark them all as timed out; zig, python
 /// and the C family leaving theirs blank made half the drawer look stuck
 /// for no reason. Returns how many results it sent.
+/// A test run the supervisor stopped at a limit (`probes`: its fd-3
+/// results outgrew the test runner's cap). Whatever arrived is real, but
+/// the run is not complete: say so, and report every test that has no
+/// result as failed, "not run", so the summary can never pass for a whole
+/// run's. Returns how many it reported.
+pub fn report_limit_remainder(
+    limit: &str,
+    catalog: &[crate::protocol::TestCase],
+    reported_ids: &std::collections::HashSet<String>,
+    events: &Events,
+) -> u32 {
+    let _ = events.send(RunnerEvent::Output {
+        stream: crate::protocol::Stream::Stderr,
+        chunk: format!("{limit} limit exceeded: the test run was stopped, and its results are incomplete\n"),
+        category: crate::protocol::OutputCategory::Error,
+        source_location: None,
+    });
+    let mut reported = 0;
+    for test in catalog {
+        if reported_ids.contains(&test.test_id) {
+            continue;
+        }
+        reported += 1;
+        let _ = events.send(RunnerEvent::TestResult {
+            test_id: Some(test.test_id.clone()),
+            name: test.name.clone(),
+            status: TestStatus::Failed,
+            duration_ms: 0.0,
+            message: Some(format!("not run: the test run was stopped ({limit} limit exceeded)")),
+        });
+    }
+    reported
+}
+
 pub fn report_timed_out_remainder(
     catalog: &[crate::protocol::TestCase],
     reported_ids: &std::collections::HashSet<String>,

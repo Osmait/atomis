@@ -457,6 +457,12 @@ async fn run_tests(
             events,
         );
     }
+    if let Some(limit) = execution.limit {
+        // Stopped at a limit: what the runner summed up so far is not the
+        // run's result.
+        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &state.reported, events);
+        state.summary = None;
+    }
     if state.summary.is_none()
         && execution.exit_code != Some(0)
         && !state.stderr_buffer.trim().is_empty()
@@ -563,5 +569,60 @@ mod tests {
         let hit = match_py_test_name(&catalog, "other_test.test_plain").expect("matches");
         assert_eq!(hit.path, "src/other_test.py");
         assert!(match_py_test_name(&catalog, "sample_test.test_unknown").is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_limit_tests {
+    use crate::domain::session::SessionSettings;
+    use crate::languages::runtime::RunnerEvent;
+    use crate::protocol::{Language, ProjectFile, TestStatus};
+
+    /// A suite of passing tests whose results outgrow the test runner's
+    /// 1 MiB channel: the run is stopped, and its summary must not read as
+    /// a passing run of whatever finished before the stop.
+    #[tokio::test]
+    async fn a_run_stopped_at_the_probe_cap_reports_its_unrun_tests() {
+        let root = std::env::temp_dir().join(format!("atomis-py-cap-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let padding = "a".repeat(300);
+        let source: String = (0..4000).map(|n| format!("def test_{n}_{padding}():\n    pass\n")).collect();
+        std::fs::write(root.join("src/test_many.py"), &source).unwrap();
+        let file = ProjectFile { path: "test_many.py".into(), uri: "file:///x/test_many.py".into(), source };
+        let catalog = super::discover_py_tests(std::slice::from_ref(&file));
+        assert_eq!(catalog.len(), 4000);
+        let mut session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
+        // The runner script lives in the repository, as it does when served.
+        std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
+            std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        let settings = SessionSettings::default();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        super::run_tests(&session, &settings, &catalog, &tokio_util::sync::CancellationToken::new(), &events).await;
+        drop(events);
+        let _ = std::fs::remove_dir_all(&root);
+        let (mut results, mut passed, mut not_run, mut summary, mut said) = (0, 0, 0, None, false);
+        while let Some(event) = received.recv().await {
+            match event {
+                RunnerEvent::TestResult { status, message, .. } => {
+                    results += 1;
+                    if status == TestStatus::Passed {
+                        passed += 1;
+                    }
+                    if status == TestStatus::Failed && message.as_deref().is_some_and(|m| m.starts_with("not run")) {
+                        not_run += 1;
+                    }
+                }
+                RunnerEvent::TestSummary { passed, failed, .. } => summary = Some((passed, failed)),
+                RunnerEvent::Output { chunk, .. } if chunk.contains("probes limit exceeded") => said = true,
+                _ => {}
+            }
+        }
+        assert!(passed < 4000, "the cap never stopped the run ({passed} passed)");
+        assert!(said, "the stop was not reported");
+        assert!(not_run > 0, "no test reported as not run");
+        assert_eq!(results, 4000, "every test gets a result");
+        let (summary_passed, summary_failed) = summary.expect("a summary");
+        assert_eq!(summary_passed + summary_failed, 4000);
+        assert!(summary_failed >= not_run);
     }
 }

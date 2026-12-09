@@ -330,8 +330,9 @@ const RUNTIME = {
 
 /** Instruments every file, compiles them into one program the way the
  * server does (one clang call, runtime `-include`d), and runs it.
- * `flags` go to the compiler as well (a sanitizer). */
-function buildAndRun(t, files, lang, flags = []) {
+ * `flags` go to the compiler as well (a sanitizer); a `timeout` (ms) fails
+ * a run that hangs instead of waiting for it. */
+function buildAndRun(t, files, lang, flags = [], timeout = 0) {
 	const compiler = lang === "cpp" ? "clang++" : "clang";
 	if (spawnSync(compiler, ["--version"]).status !== 0) {
 		t.skip(`${compiler} is not installed`);
@@ -362,8 +363,9 @@ function buildAndRun(t, files, lang, flags = []) {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe", "pipe"],
 			maxBuffer: 64 * 1024 * 1024,
+			timeout,
 		});
-		assert.equal(ran.status, 0, ran.stderr);
+		assert.equal(ran.status, 0, ran.signal ? `killed by ${ran.signal} (a hang)` : ran.stderr);
 		const probes = String(ran.output[3]).trim().split("\n").filter(Boolean)
 			.map((line) => JSON.parse(line));
 		return { results, stdout: ran.stdout, probes };
@@ -1146,3 +1148,145 @@ for (const lang of ["c", "cpp"]) {
 		}
 	});
 }
+
+test("C++: a held print flushes the program's std::cout buffer before it takes the stream", (t) => {
+	// A custom buffer whose sync() waits for a thread that prints: flushed
+	// with stdout already locked by the print, it waited for ever.
+	const source = `#include <atomic>
+#include <cstdio>
+#include <iostream>
+#include <thread>
+std::atomic<bool> armed{false};
+struct Buf : std::streambuf {
+	int sync() override {
+		if (armed.exchange(false)) {
+			std::thread worker([] { printf("w\\n"); });
+			worker.join();
+		}
+		return 0;
+	}
+};
+int main() {
+	Buf buf;
+	std::streambuf *previous = std::cout.rdbuf(&buf);
+	armed = true;
+	printf("x\\n");
+	std::cout.rdbuf(previous);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", [], 10_000);
+	if (!built) return;
+	assert.match(built.results["main.cpp"].generated, /__atomis_printf_held\("x\\n"\)/);
+	assert.ok(built.stdout.includes("w\n"), JSON.stringify(built.stdout));
+	assert.ok(built.stdout.includes(`x\n${marker("1:19:2")}`), JSON.stringify(built.stdout));
+});
+
+test("C++: a loop value's own operator<< runs with the stream let go", (t) => {
+	// The preview of a class value runs the program's operator<<; this one
+	// waits for a thread that prints. Previewed with stdout held, it hung.
+	const source = `#include <cstdio>
+#include <ostream>
+#include <thread>
+struct Item { int n; };
+std::ostream &operator<<(std::ostream &out, const Item &item) {
+	std::thread helper([] { printf("helper\\n"); });
+	helper.join();
+	return out << item.n;
+}
+int main() {
+	Item items[] = {{1}, {2}};
+	for (Item k : items) {
+		printf("step\\n");
+	}
+	int numbers[] = {7};
+	for (int n : numbers) {
+		printf("number\\n");
+	}
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", [], 10_000);
+	if (!built) return;
+	assert.match(built.results["main.cpp"].generated, /__atomis_log_loop_held\(1, 1, 13, 3, 12, 2, "k", k\)/);
+	assert.equal(built.stdout.split("step\n").length - 1, 2, JSON.stringify(built.stdout));
+	assert.ok(built.stdout.includes(marker("1:13:3:12:2:k:2")), JSON.stringify(built.stdout));
+	// A number's preview runs no code of the program's: it stays held.
+	assert.ok(built.stdout.endsWith(`number\n${marker("1:17:3:16:2:n:7")}`), JSON.stringify(built.stdout));
+});
+
+test("C++: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
+	// The fork handler's view of a slot another thread was storing when the
+	// program forked: version odd, fields half replaced. Its waiting hit
+	// must not leave with those fields; a whole waiting one still does.
+	const source = `int main() {
+	__atomis::slot &torn = *__atomis::slot_of("torn");
+	__atomis::store(torn, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
+	torn.version.store(torn.version.load() + 1);
+	torn.hit.store(2);
+	torn.preview[0].store(0x6e726f74);
+	__atomis::slot &whole = *__atomis::slot_of("whole");
+	__atomis::store(whole, 1, 1, 1, "w", "int", "kept", false, 4, 4, 32);
+	__atomis::after_fork();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
+		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["whole", "kept", 1]]);
+});
+
+test("C: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
+	const source = `int main(void) {
+	struct __atomis_slot *torn = __atomis_slot_of("torn");
+	__atomis_store(torn, 1, 1, 1, "v", "int", "first", 4, 4, 32);
+	__atomic_store_n(&torn->version, torn->version + 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&torn->hit, 2, __ATOMIC_RELAXED);
+	__atomic_store_n(&torn->preview[0], 0x6e726f74ull, __ATOMIC_RELAXED);
+	struct __atomis_slot *whole = __atomis_slot_of("whole");
+	__atomis_store(whole, 1, 1, 1, "w", "int", "kept", 4, 4, 32);
+	__atomis_after_fork();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
+		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["whole", "kept", 1]]);
+});
+
+test("C++: a record that cannot be built lets the slot's sender token go", (t) => {
+	// Building a record allocates; a bad_alloc there used to leave the
+	// slot's token taken, and none of its later hits was ever sent.
+	const source = `#include <cstdlib>
+#include <new>
+bool failing = false;
+void *operator new(std::size_t size) {
+	if (failing) throw std::bad_alloc();
+	if (void *memory = std::malloc(size ? size : 1)) return memory;
+	throw std::bad_alloc();
+}
+void operator delete(void *memory) noexcept { std::free(memory); }
+void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
+int main() {
+	__atomis::slot &site = *__atomis::slot_of("site");
+	__atomis::store(site, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
+	failing = true;
+	try {
+		__atomis::drain(site, true);
+	} catch (const std::bad_alloc &) {
+	}
+	failing = false;
+	__atomis::store(site, 2, 1, 1, "v", "int", "second", false, 4, 4, 32);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "site")
+		.map((probe) => [probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["second", 2]]);
+});

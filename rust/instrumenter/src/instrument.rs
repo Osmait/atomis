@@ -107,6 +107,9 @@ struct Collector<'a> {
     /// Print macros the program may define or import itself (`macro_rules! println`),
     /// which a rewritten call would bypass.
     own_macros: Vec<String>,
+    /// Whether `std::…` (relative) and `::std::…` certainly name the
+    /// standard library here; see [`std_paths_certain`].
+    std_certain: (bool, bool),
     loops: Vec<LoopMeta>,
     loop_counter: usize,
     test_depth: usize,
@@ -530,15 +533,19 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         let open = stmt_macro.mac.delimiter.span().open().byte_range().end;
         // Only where the call is certainly std's: `println!` with no print
         // of the program's own in sight, or `std::println!`/
-        // `::std::println!` — never `mymod::println!` — and a path on one
-        // line, or replacing it would join lines. Anything else keeps the
-        // marker after the statement, as before.
+        // `::std::println!` where `std` is certainly the standard library
+        // (a module of the program's may be called `std`) — never
+        // `mymod::println!` — and a path on one line, or replacing it
+        // would join lines. Anything else keeps the marker after the
+        // statement, as before.
         let path = &stmt_macro.mac.path;
         let segments: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
         let is_std = path.segments.iter().all(|segment| segment.arguments.is_none())
             && match segments.as_slice() {
                 [_] => path.leading_colon.is_none() && !self.own_macros.contains(&macro_name),
-                [krate, _] => krate == "std",
+                [krate, _] => {
+                    krate == "std" && if path.leading_colon.is_some() { self.std_certain.1 } else { self.std_certain.0 }
+                }
                 _ => false,
             };
         let one_line = path_start.is_some_and(|start| !self.source[start..path_end].contains('\n'));
@@ -701,6 +708,63 @@ fn own_print_macros(file: &syn::File) -> Vec<String> {
     finder.0
 }
 
+/// Whether `std::…` and `::std::…` certainly name the standard library in
+/// this file. A relative `std` is whatever the file's scope binds by that
+/// name first — a `mod std`, a `use … as std`, any item so named, or a glob
+/// that may bring one (any glob but std's, core's or alloc's) — and only
+/// then the extern crate. `::std` is the extern crate unless an `extern
+/// crate … as std` renames another one to it.
+fn std_paths_certain(file: &syn::File) -> (bool, bool) {
+    struct Finder {
+        relative: bool,
+        absolute: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let ident = match item {
+                syn::Item::Mod(item) => Some(&item.ident),
+                syn::Item::Fn(item) => Some(&item.sig.ident),
+                syn::Item::Struct(item) => Some(&item.ident),
+                syn::Item::Enum(item) => Some(&item.ident),
+                syn::Item::Union(item) => Some(&item.ident),
+                syn::Item::Trait(item) => Some(&item.ident),
+                syn::Item::Type(item) => Some(&item.ident),
+                syn::Item::Const(item) => Some(&item.ident),
+                syn::Item::Static(item) => Some(&item.ident),
+                syn::Item::ExternCrate(item) => {
+                    if item.rename.as_ref().is_some_and(|(_, rename)| rename == "std") {
+                        self.absolute = false;
+                    }
+                    Some(item.rename.as_ref().map_or(&item.ident, |(_, rename)| rename))
+                }
+                _ => None,
+            };
+            if ident.is_some_and(|ident| ident == "std") {
+                self.relative = false;
+            }
+            syn::visit::visit_item(self, item);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            fn binds_std(tree: &syn::UseTree, first: Option<String>) -> bool {
+                match tree {
+                    syn::UseTree::Path(path) => binds_std(&path.tree, first.or_else(|| Some(path.ident.to_string()))),
+                    syn::UseTree::Group(group) => group.items.iter().any(|item| binds_std(item, first.clone())),
+                    syn::UseTree::Name(name) => name.ident == "std",
+                    syn::UseTree::Rename(rename) => rename.rename == "std",
+                    syn::UseTree::Glob(_) => !matches!(first.as_deref(), Some("std" | "core" | "alloc")),
+                }
+            }
+            if binds_std(&item.tree, None) {
+                self.relative = false;
+            }
+            syn::visit::visit_item_use(self, item);
+        }
+    }
+    let mut finder = Finder { relative: true, absolute: true };
+    finder.visit_file(file);
+    (finder.relative, finder.absolute)
+}
+
 /// [`instrument`]; `plain_prints` keeps every print macro in its old form
 /// (the marker written after it), for a project where another file may
 /// define a print macro of its own.
@@ -768,6 +832,9 @@ pub fn instrument_with(
         probes: Vec::new(),
         insertions: Vec::new(),
         replacements: Vec::new(),
+        // `--plain-prints`: another file may bring a print of its own, or
+        // a `std` of its own, which no path here can be proved free of.
+        std_certain: if plain_prints { (false, false) } else { std_paths_certain(&file) },
         own_macros: if plain_prints {
             LOG_MACROS.iter().map(|name| name.to_string()).collect()
         } else {
@@ -1216,6 +1283,10 @@ mod tests {
             ("mod m {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as print;\n}\nfn main() {\n    m::print!(token);\n}\n", "m::print!(token);"),
             // A path split over lines: replacing it would join them.
             ("fn main() {\n    std\n    ::println!(\"ok\");\n}\n", "::println!(\"ok\");"),
+            // A module of the program's called `std`, and one brought in
+            // under that name: `std::println!` is theirs.
+            ("mod std {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
+            ("mod out {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nuse out as std;\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
         ] {
             let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
             assert!(!generated.contains("atomis_print"), "{generated}");
@@ -1234,9 +1305,23 @@ mod tests {
         let source = "use std::collections::*;\nfn main() {\n    println!(\"x\");\n}\n";
         let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
         assert!(generated.contains("crate::atomis_print!("), "{generated}");
-        // The server's project-wide check.
+        // The server's project-wide check, which a `std::` path honours
+        // too: another file may bind `std` where a glob brings it here.
         let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
         assert!(!generated.contains("atomis_print"), "{generated}");
+        let qualified = "fn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
+        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        assert!(!generated.contains("atomis_print"), "{generated}");
+        // A glob that may bring a `std` leaves `std::` uncertain; `::std`
+        // is still the extern crate.
+        let globbed = "mod helpers {}\nuse helpers::*;\nfn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
+        let generated = instrument(globbed, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("std::println!(\"x\"); crate::atomis_log!("), "{generated}");
+        assert!(generated.contains("crate::atomis_print!(1, true, 1, 5, 5; \"y\");"), "{generated}");
+        must_compile(globbed);
+        // Nothing of the program's called `std`: both are std's.
+        let generated = instrument(qualified, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert_eq!(generated.matches("crate::atomis_print!(").count(), 2, "{generated}");
     }
 
     #[test]

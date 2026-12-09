@@ -37,6 +37,7 @@ const now = performance.now.bind(performance);
 let records = 0;
 let nextFlush = 0;
 let timer;
+let settling = false;
 
 // Taken now, before any user module runs: a program that replaces these
 // globals must not change what (or whether) a preview runs.
@@ -175,12 +176,22 @@ function sendShown(probeId, line, column, name, { typeName, preview, truncated }
 /** Past the run's budget: the waiting values become their text, and the
  * program's objects are the program's again. */
 function settle() {
-	const waiting = keys(pending);
-	for (let index = 0; index < waiting.length; index++) {
-		const hit = pending[waiting[index]];
-		if (hit === undefined || hit.shown !== undefined) continue;
-		hit.shown = shown(hit.value);
-		hit.value = undefined;
+	// Rendering runs the program's inspect hooks, and a probe hit there can
+	// flush (and so settle) again: that nested pass must not render the
+	// value being rendered, or a hook that takes long enough recurses. What
+	// the hook adds waits for the next pass.
+	if (settling) return;
+	settling = true;
+	try {
+		const waiting = keys(pending);
+		for (let index = 0; index < waiting.length; index++) {
+			const hit = pending[waiting[index]];
+			if (hit === undefined || hit.shown !== undefined) continue;
+			hit.shown = shown(hit.value);
+			hit.value = undefined;
+		}
+	} finally {
+		settling = false;
 	}
 }
 

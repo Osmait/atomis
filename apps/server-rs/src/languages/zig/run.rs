@@ -749,6 +749,12 @@ async fn run_tests(
             events,
         );
     }
+    if let Some(limit) = execution.limit {
+        // Stopped at a limit: what the runner summed up so far is not the
+        // run's result.
+        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &state.reported, events);
+        state.summary = None;
+    }
     if let Some(message) = read_error.lock().expect("read error").clone() {
         let _ = events.send(RunnerEvent::Output {
             stream: Stream::Stderr,
