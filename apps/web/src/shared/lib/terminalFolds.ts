@@ -60,17 +60,26 @@ export function appendOutput(
 	buffer: readonly TerminalEntry[],
 	entry: TerminalEntry,
 ): TerminalEntry[] {
-	const previous = buffer.at(-1);
-	const key = sourceKey(entry);
-	const continues =
-		key !== undefined && previous !== undefined && sourceKey(previous) === key;
-	const traceStart = continues
-		? (previous.traceStart ?? previous.seq)
-		: entry.seq;
-	return [
-		...buffer,
-		traceStart === undefined ? entry : { ...entry, traceStart },
-	].slice(-OUTPUT_LIMIT);
+	return appendOutputs(buffer, [entry]);
+}
+
+/** `appendOutput` for several entries at once, in one copy of the buffer. */
+export function appendOutputs(
+	buffer: readonly TerminalEntry[],
+	entries: readonly TerminalEntry[],
+): TerminalEntry[] {
+	const next = [...buffer];
+	for (const entry of entries) {
+		const previous = next.at(-1);
+		const key = sourceKey(entry);
+		const continues =
+			key !== undefined && previous !== undefined && sourceKey(previous) === key;
+		const traceStart = continues
+			? (previous.traceStart ?? previous.seq)
+			: entry.seq;
+		next.push(traceStart === undefined ? entry : { ...entry, traceStart });
+	}
+	return next.slice(-OUTPUT_LIMIT);
 }
 
 /**

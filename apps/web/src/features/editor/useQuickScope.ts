@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type * as MonacoApi from "monaco-editor";
 import { charMatchPositions } from "../../shared/lib/quickScope.js";
+import type { CursorStore } from "../../shared/stores/cursor.js";
 
 interface QuickScopeOptions {
 	editorRef: React.RefObject<
 		MonacoApi.editor.IStandaloneCodeEditor | undefined
 	>;
-	cursor: { line: number; column: number };
+	/** Followed by subscription, not by re-rendering whoever holds it. */
+	cursor: CursorStore;
 	vimEnabled: boolean;
 	vimModeLabel: string;
 	activePath: string;
@@ -64,39 +66,44 @@ export function useQuickScope(options: QuickScopeOptions): void {
 			if (current.kind !== "idle") setPhase({ kind: "idle" });
 		});
 		return () => listener.dispose();
-	}, [cursor, editorRef, vimEnabled, vimModeLabel]);
+	}, [editorRef, vimEnabled, vimModeLabel]);
 
 	useEffect(() => {
 		const editor = editorRef.current;
 		if (!editor) return;
 		decorationsRef.current ??= editor.createDecorationsCollection();
 		const decorations = decorationsRef.current;
-		const model = editor.getModel();
-		if (
-			!model ||
-			phase.kind !== "active" ||
-			!vimEnabled ||
-			vimModeLabel !== "NORMAL" ||
-			cursor.line > model.getLineCount()
-		) {
+		if (phase.kind !== "active" || !vimEnabled || vimModeLabel !== "NORMAL") {
 			decorations.set([]);
 			return;
 		}
-		decorations.set(
-			charMatchPositions(model.getLinesContent(), phase.char)
-				.filter(
-					(match) =>
-						match.line !== cursor.line || match.column !== cursor.column,
-				)
-				.map((match) => ({
-					range: {
-						startLineNumber: match.line,
-						startColumn: match.column,
-						endLineNumber: match.line,
-						endColumn: match.column + 1,
-					} as MonacoApi.Range,
-					options: { inlineClassName: "qs-match" },
-				})),
-		);
+		const { char } = phase;
+		// Every match but the one under the caret, redrawn as the caret moves.
+		const paint = (): void => {
+			const model = editor.getModel();
+			const position = cursor.get();
+			if (!model || position.line > model.getLineCount()) {
+				decorations.set([]);
+				return;
+			}
+			decorations.set(
+				charMatchPositions(model.getLinesContent(), char)
+					.filter(
+						(match) =>
+							match.line !== position.line || match.column !== position.column,
+					)
+					.map((match) => ({
+						range: {
+							startLineNumber: match.line,
+							startColumn: match.column,
+							endLineNumber: match.line,
+							endColumn: match.column + 1,
+						} as MonacoApi.Range,
+						options: { inlineClassName: "qs-match" },
+					})),
+			);
+		};
+		paint();
+		return cursor.subscribe(paint);
 	}, [activePath, cursor, editorRef, phase, vimEnabled, vimModeLabel]);
 }
