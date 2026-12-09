@@ -192,26 +192,32 @@ impl RunScheduler {
             // slot first, or starting the run — which cancels whatever auto
             // run is pending — would abort the very task doing it, the moment
             // it waits for the superseded run.
-            {
+            // The Stop generation is read where the slot is left: a Stop
+            // bumps it under this same lock, so it either took the slot
+            // (and this task returns) or comes after, and the run is refused.
+            let stops = {
                 let mut inner = scheduler.inner.lock().await;
                 if inner.debounce.as_ref().map(|(pending, _)| *pending) != Some(tag) {
                     return;
                 }
                 inner.debounce = None;
-            }
-            scheduler.run(version, Some(target)).await;
+                scheduler.stops.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            scheduler.start_run(version, Some(target), false, stops).await;
         });
         inner.debounce = Some((tag, handle));
     }
 
     pub async fn run(self: &Arc<Self>, version: u64, language: Option<Language>) {
-        self.start_run(version, language, false).await;
+        let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
+        self.start_run(version, language, false, stops).await;
     }
 
     /// A run whose program reads what the user types (`write_stdin`)
     /// instead of the Input text, with time to wait for it.
     pub async fn run_interactive(self: &Arc<Self>, version: u64, language: Option<Language>) {
-        self.start_run(version, language, true).await;
+        let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
+        self.start_run(version, language, true, stops).await;
     }
 
     /// Stops a server nobody calls: once SERVER_IDLE_MS pass without a
@@ -283,8 +289,8 @@ impl RunScheduler {
             && self.stops.load(std::sync::atomic::Ordering::SeqCst) == stops
     }
 
-    async fn start_run(self: &Arc<Self>, version: u64, language: Option<Language>, interactive: bool) {
-        let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
+    /// `stops`: the Stop generation the run was asked at.
+    async fn start_run(self: &Arc<Self>, version: u64, language: Option<Language>, interactive: bool, stops: u64) {
         let _start = self.start.lock().await;
         if !self.may_start(stops) {
             return;
@@ -531,13 +537,21 @@ impl RunScheduler {
     }
 
     pub async fn cancel(&self) {
-        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.cancel_internal().await;
+        self.stop().await;
     }
 
     pub async fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.stop().await;
+    }
+
+    /// A new Stop generation, bumped under the lock a debounced run leaves
+    /// its slot under (see `schedule`), then everything pending cancelled.
+    async fn stop(&self) {
+        {
+            let _inner = self.inner.lock().await;
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.cancel_internal().await;
     }
 }

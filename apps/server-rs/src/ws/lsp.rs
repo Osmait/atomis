@@ -270,12 +270,13 @@ impl LspRegistry {
             .filter(|(key, _)| key.starts_with(&prefix))
             .map(|(_, proxy)| Arc::clone(proxy))
             .collect();
-        for proxy in proxies {
-            if proxy.state.lock().await.socket.is_some() {
-                return true;
-            }
-        }
-        false
+        // Never waited for: a language server that stopped reading holds
+        // the state lock in its stdin write, and the hourly cleanup must not
+        // stall behind it. Busy counts as connected — a session is never
+        // deleted on a guess.
+        proxies
+            .iter()
+            .any(|proxy| proxy.state.try_lock().map_or(true, |state| state.socket.is_some()))
     }
 
     pub async fn close_session(&self, session_id: &str) {
