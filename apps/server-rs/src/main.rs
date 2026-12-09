@@ -241,6 +241,13 @@ async fn serve(access_token: Option<String>) {
             axum::routing::any(http::proxy::http_proxy_root)
                 .layer(axum::extract::DefaultBodyLimit::max(http::proxy::MAX_PROXY_BODY_BYTES)),
         )
+        // `/http/` too: a wildcard never matches an empty tail, and a
+        // program's redirect to `/` is rewritten to exactly this.
+        .route(
+            "/api/sessions/{id}/http/",
+            axum::routing::any(http::proxy::http_proxy_root)
+                .layer(axum::extract::DefaultBodyLimit::max(http::proxy::MAX_PROXY_BODY_BYTES)),
+        )
         .route(
             "/api/sessions/{id}/http/{*path}",
             axum::routing::any(http::proxy::http_proxy)
