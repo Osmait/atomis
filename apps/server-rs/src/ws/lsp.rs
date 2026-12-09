@@ -444,6 +444,43 @@ impl LspProxy {
                 Ok(())
             });
         }
+        // The session's sandbox, like every other process the session
+        // starts: the program can write anywhere in the root, and language
+        // servers act on what they find there — rust-analyzer runs the
+        // `rustc` a `.cargo/config.toml` names, ZLS runs `build.zig`.
+        let settings = self.session.settings.lock().await.clone();
+        if let Some(policy) = self.session.program_sandbox(&settings) {
+            for (key, value) in crate::exec::sandbox::child_env(&policy) {
+                builder.env(key, value);
+            }
+            // The language's own toolchain too: ZLS runs `zig` and reads its
+            // std lib, gopls runs `go`, and a toolchain installed outside
+            // the system paths (a CI tool cache, ~/.local) is reachable only
+            // by being named.
+            let policy = crate::exec::sandbox::with_program(
+                &crate::exec::sandbox::with_program(&policy, command),
+                packs::pack(self.language).run.command,
+            );
+            match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+                Ok(Some(ruleset)) => unsafe {
+                    builder.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    Self::send_socket(
+                        &self.state,
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "window/showMessage",
+                            "params": { "type": 1, "message": format!("Language server unavailable: sandbox setup failed: {error}") },
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         let child = builder.spawn();
         let mut child = match child {
             Ok(child) => child,

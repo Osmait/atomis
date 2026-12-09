@@ -59,29 +59,95 @@ impl Drop for TestRun {
 
 fn start_tests(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) -> TestRun {
     let root = session.root.clone();
-    let sandbox = session.sandbox(settings);
+    // Compiling writes the shared build cache; running the tests is the
+    // user's code and must not (see `without_shared_cache_writes`). `go
+    // test` does both in one process tree, so it is split in two: `go test
+    // -c`, then the binary under test2json, which is what `go test -json`
+    // runs it under.
+    let compile_sandbox = session.sandbox(settings);
+    let run_sandbox = session.program_sandbox(settings);
     let cancel = cancel.clone();
     let timeout = (settings.timeout_ms + COMPILE_TIMEOUT_MS).max(10_000);
     TestRun(tokio::spawn(async move {
-        supervisor::run(
+        let options = |sandbox, cwd: std::path::PathBuf| RunOptions {
+            cwd,
+            limits: ProcessLimits::new(timeout, 4 * 1024 * 1024, 512 * 1024),
+            cancel: cancel.clone(),
+            probe_fd: false,
+            env: go_env(&root),
+            sandbox,
+            callbacks: StreamCallbacks::default(),
+        };
+        let test2json = match super::direct::prebuilt_tool("test2json").await {
+            Some(path) => Some(path),
+            // Built (once, into the build cache) by the go command, which
+            // is a compile step; `-n` only prints where the binary is.
+            None => {
+                let built = supervisor::run(
+                    "go",
+                    &["tool".into(), "-n".into(), "test2json".into()],
+                    options(compile_sandbox.clone(), root.clone()),
+                )
+                .await;
+                built
+                    .stdout
+                    .lines()
+                    .last()
+                    .map(|line| std::path::PathBuf::from(line.trim()))
+                    .filter(|path| built.exit_code == Some(0) && path.is_absolute())
+            }
+        };
+        let Some(test2json) = test2json else {
+            // No tool directory: the single step, as before.
+            return supervisor::run(
+                "go",
+                &["test".into(), "-json".into(), "-count=1".into(), "-vet=off".into(), LDFLAGS.into(), "./src".into()],
+                options(run_sandbox, root.clone()),
+            )
+            .await;
+        };
+        let binary = root.join("target").join("atomis-go.test");
+        // `go test -c` with nothing to build succeeds without writing a
+        // binary: an old one left here would run in its place.
+        match crate::exec::beneath::remove_file(&root, &binary).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return supervisor::ProcessResult {
+                    exit_code: Some(1),
+                    stderr: format!("could not clear the previous test binary: {error}"),
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        }
+        let compile = supervisor::run(
             "go",
             &[
                 "test".into(),
-                "-json".into(),
-                "-count=1".into(),
+                "-c".into(),
                 "-vet=off".into(),
                 LDFLAGS.into(),
+                "-o".into(),
+                binary.to_string_lossy().into_owned(),
                 "./src".into(),
             ],
-            RunOptions {
-                cwd: root.clone(),
-                limits: ProcessLimits::new(timeout, 4 * 1024 * 1024, 512 * 1024),
-                cancel,
-                probe_fd: false,
-                env: go_env(&root),
-                sandbox,
-                callbacks: StreamCallbacks::default(),
-            },
+            options(compile_sandbox, root.clone()),
+        )
+        .await;
+        if compile.exit_code != Some(0) || !binary.exists() {
+            return compile;
+        }
+        supervisor::run(
+            &test2json.to_string_lossy(),
+            &[
+                // -t: timestamps, which carry each test's elapsed time.
+                "-t".into(),
+                binary.to_string_lossy().into_owned(),
+                "-test.v=test2json".into(),
+                "-test.count=1".into(),
+                "-test.paniconexit0".into(),
+            ],
+            // `go test` runs a package's tests in its own directory.
+            options(run_sandbox, root.join("src")),
         )
         .await
     }))
@@ -382,7 +448,7 @@ pub async fn run(
         &cancel,
         &events,
         ExecuteConfig {
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             command: executable.to_string_lossy().into_owned(),
             args: Vec::new(),
             cwd: session.root.join("src"),

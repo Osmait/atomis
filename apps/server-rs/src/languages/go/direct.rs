@@ -212,7 +212,7 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
             return None;
         }
         started_ms += listed.duration_ms;
-        tokio::fs::write(&importcfg, listed.stdout.as_bytes()).await.ok()?;
+        crate::exec::beneath::write(build.root, &importcfg, listed.stdout.as_bytes(), None).await.ok()?;
         RESOLVED.lock().await.insert(build.root.to_path_buf(), key.clone());
     }
 
@@ -253,9 +253,9 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
     }
 
     let link_cfg = target.join("importcfg.link");
-    let mut config = tokio::fs::read_to_string(&importcfg).await.ok()?;
+    let mut config = String::from_utf8(crate::exec::beneath::read(build.root, &importcfg).await.ok()?).ok()?;
     config.push_str(&format!("packagefile main={}\n", archive.to_string_lossy()));
-    tokio::fs::write(&link_cfg, config).await.ok()?;
+    crate::exec::beneath::write(build.root, &link_cfg, config, None).await.ok()?;
     let mut link_args: Vec<String> = vec![
         "-o".into(),
         build.executable.to_string_lossy().into_owned(),
@@ -278,6 +278,14 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
 }
 
 /// Forgets a session's resolved configuration with the session.
+/// One of the toolchain's prebuilt tools in `GOTOOLDIR`, when it is there.
+/// Since Go 1.24 most of them (`test2json` included) are not: `go tool`
+/// builds them on first use.
+pub async fn prebuilt_tool(name: &str) -> Option<PathBuf> {
+    let path = toolchain().await?.dir.join(name);
+    path.is_file().then_some(path)
+}
+
 pub async fn forget(root: &Path) {
     RESOLVED.lock().await.remove(root);
 }

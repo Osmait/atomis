@@ -203,7 +203,18 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
 /// directory of whatever we are about to run costs nothing and covers every
 /// layout, including the `lib/` sitting next to the binary that Zig, Go and
 /// clang all read their standard library from.
+///
+/// Never for a program that lives where the sandboxed code can write: a
+/// binary the session built needs no grant (its directory is already
+/// writable), and resolving the link a leftover process can swap at that
+/// path would let it choose what gets granted — `~/.ssh` at the
+/// `canonicalize`, its own script at the `execve`.
 pub fn with_program(policy: &SandboxPolicy, program: &str) -> SandboxPolicy {
+    let given = Path::new(program);
+    let writable = |path: &Path| policy.read_write.iter().any(|allowed| path.starts_with(allowed));
+    if given.components().count() > 1 && (writable(given) || given.canonicalize().is_ok_and(|real| writable(&real))) {
+        return policy.clone();
+    }
     let Some(directory) = resolve_program(program).and_then(|path| path.parent().map(Path::to_path_buf))
     else {
         return policy.clone();
@@ -231,8 +242,36 @@ pub fn with_program(policy: &SandboxPolicy, program: &str) -> SandboxPolicy {
     {
         return policy.clone();
     }
+    // A grant is a whole tree: never one that contains the home, the temp
+    // directory (every session's workspace lives there) or the filesystem
+    // root, whatever layout led to it.
+    let too_wide = grant.parent().is_none()
+        || policy.home.as_deref().is_some_and(|home| home.starts_with(&grant))
+        || std::env::temp_dir().canonicalize().is_ok_and(|temp| temp.starts_with(&grant));
+    if too_wide {
+        return policy.clone();
+    }
     let mut next = policy.clone();
     next.read_only.push(grant);
+    next
+}
+
+/// The same policy with the shared toolchain cache readable but no longer
+/// writable: what every spawn that runs the user's own code gets — the
+/// program, its tests, a dependency install.
+///
+/// The cache is shared between sessions and keyed by input hashes, and
+/// neither Go nor Zig re-hashes an entry on read. Writable, one pasted
+/// project could replace the cached `fmt` archive (or Zig's compiled
+/// standard library) and every later program in every workspace would run
+/// its code. Only the toolchains themselves, compiling, still write it.
+pub fn without_shared_cache_writes(policy: &SandboxPolicy) -> SandboxPolicy {
+    let cache = toolchain_cache_root();
+    let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) =
+        policy.read_write.iter().cloned().partition(|path| path.starts_with(&cache));
+    let mut next = policy.clone();
+    next.read_write = own;
+    next.read_only.extend(shared);
     next
 }
 
@@ -252,8 +291,12 @@ const RESOLVER_PATHS: &[&str] = &[
 ];
 
 /// Adds the resolver paths to a policy that has just been given network
-/// access. Connecting to a Unix socket needs the write right, so these go
-/// in with the writable paths; `prepare` drops whichever do not exist.
+/// access. Connecting to a pathname Unix socket needs `ResolveUnix` (ABI 9),
+/// which only the writable rules carry, so these go in with the writable
+/// paths; `prepare` drops whichever do not exist. Every other socket on the
+/// machine — the user's D-Bus session bus, which can start any process
+/// outside the sandbox, included — stays out of reach on kernels that
+/// mediate it.
 fn with_resolver(mut policy: SandboxPolicy) -> SandboxPolicy {
     for path in RESOLVER_PATHS {
         policy.read_write.push(PathBuf::from(path));
@@ -370,16 +413,15 @@ mod imp {
     use super::{NetworkAccess, SandboxPolicy, SandboxSupport};
     use landlock::{
         path_beneath_rules, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, Ruleset,
-        RulesetAttr, RulesetCreatedAttr, RulesetError, ABI,
+        RulesetAttr, RulesetCreatedAttr, RulesetError, Scope, ABI,
     };
     use std::os::fd::{AsRawFd, OwnedFd};
 
-    fn abi_for(support: SandboxSupport) -> ABI {
-        match support {
-            SandboxSupport::FilesAndNetwork => ABI::V4,
-            _ => ABI::V1,
-        }
-    }
+    /// The newest ABI this code was written and tested against. Requested
+    /// best-effort, so an older kernel enforces what it knows and drops the
+    /// rest: pinning an older level would leave open what newer kernels can
+    /// close — Unix sockets (ABI 9), abstract sockets and signals (ABI 6).
+    const ABI_TARGET: ABI = ABI::V10;
 
     /// Builds the ruleset in the parent and returns its file descriptor.
     /// `None` means "nothing to enforce" (unsupported kernel).
@@ -390,7 +432,7 @@ mod imp {
         if !support.available() {
             return Ok(None);
         }
-        let abi = abi_for(support);
+        let abi = ABI_TARGET;
         let existing = |paths: &[std::path::PathBuf]| -> Vec<std::path::PathBuf> {
             paths.iter().filter(|path| path.exists()).cloned().collect()
         };
@@ -399,6 +441,11 @@ mod imp {
         let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::BestEffort)
             .handle_access(AccessFs::from_all(abi))
+            .map_err(|error| error.to_string())?
+            // No signals to processes outside the sandbox (the server, the
+            // user's shell) and no abstract Unix sockets created outside it
+            // (an X server, a session bus).
+            .scope(Scope::from_all(abi))
             .map_err(|error| error.to_string())?;
         // Handling an access with no rule denies it. Outbound access is
         // therefore granted by NOT handling ConnectTcp at all, while
@@ -407,10 +454,14 @@ mod imp {
         if support == SandboxSupport::FilesAndNetwork {
             let handled = match &policy.network {
                 NetworkAccess::Outbound => AccessNet::BindTcp.into(),
+                // TCP only: a dependency fetch has to look names up, and
+                // outside systemd-resolved (a container) that is UDP to
+                // whatever resolv.conf names.
                 NetworkAccess::Ports(ports) => {
                     connect_ports = ports.clone();
-                    AccessNet::from_all(abi)
+                    AccessNet::BindTcp | AccessNet::ConnectTcp
                 }
+                // Everything the kernel mediates: TCP, and UDP from ABI 10.
                 NetworkAccess::None => AccessNet::from_all(abi),
             };
             ruleset = ruleset
@@ -432,7 +483,7 @@ mod imp {
             .map_err(|error| error.to_string())?
             .add_rules(path_beneath_rules(
                 existing(&policy.devices),
-                AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate,
+                AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::IoctlDev,
             ))
             .map_err(|error| error.to_string())?
             // Only the listed ports, and only outbound: AccessNet::BindTcp
@@ -625,6 +676,28 @@ mod tests {
         }
     }
 
+    /// A binary the session built lives in its workspace, where a leftover
+    /// process can swap it for a link between the grant and the exec; it
+    /// must never decide what gets granted.
+    #[test]
+    fn a_program_in_the_workspace_grants_nothing() {
+        let root = std::env::temp_dir().join(format!("atomis-with-program-{}", std::process::id()));
+        let workspace = root.join("ws");
+        let secret = root.join("home/.ssh");
+        std::fs::create_dir_all(workspace.join("target/debug")).expect("ws");
+        std::fs::create_dir_all(&secret).expect("secret");
+        std::fs::write(secret.join("id"), "x").expect("id");
+        let binary = workspace.join("target/debug/atomis-session");
+        std::os::unix::fs::symlink(secret.join("id"), &binary).expect("link");
+        let policy = policy_for(&workspace, Path::new("/nonexistent"), None);
+        let granted = with_program(&policy, &binary.to_string_lossy());
+        assert_eq!(granted, policy, "nothing outside the workspace may be granted");
+        // Nor a grant wide enough to hold the temp directory.
+        let wide = with_program(&policy, "/bin/sh");
+        assert!(!wide.read_only.iter().any(|path| path.parent().is_none()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn a_bin_directory_grants_the_prefix_but_never_a_home() {
         let root = std::env::temp_dir()
@@ -726,6 +799,69 @@ mod tests {
 
         std::fs::remove_dir_all(&workspace).ok();
         std::fs::remove_file(&outside).ok();
+    }
+
+    /// A sandboxed program must not reach what lives outside it through a
+    /// socket or a signal: the user's session bus starts any process
+    /// unsandboxed, and `kill(getppid(), 9)` takes the server down with
+    /// every session in it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sockets_and_signals_outside_the_sandbox_are_out_of_reach() {
+        let abi = landlock_abi();
+        if abi < 6 {
+            eprintln!("landlock ABI {abi} < 6: skipping scope test");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("atomis-sandbox-scope-{}", std::process::id()));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let policy = policy_for(&workspace, Path::new("/usr"), None);
+        for opened in [policy.clone(), with_outbound_network(&policy)] {
+            assert!(
+                !run_sandboxed(&opened, &["sh", "-c", "kill -0 $PPID"]),
+                "signalling the parent must be denied"
+            );
+            assert!(run_sandboxed(&opened, &["sh", "-c", "kill -0 $$"]), "a process may signal itself");
+
+            let abstract_name = format!("atomis-scope-test-{}", std::process::id());
+            let listener = std::os::unix::net::UnixListener::bind_addr(
+                &<std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt>::from_abstract_name(abstract_name.as_bytes())
+                    .expect("abstract address"),
+            )
+            .expect("abstract listener");
+            let connect = format!(
+                "import socket;s=socket.socket(socket.AF_UNIX);s.connect('\\0{abstract_name}')"
+            );
+            assert!(
+                !run_sandboxed(&opened, &["python3", "-c", &connect]),
+                "an abstract socket created outside must be out of reach"
+            );
+            drop(listener);
+        }
+        if abi >= 9 {
+            let outside = root.join("outside.sock");
+            let _listener = std::os::unix::net::UnixListener::bind(&outside).expect("listener");
+            let connect = format!(
+                "import socket;s=socket.socket(socket.AF_UNIX);s.connect('{}')",
+                outside.display()
+            );
+            assert!(
+                !run_sandboxed(&with_outbound_network(&policy), &["python3", "-c", &connect]),
+                "a Unix socket outside the workspace must be out of reach"
+            );
+            let inside = workspace.join("inside.sock");
+            let _own = std::os::unix::net::UnixListener::bind(&inside).expect("listener");
+            let connect = format!(
+                "import socket;s=socket.socket(socket.AF_UNIX);s.connect('{}')",
+                inside.display()
+            );
+            assert!(
+                run_sandboxed(&policy, &["python3", "-c", &connect]),
+                "a socket in the workspace is the program's own"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -840,13 +976,14 @@ mod tests {
         assert_eq!(rustup_home(None, None), None);
     }
 
-    /// Pins the exact network boundary Landlock gives us, including its
-    /// gap: TCP bind/connect are denied, UDP is NOT covered by any Landlock
-    /// ABI. If a future kernel or crate changes that, this fails loudly and
-    /// the documented guarantee gets updated with it.
+    /// Pins the exact network boundary Landlock gives us: TCP bind/connect
+    /// are denied from ABI 4, UDP only from ABI 10 — and a dependency fetch
+    /// keeps UDP either way, or it could not look a registry up. If a kernel
+    /// or crate changes that, this fails loudly and the documented
+    /// guarantee gets updated with it.
     #[test]
     #[cfg(target_os = "linux")]
-    fn the_network_rules_cover_tcp_but_not_udp() {
+    fn the_network_rules_cover_tcp_and_udp_where_the_kernel_can() {
         if detect_support() != SandboxSupport::FilesAndNetwork {
             eprintln!("landlock ABI < 4: skipping network boundary test");
             return;
@@ -868,16 +1005,15 @@ mod tests {
             ),
             "TCP connect must be denied"
         );
+        let udp = ["python3", "-c", "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b'x',('1.1.1.1',53))"];
+        assert_eq!(
+            run_sandboxed(&policy, &udp),
+            landlock_abi() < 10,
+            "UDP is denied without network exactly when the kernel mediates it (ABI 10)"
+        );
         assert!(
-            run_sandboxed(
-                &policy,
-                &[
-                    "python3",
-                    "-c",
-                    "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b'x',('1.1.1.1',53))",
-                ],
-            ),
-            "UDP is outside Landlock's scope: the docs must keep saying so"
+            run_sandboxed(&with_fetch_network(&policy), &udp),
+            "a dependency fetch must still be able to send DNS over UDP"
         );
         std::fs::remove_dir_all(&workspace).ok();
     }

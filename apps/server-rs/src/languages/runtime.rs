@@ -103,7 +103,9 @@ pub const RUNTIME_FILES: [&str; 7] = [
 /// session failed on a missing runtime until the page was reloaded.
 pub async fn reset_generated(root: &Path) -> std::io::Result<()> {
     let generated = root.join("generated");
-    tokio::fs::create_dir_all(&generated).await?;
+    // A `generated` the program swapped for a link would have this loop
+    // empty whatever the link names.
+    crate::exec::beneath::create_dir_all(root, &generated).await?;
     let mut entries = tokio::fs::read_dir(&generated).await?;
     while let Some(entry) = entries.next_entry().await? {
         if RUNTIME_FILES.iter().any(|name| entry.file_name() == *name) {
