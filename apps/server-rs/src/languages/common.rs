@@ -298,6 +298,27 @@ pub(crate) fn lock_parser<'m, 'p>(parser: &'m std::sync::Mutex<MarkerParser<'p>>
     parser.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A run's probe reader: fed by the fd-3 callback, and truncated by the one
+/// the supervisor calls when fd 3 passes its byte cap — hence the lock.
+/// Either cap, by bytes or by count, sends the truncation notice once.
+pub(crate) fn probe_reader<'a>(
+    forwarder: &'a mut ProbeForwarder,
+    events: &Events,
+) -> std::sync::Mutex<ProbeReader<'a>> {
+    let notice = events.clone();
+    std::sync::Mutex::new(
+        ProbeReader::new(Box::new(move |event| forwarder.forward(event))).on_truncated(Box::new(
+            move || {
+                let _ = notice.send(crate::languages::runtime::probes_truncated_notice());
+            },
+        )),
+    )
+}
+
+pub(crate) fn lock_reader<'m, 'p>(reader: &'m std::sync::Mutex<ProbeReader<'p>>) -> std::sync::MutexGuard<'m, ProbeReader<'p>> {
+    reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub struct ExecuteConfig {
     pub command: String,
     pub sandbox: Option<std::sync::Arc<crate::exec::sandbox::SandboxPolicy>>,
@@ -364,11 +385,10 @@ pub async fn execute_program(
     let stdout_parser = std::sync::Mutex::new(stdout_parser);
     let stderr_parser = std::sync::Mutex::new(stderr_parser);
     let (result, probe_error) = {
-        let forwarder = &mut forwarder;
-        let mut probe_reader = ProbeReader::new(Box::new(move |event| forwarder.forward(event)));
+        let probe_reader = probe_reader(&mut forwarder, events);
         let stdout_ref = &stdout_parser;
         let stderr_ref = &stderr_parser;
-        let reader_ref = &mut probe_reader;
+        let reader_ref = &probe_reader;
         let parse_stdout = config.parse_stdout_markers;
         let result = supervisor::run_with_stdin(
             &config.command,
@@ -394,7 +414,8 @@ pub async fn execute_program(
                         }
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock_parser(stderr_ref).push(chunk))),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
+                    probe: Some(Box::new(move |chunk: &[u8]| lock_reader(reader_ref).push(chunk))),
+                    probe_capped: Some(Box::new(move || lock_reader(reader_ref).truncate())),
                     quiet: Some(Box::new(move || {
                         lock_parser(stdout_ref).release();
                         lock_parser(stderr_ref).release();
@@ -404,6 +425,7 @@ pub async fn execute_program(
             config.stdin,
         )
         .await;
+        let mut probe_reader = lock_reader(&probe_reader);
         probe_reader.end();
         (result, probe_reader.error.clone())
     };
@@ -982,6 +1004,159 @@ mod aborted_message_tests {
 }
 
 #[cfg(test)]
+mod probe_cap_tests {
+    use super::*;
+
+    struct Ran {
+        outcome: Option<crate::languages::runtime::RunnerOutcome>,
+        probe_error: Option<String>,
+        stdout: String,
+        probes: usize,
+        /// The last value and hit count the client was given, per name.
+        last: HashMap<String, (String, u32)>,
+        notices: Vec<AppDiagnostic>,
+    }
+
+    /// Runs `command` the way every runner runs a program, and sorts what
+    /// it reported.
+    async fn execute(command: &str, args: Vec<String>, env: Vec<(String, String)>) -> Ran {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let execution = execute_program(
+            &[],
+            &HashMap::new(),
+            &cancel,
+            &events,
+            ExecuteConfig {
+                command: command.to_string(),
+                sandbox: None,
+                args,
+                cwd: std::env::temp_dir(),
+                env,
+                timeout_ms: 30_000,
+                parse_stdout_markers: true,
+                stdin: supervisor::Stdin::Null,
+            },
+        )
+        .await;
+        let mut metrics = RunResult::default();
+        let outcome = classify_execution(&mut metrics, &execution, &cancel);
+        drop(events);
+        let mut ran = Ran {
+            outcome,
+            probe_error: execution.probe_error,
+            stdout: String::new(),
+            probes: 0,
+            last: HashMap::new(),
+            notices: Vec::new(),
+        };
+        while let Some(event) = received.recv().await {
+            match event {
+                RunnerEvent::Probe { raw, count, .. } => {
+                    ran.probes += 1;
+                    ran.last.insert(raw.name, (raw.preview, count));
+                }
+                RunnerEvent::Output { stream: Stream::Stdout, chunk, .. } => ran.stdout.push_str(&chunk),
+                RunnerEvent::Diagnostic { owner, diagnostics } if owner == "probes" => {
+                    ran.notices.extend(diagnostics);
+                }
+                _ => {}
+            }
+        }
+        ran
+    }
+
+    /// A probe record whose preview is `preview_bytes` long.
+    fn flood(records: usize, preview_bytes: usize) -> Vec<String> {
+        let line = format!(
+            r#"{{"protocolVersion":1,"kind":"probe_value","probeId":"p","name":"x","line":1,"column":1,"typeName":"int","preview":"{}","truncated":false,"sequence":0}}"#,
+            "1".repeat(preview_bytes)
+        );
+        vec!["-c".into(), format!("yes '{line}' | head -n {records} >&3; echo done")]
+    }
+
+    async fn assert_runs_on_with_one_notice(args: Vec<String>, kept_at_most: usize) {
+        let ran = execute("sh", args, Vec::new()).await;
+        assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
+        assert_eq!(ran.probe_error, None);
+        assert_eq!(ran.stdout, "done\n");
+        assert!(ran.probes > 0 && ran.probes <= kept_at_most, "{} probes kept", ran.probes);
+        assert_eq!(ran.notices.len(), 1);
+        assert_eq!(ran.notices[0].severity, Severity::Information);
+        assert!(ran.notices[0].message.starts_with("Inline values truncated"));
+    }
+
+    #[tokio::test]
+    async fn a_run_within_what_the_runtimes_send_keeps_every_record() {
+        // A run's budget plus a final value for each of 150 probes, with
+        // ~200-byte previews: ~4 MB. The old 1 MiB cap cut these short.
+        let ran = execute("sh", flood(10_150, 200), Vec::new()).await;
+        assert_eq!(ran.probes, 10_150);
+        assert!(ran.notices.is_empty());
+    }
+
+    // What an unthrottled runtime in a hot loop sends. Either cap used to
+    // kill the run and show it as a runtime error ("probes limit
+    // exceeded"); now the program runs on and the values stop.
+    #[tokio::test]
+    async fn a_run_past_the_probe_count_cap_finishes_normally_with_one_notice() {
+        let records = crate::languages::ndjson::MAX_PROBE_EVENTS as usize + 10_000;
+        assert_runs_on_with_one_notice(flood(records, 1), crate::languages::ndjson::MAX_PROBE_EVENTS as usize).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_past_the_probe_byte_cap_finishes_normally_with_one_notice() {
+        // 4 KB records: the 16 MiB cap comes long before the count.
+        assert_runs_on_with_one_notice(flood(10_000, 4096), 16 * 1024 * 1024 / 4096).await;
+    }
+
+    /// The issue's repro, through the real Python instrumenter and runtime:
+    /// 40,000 probe hits were killed around iteration 2,500.
+    #[tokio::test]
+    async fn the_python_probe_heavy_loop_prints_and_succeeds() {
+        let have_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !have_python {
+            return;
+        }
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = std::env::temp_dir().join(format!("atomis-probe-cap-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("source.py"),
+            "def f(n): y=n*2; return y\nfor i in range(20000): x = f(i)\nprint(x)\n",
+        )
+        .unwrap();
+        let instrumented = std::process::Command::new("python3")
+            .arg(repo.join("python/instrumenter/pylive_instrument.py"))
+            .args(["--input", "source.py", "--output", "main.py", "--source-map", "map.json"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(instrumented.status.success(), "{}", String::from_utf8_lossy(&instrumented.stderr));
+        std::fs::copy(repo.join("python/runtime/sitecustomize.py"), dir.join("sitecustomize.py")).unwrap();
+        let ran = execute(
+            "python3",
+            vec![dir.join("main.py").to_string_lossy().into_owned()],
+            vec![("PYTHONPATH".into(), dir.to_string_lossy().into_owned())],
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
+        assert_eq!(ran.probe_error, None);
+        assert_eq!(ran.stdout, "39998\n");
+        // The inline values are the last iteration's, with every hit
+        // counted, from a few hundred records rather than 40,000.
+        assert_eq!(ran.last["x"], ("39998".to_string(), 20_000));
+        assert_eq!(ran.last["y"], ("39998".to_string(), 20_000));
+        assert!(ran.probes < 1_000, "{} records", ran.probes);
+        assert!(ran.notices.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod quiet_release_tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -1218,6 +1393,22 @@ mod editor_column_tests {
         let mut at_end = vec![diagnostic(6, end)];
         editor_columns(&mut at_end, &root, &files, ColumnUnit::Bytes, true);
         assert_eq!(at_end[0].column, source.split('\n').nth(5).unwrap().len() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_flush_put_at_the_top_of_main_shifts_no_line_or_column() {
+        // The instrumenter puts the flush right after main's brace, on the
+        // same line: an error after it on that line still lands on its
+        // source column, and the lines below keep their numbers.
+        let source = "package main\n\nfunc main() { x := nope; _ = x }\n\nfunc f() { y := alsoNope }\n";
+        let generated = "package main\n\nfunc main() { defer __atomis_flush(); x := nope; __atomis_probe(\"id\", 3, 15, \"x\", x); _ = x }\n\nfunc f() { y := alsoNope; __atomis_probe(\"id\", 5, 12, \"y\", y) }\n";
+        let (root, files) = project(source, Some(generated));
+        let at = |text: &str, line: usize, needle: &str| text.split('\n').nth(line).unwrap().find(needle).unwrap() as u32 + 1;
+        let mut diagnostics = vec![diagnostic(3, at(generated, 2, "nope")), diagnostic(5, at(generated, 4, "alsoNope"))];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, at(source, 2, "nope"));
+        assert_eq!(diagnostics[1].column, at(source, 4, "alsoNope"));
         let _ = std::fs::remove_dir_all(root);
     }
 

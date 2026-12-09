@@ -609,6 +609,10 @@ fn selected(id: *const [32]u8, manual_ids: []const []const u8) bool {
     return false;
 }
 
+/// Put at the top of `main`: past its first hits a probe keeps only its
+/// latest value, and this sends what is still waiting when main returns.
+const flush_snippet = " defer @import(\"runzig_runtime.zig\").flush();";
+
 pub fn instrument(
     allocator: std.mem.Allocator,
     source: [:0]const u8,
@@ -619,7 +623,8 @@ pub fn instrument(
 ) !Result {
     if (std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").probe(") != null or
         std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSource(") != null or
-        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSourceLoop(") != null)
+        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSourceLoop(") != null or
+        std.mem.indexOf(u8, source, flush_snippet) != null)
     {
         return .{
             .generated = try allocator.dupe(u8, source[0..source.len]),
@@ -776,7 +781,7 @@ pub fn instrument(
 
     const Insertion = struct {
         offset: usize,
-        kind: enum { probe, comment_open, log_block_open, log_marker },
+        kind: enum { probe, comment_open, log_block_open, log_marker, flush },
         probe_index: usize = 0,
         line: usize = 0,
         column: usize = 0,
@@ -787,6 +792,17 @@ pub fn instrument(
     defer insertions.deinit(allocator);
     for (probes.items, 0..) |probe, probe_index| {
         if (probe.insertion_byte) |offset| try insertions.append(allocator, .{ .offset = offset, .kind = .probe, .probe_index = probe_index });
+    }
+    for (tree.rootDecls()) |decl| {
+        if (tree.nodeTag(decl) != .fn_decl) continue;
+        var proto_buffer: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&proto_buffer, decl) orelse continue;
+        const name = proto.name_token orelse continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(name), "main")) continue;
+        const body = tree.nodeData(decl).node_and_node[1];
+        const lbrace = tree.nodeMainToken(body);
+        if (tree.tokenTag(lbrace) != .l_brace) continue;
+        try insertions.append(allocator, .{ .offset = tree.tokenStart(lbrace) + 1, .kind = .flush });
     }
 
     // Append a private marker after direct std.debug.print/std.log statements in the
@@ -890,6 +906,7 @@ pub fn instrument(
         copied = insertion.offset;
         switch (insertion.kind) {
             .comment_open => try generated.appendSlice(allocator, "// atomis: observed discard "),
+            .flush => try generated.appendSlice(allocator, flush_snippet),
             .log_block_open => try generated.appendSlice(allocator, "{ "),
             .log_marker => {
                 var snippet: [384]u8 = undefined;
@@ -921,6 +938,26 @@ pub fn instrument(
         .probes = try probes.toOwnedSlice(allocator),
         .parse_diagnostics = &.{},
     };
+}
+
+test "main sends what its probes still hold when it returns" {
+    const source: [:0]const u8 = "const std = @import(\"std\");\npub fn main() !void {\n    const x: i32 = 2;\n    _ = x;\n}\nfn helper() void {}\nconst S = struct {\n    fn main() void {}\n};\n";
+    const result = try instrument(std.testing.allocator, source, "file:///main.zig", true, &.{}, 0);
+    defer {
+        if (result.generated) |generated| std.testing.allocator.free(generated);
+        for (result.probes) |probe| std.testing.allocator.free(probe.name);
+        std.testing.allocator.free(result.probes);
+    }
+    const generated = result.generated.?;
+    try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn main() !void {" ++ flush_snippet ++ "\n") != null);
+    // Only the file's own main: a method named main is not the program's.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "flush()"));
+    try std.testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, generated, "\n"));
+    const generated_z = try std.testing.allocator.dupeZ(u8, generated);
+    defer std.testing.allocator.free(generated_z);
+    const again = try instrument(std.testing.allocator, generated_z, "file:///main.zig", true, &.{}, 0);
+    defer std.testing.allocator.free(again.generated.?);
+    try std.testing.expectEqualStrings(generated, again.generated.?);
 }
 
 test "instruments local declarations and preserves lines" {

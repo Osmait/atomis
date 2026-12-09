@@ -13,6 +13,7 @@
 import type * as Rust from "./generated/index.js";
 import type {
 	AppDiagnostic,
+	CreateSessionRequest,
 	CreateSessionResponse,
 	Dependency,
 	DepsState,
@@ -22,6 +23,7 @@ import type {
 	ProjectFile,
 	RunResult,
 	RunState,
+	RuntimeClientMessage,
 	RuntimeServerEvent,
 	TestCase,
 	TestStatus,
@@ -48,6 +50,25 @@ type Identical<A, B> = (<G>() => G extends A ? 1 : 2) extends <
 
 type Assignable<A, B> = [A] extends [B] ? true : false;
 
+/** Fields a sender writes that the receiver has no field for, per message type. */
+type ExtraKeys<A, B> = A extends { type: infer K }
+	? Exclude<keyof A, keyof Extract<B, { type: K }>>
+	: Exclude<keyof A, keyof B>;
+
+type OptionalKeys<T> = {
+	[K in keyof T]-?: Partial<Pick<T, K>> extends Pick<T, K> ? K : never;
+}[keyof T];
+
+/**
+ * `T` as a sender may write it: zod infers an optional field as
+ * `?: X | undefined`, and `JSON.stringify` drops a property whose value is
+ * undefined, so on the wire that is the field left out. Required fields
+ * stay exactly as they are.
+ */
+type Sendable<T> = T extends T
+	? Omit<T, OptionalKeys<T>> & { [K in OptionalKeys<T>]?: T[K] | undefined }
+	: never;
+
 export type WireContract = [
 	Expect<Identical<AppDiagnostic, Rust.AppDiagnostic>>,
 	Expect<Identical<Dependency, Rust.Dependency>>,
@@ -69,6 +90,22 @@ export type WireContract = [
 	 * narrower type is a promise Rust does not make.
 	 */
 	Expect<Assignable<CreateSessionResponse, Rust.CreateSessionResponse>>,
+
+	/**
+	 * What the client sends must be what the server takes. Assignable, not
+	 * identical: the client's zod schemas are narrower (bounds, formats)
+	 * than the Rust types, and never wider.
+	 */
+	Expect<Assignable<CreateSessionRequest, Rust.CreateSessionRequest>>,
+	Expect<Assignable<RuntimeClientMessage, Sendable<Rust.RuntimeClientMessage>>>,
+	/**
+	 * Nor may it carry a field the server does not have: `deny_unknown_fields`
+	 * refuses the session request, and a message's extra field is ignored.
+	 */
+	Expect<Identical<ExtraKeys<CreateSessionRequest, Rust.CreateSessionRequest>, never>>,
+	Expect<Identical<ExtraKeys<RuntimeClientMessage, Rust.RuntimeClientMessage>, never>>,
+	/** And no message the server takes is missing from the client's union. */
+	Expect<Identical<RuntimeClientMessage["type"], Rust.RuntimeClientMessage["type"]>>,
 
 	/**
 	 * The union that grew apart twice this week. The client side is a

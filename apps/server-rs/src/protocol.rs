@@ -263,24 +263,31 @@ pub enum WorkspaceScaffold {
 #[cfg_attr(test, ts(export, export_to = "../../../packages/protocol/src/generated/"))]
 #[serde(deny_unknown_fields)]
 pub struct CreateSessionRequest {
+    #[cfg_attr(test, ts(optional))]
     pub language: Option<Language>,
+    #[cfg_attr(test, ts(optional))]
     pub scaffold: Option<WorkspaceScaffold>,
     /// Attach to a persistent workspace instead of a throwaway session.
+    #[cfg_attr(test, ts(optional))]
     pub workspace: Option<String>,
     /// Restore a local mirror into a NEW scratch session only.
+    #[cfg_attr(test, ts(optional))]
     pub files: Option<Vec<SourceFile>>,
     /// The new scratch session's Input text (a demo's). Never a workspace's:
     /// that one keeps its own.
+    #[cfg_attr(test, ts(optional))]
     pub input: Option<String>,
     /// Packages the new scratch session installs when its runtime socket
     /// attaches, before its first run (a demo built on a framework). Each is
     /// what the Dependencies view would take; `name[a,b]` asks Cargo for
     /// features a and b.
+    #[cfg_attr(test, ts(optional))]
     pub dependencies: Option<Vec<String>>,
     /// The expired session of the same workspace this one replaces, with
     /// its token as proof: the workspace's run of writes from that session
     /// continues as this one's, so replaying edits whose acknowledgement
     /// was lost is not mistaken for a conflict.
+    #[cfg_attr(test, ts(optional))]
     pub continues: Option<SessionCredentials>,
 }
 
@@ -514,6 +521,7 @@ pub enum RuntimeClientMessage {
         version: u64,
         #[expect(dead_code, reason = "sent by the client for every run; no run branches on why it was asked for")]
         reason: RunReason,
+        #[cfg_attr(test, ts(optional))]
         language: Option<Language>,
         /// The program reads what the user types (stdin.write) rather than
         /// the Input text, with minutes rather than seconds to wait for it.
@@ -554,8 +562,10 @@ pub enum RuntimeClientMessage {
         #[serde(rename = "manualProbeIds")]
         manual_probe_ids: Vec<String>,
         #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
         sandbox: Option<bool>,
         #[serde(default)]
+        #[cfg_attr(test, ts(optional))]
         network: Option<bool>,
         /// Run the program as a server, reached through the HTTP proxy.
         #[serde(default)]

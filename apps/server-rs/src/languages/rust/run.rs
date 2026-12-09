@@ -906,6 +906,7 @@ async fn run_tests(
                     })),
                     stderr: None,
                     probe: None,
+                    probe_capped: None,
                     quiet: None,
                 },
             },

@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -30,8 +30,28 @@ use crate::state::AppState;
 /// A request the program has not answered by then is answered for it.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The largest request body forwarded.
+/// The largest request body forwarded. Enforced here, on the stream: the
+/// body is never buffered, so axum's `DefaultBodyLimit` does not apply.
 pub const MAX_PROXY_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+fn too_large() -> Response {
+    refuse(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &format!("The request body exceeds {} MiB", MAX_PROXY_BODY_BYTES / (1024 * 1024)),
+    )
+}
+
+/// Whether the upstream request failed because its body ran past the cap.
+fn body_over_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
 
 static CLIENT: LazyLock<Client<HttpConnector, Body>> = LazyLock::new(|| {
     Client::builder(hyper_util::rt::TokioExecutor::new()).build(HttpConnector::new())
@@ -55,21 +75,26 @@ fn forwardable(name: &HeaderName) -> bool {
 }
 
 /// `/api/sessions/{id}/http`: the program's root.
-pub(crate) async fn http_proxy_root(
-    state: State<Arc<AppState>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    forward(state, id, String::new(), request).await
+pub(crate) async fn http_proxy_root(state: State<Arc<AppState>>, request: Request) -> Response {
+    forward(state, request).await
 }
 
 /// `/api/sessions/{id}/http/{*path}`.
-pub(crate) async fn http_proxy(
-    state: State<Arc<AppState>>,
-    Path((id, path)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    forward(state, id, path, request).await
+pub(crate) async fn http_proxy(state: State<Arc<AppState>>, request: Request) -> Response {
+    forward(state, request).await
+}
+
+/// The session id and the program's path, as the request spelled them.
+/// Not through `Path`, which percent-decodes: `my%20file.txt` then is no
+/// URI at all, `%2F` becomes a separator and `%3F` the start of a query —
+/// the program must get the path the client sent.
+fn raw_target(uri_path: &str) -> Option<(&str, &str)> {
+    let rest = uri_path.strip_prefix("/api/sessions/")?;
+    let (id, rest) = rest.split_once('/')?;
+    match rest.strip_prefix("http")? {
+        "" => Some((id, "")),
+        tail => Some((id, tail.strip_prefix('/')?)),
+    }
 }
 
 /// Atomis's own answer, marked so the page can tell it from the
@@ -83,7 +108,10 @@ fn refuse(status: StatusCode, error: &str) -> Response {
         .into_response()
 }
 
-async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, request: Request) -> Response {
+async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let Some((id, path)) = raw_target(request.uri().path()).map(|(id, path)| (id.to_string(), path.to_string())) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid path");
+    };
     let headers = request.headers();
     let safe = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let origin = if safe { origin_ok_read(&state, headers) } else { origin_ok(&state, headers) };
@@ -106,7 +134,17 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
     let Ok(target) = format!("http://127.0.0.1:{port}/{path}{query}").parse::<Uri>() else {
         return refuse(StatusCode::BAD_REQUEST, "Invalid path");
     };
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if declared.is_some_and(|length| length > MAX_PROXY_BODY_BYTES as u64) {
+        return too_large();
+    }
     let (parts, body) = request.into_parts();
+    // A chunked body says nothing up front: it is cut off at the cap.
+    let body = Body::new(http_body_util::Limited::new(body, MAX_PROXY_BODY_BYTES));
     let mut upstream = axum::http::Request::builder().method(parts.method).uri(target);
     for (name, value) in &parts.headers {
         if forwardable(name) {
@@ -128,6 +166,7 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
                 &format!("The program did not answer within {} s", PROXY_TIMEOUT.as_secs()),
             )
         }
+        Ok(Err(error)) if body_over_limit(&error) => return too_large(),
         Ok(Err(_)) => {
             return refuse(
                 StatusCode::BAD_GATEWAY,
@@ -400,5 +439,118 @@ mod tests {
         for name in ["x-atomis-token", "x-atomis-session", "host", "connection", "transfer-encoding"] {
             assert!(!crosses(name), "{name} must not reach the program");
         }
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+    use crate::domain::session::SessionSettings;
+    use std::sync::atomic::AtomicUsize;
+
+    const PORT: u16 = 4317;
+
+    /// A program that answers with the length of the body it got, and
+    /// counts the requests that reached it.
+    async fn program(reached: Arc<AtomicUsize>) -> u16 {
+        let app = axum::Router::new()
+            .fallback(move |request: Request| {
+                let reached = Arc::clone(&reached);
+                async move {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    let path = request.uri().path().to_string();
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap_or_default();
+                    format!("{} {path}", body.len())
+                }
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    const SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+    async fn state_with_program(port: u16) -> Arc<AppState> {
+        let state = Arc::new(AppState::new(None));
+        state.port.store(PORT, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("atomis-proxy-test-{}", crate::util::random_hex(8)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        let mut session = Arc::into_inner(session).expect("sole owner");
+        session.id = SESSION.into();
+        session.http_port = port;
+        state.sessions.register(Arc::new(session)).await;
+        state
+    }
+
+    fn post(path: &str, body: Body, length: Option<usize>) -> Request {
+        let mut request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/sessions/{SESSION}/http/{path}"))
+            .header(header::HOST, "127.0.0.1:4317")
+            .header(header::ORIGIN, "http://127.0.0.1:4317")
+            .header("x-atomis-session", "t");
+        if let Some(length) = length {
+            request = request.header(header::CONTENT_LENGTH, length);
+        }
+        request.body(body).unwrap()
+    }
+
+    async fn text(response: Response) -> String {
+        String::from_utf8(axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    /// The program never asked for a limit; Atomis promised one. Pre-fix
+    /// any size reached the program: nothing buffered the body, so the
+    /// route's `DefaultBodyLimit` never applied.
+    #[tokio::test]
+    async fn a_body_past_the_cap_never_reaches_the_program() {
+        let reached = Arc::new(AtomicUsize::new(0));
+        let state = state_with_program(program(Arc::clone(&reached)).await).await;
+
+        let size = MAX_PROXY_BODY_BYTES + 1;
+        let declared = post("upload", Body::from(vec![b'x'; size]), Some(size));
+        let response = forward(State(Arc::clone(&state)), declared).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(reached.load(Ordering::SeqCst), 0, "refused before anything was sent");
+
+        // Chunked: no length up front, cut off at the cap.
+        let chunk = vec![b'x'; 1024 * 1024];
+        let chunks = (0..9).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+        let streamed = post("upload", Body::from_stream(futures_util::stream::iter(chunks)), None);
+        let response = forward(State(Arc::clone(&state)), streamed).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Up to the cap, all of it arrives.
+        let fits = post("upload", Body::from(vec![b'x'; MAX_PROXY_BODY_BYTES]), Some(MAX_PROXY_BODY_BYTES));
+        let response = forward(State(Arc::clone(&state)), fits).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(text(response).await, format!("{MAX_PROXY_BODY_BYTES} /upload"));
+    }
+
+    /// Pre-fix the tail went through `Path`, which decodes it: a space made
+    /// the target no URI at all (400), and `%2F` / `%3F` changed what the
+    /// program was asked for.
+    #[tokio::test]
+    async fn the_program_gets_the_path_as_it_was_sent() {
+        use tower::ServiceExt;
+        let state = state_with_program(program(Arc::new(AtomicUsize::new(0))).await).await;
+        let app = axum::Router::new()
+            .route("/api/sessions/{id}/http/{*path}", axum::routing::any(http_proxy))
+            .with_state(state);
+        for path in ["files/my%20file.txt", "a%2Fb", "what%3F", "caf%C3%A9", "bytes%FF"] {
+            let response = app.clone().oneshot(post(path, Body::empty(), None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(text(response).await, format!("0 /{path}"));
+        }
+    }
+
+    #[test]
+    fn the_target_is_read_from_the_raw_path() {
+        assert_eq!(raw_target("/api/sessions/abc/http"), Some(("abc", "")));
+        assert_eq!(raw_target("/api/sessions/abc/http/"), Some(("abc", "")));
+        assert_eq!(raw_target("/api/sessions/abc/http/a%2Fb/c"), Some(("abc", "a%2Fb/c")));
+        assert_eq!(raw_target("/api/sessions/abc/httpx"), None);
     }
 }

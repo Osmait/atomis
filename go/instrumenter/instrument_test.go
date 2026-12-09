@@ -179,7 +179,7 @@ func TestEveryGeneratedSampleParses(t *testing.T) {
 // a type or a package does not compile.
 func typeChecks(t *testing.T, generated string) {
 	t.Helper()
-	stubs := "\nfunc __atomis_log(args ...any)      {}\nfunc __atomis_log_loop(args ...any) {}\nfunc __atomis_probe(args ...any)    {}\n"
+	stubs := "\nfunc __atomis_log(args ...any)      {}\nfunc __atomis_log_loop(args ...any) {}\nfunc __atomis_probe(args ...any)    {}\nfunc __atomis_flush()               {}\n"
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", generated+stubs, 0)
 	if err != nil {
@@ -235,6 +235,34 @@ func main() {
 	}
 	if !strings.Contains(result.Generated, `"n", n)`) {
 		t.Fatalf("a selector condition should name its receiver:\n%s", result.Generated)
+	}
+}
+
+func TestMainFlushesWhatProbesStillHold(t *testing.T) {
+	result := Instrument("package main\n\nfunc main() {\n\tx := 1\n\t_ = x\n}\n\nfunc (s S) main() {}\n\ntype S struct{}\n", "file:///main.go", true, nil, 1)
+	if !strings.Contains(result.Generated, "func main() { defer __atomis_flush();\n") {
+		t.Fatalf("main does not flush:\n%s", result.Generated)
+	}
+	if strings.Count(result.Generated, "__atomis_flush") != 1 {
+		t.Fatalf("a method named main flushes too:\n%s", result.Generated)
+	}
+	typeChecks(t, result.Generated)
+	again := Instrument(result.Generated, "file:///main.go", true, nil, 1)
+	if again.Generated != result.Generated {
+		t.Fatal("instrumented output is instrumented again")
+	}
+	other := Instrument("package util\n\nfunc main() {}\n", "file:///util.go", true, nil, 1)
+	if strings.Contains(other.Generated, "__atomis_flush") {
+		t.Fatal("a main outside package main flushes")
+	}
+	// A main that has no probe keeps only the flush, and must pass through
+	// too: the flush alone marks a file as generated.
+	bare := Instrument("package main\n\nfunc main() {}\n", "file:///main.go", true, nil, 1)
+	if bare.Generated != "package main\n\nfunc main() { defer __atomis_flush();}\n" {
+		t.Fatalf("bare main:\n%s", bare.Generated)
+	}
+	if Instrument(bare.Generated, "file:///main.go", true, nil, 1).Generated != bare.Generated {
+		t.Fatal("a flushed main is flushed again")
 	}
 }
 

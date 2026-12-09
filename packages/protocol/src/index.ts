@@ -174,14 +174,21 @@ export type SandboxSupport = (typeof sandboxSupports)[number];
 export const workspaceScaffolds = ["demo", "minimal"] as const;
 export type WorkspaceScaffold = (typeof workspaceScaffolds)[number];
 
-export const createSessionRequestSchema = z
-	.object({
-		language: z.enum(languages).default("zig"),
-		scaffold: z.enum(workspaceScaffolds).default("demo"),
-		/** Attach to a persistent workspace instead of a throwaway session. */
-		workspace: z.string().length(32).optional(),
-	})
-	.strict();
+/** The body of `POST /api/sessions` (protocol.rs `CreateSessionRequest`). */
+export interface CreateSessionRequest {
+	language?: Language;
+	scaffold?: WorkspaceScaffold;
+	/** Attach to a persistent workspace instead of a throwaway session. */
+	workspace?: string;
+	/** Restore a local mirror into a NEW scratch session only. */
+	files?: { path: string; source: string }[];
+	/** The new scratch session's Input text. Never a workspace's. */
+	input?: string;
+	/** Packages the new scratch session installs before its first run. */
+	dependencies?: string[];
+	/** The expired session of the same workspace this one replaces. */
+	continues?: { sessionId: string; authToken: string };
+}
 
 /** A persistent workspace: files (and its toolchain caches) survive. */
 export interface WorkspaceMeta {

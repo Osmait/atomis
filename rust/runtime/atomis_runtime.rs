@@ -6,13 +6,148 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_PREVIEW: usize = 512;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// A probe in a hot loop must not send every hit: that was a record (a
+/// write, server work) per iteration, and the server cut the run off. Each
+/// probe sends its first hits as they happen; past those it keeps only its
+/// latest value (formatted, so bounded), sent at most every FLUSH_INTERVAL
+/// while the program hits probes and once more when `main` returns or
+/// unwinds (the instrumenter puts a `FlushGuard` there), so the editor ends
+/// on the last value with the true hit count. MAX_RECORDS bounds what a
+/// run sends while it runs (a program with very many probes); the final
+/// flush is one per probe. `process::exit`, an abort or a signal lose what
+/// is still waiting.
+const MAX_HITS_PER_PROBE: u64 = 100;
+const MAX_RECORDS: u32 = 10_000;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+static RECORDS: AtomicU32 = AtomicU32::new(0);
+/// Every site with a value waiting or sent late, so a flush finds them.
+static SITES: Mutex<Vec<&'static Site>> = Mutex::new(Vec::new());
+static START: OnceLock<Instant> = OnceLock::new();
+/// Nanoseconds since START at which the next periodic flush is due.
+static NEXT_FLUSH: AtomicU64 = AtomicU64::new(0);
+
+/// One probe site: a static in its `atomis_probe!` expansion, so there is
+/// no lookup by id. A static inside a generic function is still one item,
+/// shared by every instantiation, like the site.
+pub struct Site {
+    hits: AtomicU64,
+    listed: AtomicBool,
+    pending: Mutex<Waiting>,
+}
+
+/// A site's latest hit not yet sent, with its number: its value and its
+/// count are one snapshot. `sent` is the highest number sent, so a late
+/// snapshot of an older hit is never sent after a newer one.
+struct Waiting {
+    hit: Option<(u64, Hit)>,
+    sent: u64,
+}
+
+pub struct Hit {
+    pub probe_id: &'static str,
+    pub name: &'static str,
+    pub line: u32,
+    pub column: u32,
+    pub preview: String,
+    pub type_name: String,
+    pub size: usize,
+    pub align: usize,
+}
+
+impl Site {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Site {
+            hits: AtomicU64::new(0),
+            listed: AtomicBool::new(false),
+            pending: Mutex::new(Waiting { hit: None, sent: 0 }),
+        }
+    }
+
+    /// Sends the hit now while the probe is in its first hits, else keeps
+    /// it as the site's latest.
+    pub fn record(&'static self, hit: Hit) {
+        let hits = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
+        if hits <= MAX_HITS_PER_PROBE
+            && RECORDS.load(Ordering::Relaxed) < MAX_RECORDS
+            && RECORDS.fetch_add(1, Ordering::Relaxed) < MAX_RECORDS
+        {
+            emit_probe(hit, hits);
+            return;
+        }
+        if let Ok(mut waiting) = self.pending.lock() {
+            // (No `Option::is_none_or`: the user's toolchain may predate it.)
+            let newer = hits > waiting.sent
+                && match &waiting.hit {
+                    Some((number, _)) => *number < hits,
+                    None => true,
+                };
+            if newer {
+                waiting.hit = Some((hits, hit));
+            }
+        }
+        if !self.listed.swap(true, Ordering::Relaxed) {
+            if let Ok(mut sites) = SITES.lock() {
+                sites.push(self);
+            }
+        }
+        let now = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
+        let due = NEXT_FLUSH.load(Ordering::Relaxed);
+        // One thread wins each tick; the others go on.
+        if now >= due
+            && NEXT_FLUSH
+                .compare_exchange(due, now + FLUSH_INTERVAL.as_nanos() as u64, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            flush(false);
+        }
+    }
+}
+
+/// Sends the latest value of every site that has one waiting: within the
+/// run's budget while the program runs, all of them at the end.
+fn flush(final_flush: bool) {
+    let sites = match SITES.lock() {
+        Ok(sites) => sites.clone(),
+        Err(_) => return,
+    };
+    for site in sites {
+        if !final_flush && RECORDS.fetch_add(1, Ordering::Relaxed) >= MAX_RECORDS {
+            return;
+        }
+        let hit = site.pending.lock().ok().and_then(|mut waiting| {
+            let (number, hit) = waiting.hit.take()?;
+            waiting.sent = number;
+            Some((number, hit))
+        });
+        match hit {
+            Some((number, hit)) => emit_probe(hit, number),
+            None if !final_flush => {
+                RECORDS.fetch_sub(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Put at the top of `main` by the instrumenter: dropped last, when main
+/// returns or unwinds, it sends what the probes still hold.
+pub struct FlushGuard;
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        flush(true);
+    }
+}
 
 /// No `unsafe` anywhere in here: this module becomes part of the user's
 /// crate, and `#![forbid(unsafe_code)]` there would refuse it. The probe
@@ -139,31 +274,24 @@ impl<T> FallbackProbe for &Wrap<&T> {
     }
 }
 
-pub fn emit_probe(
-    probe_id: &str,
-    name: &str,
-    line: u32,
-    column: u32,
-    preview: String,
-    type_name: &str,
-    size: usize,
-    align: usize,
-) {
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let (preview, truncated) = truncate_preview(preview);
+fn emit_probe(hit: Hit, hits: u64) {
+    let (preview, truncated) = truncate_preview(hit.preview);
     let mut record = String::with_capacity(preview.len() + 200);
     record.push_str("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"");
-    push_json_escaped(&mut record, probe_id);
+    push_json_escaped(&mut record, hit.probe_id);
     record.push_str("\",\"name\":\"");
-    push_json_escaped(&mut record, name);
-    record.push_str(&format!("\",\"line\":{line},\"column\":{column},\"typeName\":\""));
-    push_json_escaped(&mut record, type_name);
+    push_json_escaped(&mut record, hit.name);
+    record.push_str(&format!("\",\"line\":{},\"column\":{},\"typeName\":\"", hit.line, hit.column));
+    push_json_escaped(&mut record, &hit.type_name);
     record.push_str("\",\"preview\":\"");
     push_json_escaped(&mut record, &preview);
-    record.push_str(&format!(
-        "\",\"sizeBytes\":{size},\"alignBytes\":{align},\"truncated\":{truncated},\"sequence\":{sequence}}}\n"
-    ));
     let guard = LOCK.lock();
+    // Numbered under the write lock, so records leave in sequence order.
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    record.push_str(&format!(
+        "\",\"sizeBytes\":{},\"alignBytes\":{},\"truncated\":{truncated},\"hits\":{hits},\"sequence\":{sequence}}}\n",
+        hit.size, hit.align,
+    ));
     write_fd(3, record.as_bytes());
     drop(guard);
 }
@@ -203,20 +331,20 @@ pub fn emit_log_loop(
 #[macro_export]
 macro_rules! atomis_probe {
     ($id:expr, $line:expr, $col:expr, $name:expr, $val:expr) => {{
+        static __ATOMIS_SITE: $crate::__atomis_runtime::Site = $crate::__atomis_runtime::Site::new();
         #[allow(unused_imports)]
         use $crate::__atomis_runtime::{DebugProbe as _, FallbackProbe as _};
-        let (preview, type_name) =
-            (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
-        $crate::__atomis_runtime::emit_probe(
-            $id,
-            $name,
-            $line,
-            $col,
+        let (preview, type_name) = (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
+        __ATOMIS_SITE.record($crate::__atomis_runtime::Hit {
+            probe_id: $id,
+            name: $name,
+            line: $line,
+            column: $col,
             preview,
-            &type_name,
-            ::std::mem::size_of_val($val),
-            ::std::mem::align_of_val($val),
-        );
+            type_name,
+            size: ::std::mem::size_of_val($val),
+            align: ::std::mem::align_of_val($val),
+        });
     }};
 }
 

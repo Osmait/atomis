@@ -98,7 +98,6 @@ name = "atomis"
 version = "0.3.0"
 dependencies = [
  "log",
- "serde",
  "serde_json",
  "tauri",
  "tauri-build",

@@ -176,3 +176,125 @@ if (!ok) var shown = 1; else var hidden = 2;
 `);
 	assert.deepEqual(run.logs, ["no", "0", "1"]);
 });
+
+// The real runtime, the way the server runs a program: `node --import` it,
+// probe records on fd 3.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const RUNTIME = new URL("../runtime/atomis_runtime.mjs", import.meta.url).href;
+const runWithRuntime = (source) => {
+	const result = instrument(source, "file:///main.mjs", true, [], 1);
+	assert.ok(result.generated, JSON.stringify(result.parseDiagnostics));
+	const dir = mkdtempSync(join(tmpdir(), "tslive-runtime-"));
+	try {
+		const entry = join(dir, "main.mjs");
+		writeFileSync(entry, result.generated);
+		const ran = spawnSync(process.execPath, ["--import", RUNTIME, entry], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe", "pipe"],
+			maxBuffer: 64 * 1024 * 1024,
+		});
+		assert.equal(ran.status, 0, ran.stderr);
+		const records = String(ran.output[3]).split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line));
+		return { stdout: ran.stdout, records };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+};
+
+const lastOf = (records) =>
+	Object.fromEntries(records.map((record) => [record.name, [record.preview, record.hits]]));
+
+test("runtime: a probe-heavy loop finishes and ends on its last value", () => {
+	const run = runWithRuntime(`
+function f(n) { const y = n * 2; return y; }
+let last = 0;
+for (let i = 0; i < 20000; i++) { const x = f(i); last = x; }
+console.log(last);
+`);
+	assert.match(run.stdout, /^39998\n/);
+	// The last iteration's value with every hit counted, from a few hundred
+	// records instead of 40,000 the server cut off mid-run.
+	assert.deepEqual(lastOf(run.records), { last: ["0", 1], y: ["39998", 20000], x: ["39998", 20000] });
+	assert.ok(run.records.length < 300, `${run.records.length} records`);
+	assert.deepEqual(run.records.map((record) => record.sequence), [...Array(run.records.length).keys()]);
+	assert.deepEqual(
+		run.records.filter((record) => record.name === "x").slice(0, 100).map((record) => record.hits),
+		Array.from({ length: 100 }, (_, index) => index + 1),
+	);
+});
+
+test("runtime: a loop past the first hits shows its last iteration", () => {
+	const run = runWithRuntime(`
+let total = 0;
+for (let i = 0; i < 500; i++) { total += i; const seen = total; }
+`);
+	assert.deepEqual(lastOf(run.records).seen, ["124750", 500]);
+});
+
+test("runtime: a program that stops probing still sends its latest value", () => {
+	const run = runWithRuntime(`
+for (let i = 0; i < 250; i++) { const tick = i; }
+setTimeout(() => { process.removeAllListeners("exit"); console.log("later"); }, 300);
+`);
+	const ticks = run.records.filter((record) => record.name === "tick");
+	// With the exit flush taken away, only the timer can have sent the last
+	// value: the first hundred, the 101st (the first flush), then 249.
+	assert.deepEqual([ticks.at(-1).preview, ticks.at(-1).hits], ["249", 250]);
+	assert.equal(ticks.length, 102);
+	assert.match(run.stdout, /later/);
+});
+
+test("runtime: the latest values survive a program that patches Map and hooks inspect", () => {
+	const run = runWithRuntime(`
+Map.prototype.get = () => 0;
+Map.prototype.set = function () { return this; };
+Map.prototype[Symbol.iterator] = function* () {};
+class Loud {
+	constructor(n) { this.n = n; }
+	[Symbol.for("nodejs.util.inspect.custom")]() { const inner = this.n; return \`Loud(\${inner})\`; }
+}
+for (let i = 0; i < 300; i++) { const loud = new Loud(i); }
+`);
+	const last = lastOf(run.records);
+	assert.deepEqual(last.loud, ["Loud(299)", 300]);
+	// The inspect hook's own probe, hit while values were being sent.
+	assert.equal(last.inner[0], "299");
+});
+
+test("runtime: past the run-wide budget no probe reports more until exit", () => {
+	const functions = Array.from({ length: 150 }, (_, n) => `function f${n}(i) { const v${n} = i; return v${n}; }`);
+	const run = runWithRuntime(`${functions.join("\n")}
+const fs = [${functions.map((_, n) => `f${n}`).join(", ")}];
+for (let i = 0; i < 100; i++) for (const f of fs) f(i);
+`);
+	// 10,000 while the program ran, then each probe's waiting value.
+	assert.ok(run.records.length > 10_000 && run.records.length <= 10_151, `${run.records.length}`);
+	const last = lastOf(run.records);
+	delete last.fs;
+	assert.deepEqual(new Set(Object.values(last).map(String)), new Set(["99,100"]));
+});
+
+test("runtime: a plain object with many keys is previewed from its first keys", () => {
+	const run = runWithRuntime(`
+const wide = {};
+for (let i = 0; i < 100000; i++) wide["k" + i] = "x".repeat(200);
+const start = performance.now();
+for (let i = 0; i < 5; i++) { const copy = wide; }
+console.log(performance.now() - start);
+function looped() { const inner = { a: 1 }; inner.self = inner; return inner; }
+const cycle = looped();
+const getter = { get boom() { throw new Error("ran a getter"); }, n: 1 };
+`);
+	// Inspecting all 100k keys took over 200 ms a probe, for 512 characters.
+	assert.ok(Number(run.stdout.split("\n")[0]) < 500, run.stdout);
+	const previews = Object.fromEntries(run.records.map((record) => [record.name, record]));
+	assert.equal(previews.copy.truncated, true);
+	assert.ok(previews.copy.preview.startsWith(`{ k0: '${"x".repeat(200)}', k1: '`));
+	// What the cut keeps is what the whole object showed.
+	assert.equal(previews.cycle.preview, "<ref *1> { a: 1, self: [Circular *1] }");
+	assert.equal(previews.getter.preview, "{ boom: [Getter], n: 1 }");
+});

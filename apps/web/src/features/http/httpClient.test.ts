@@ -85,6 +85,15 @@ describe("httpClient", () => {
 		expect(calls[0]?.init.body).toBeUndefined();
 	});
 
+	it("gives up on an answer whose body never ends", async () => {
+		// A server-sent event stream: headers at once, a body that never
+		// finishes. Pre-fix the panel waited on it forever, stuck sending.
+		const endless = fakeFetch(new Response(new ReadableStream()));
+		const exchange = await sendHttp(session, { method: "GET", path: "/events", headers: "", body: "" }, 1, endless.fetcher, 20);
+		expect(exchange.error).toMatch(/^No complete answer within/);
+		expect(endless.calls[0]?.init.signal?.aborted).toBe(true);
+	});
+
 	it("tells Atomis's own failure from the program's answer", async () => {
 		const proxied = fakeFetch(
 			new Response('{"error":"Nothing is listening on port 21000."}', {

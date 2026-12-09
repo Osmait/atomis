@@ -15,8 +15,10 @@ export function useHttpPanel(session: CreateSessionResponse | undefined) {
 	const [history, setHistory] = useState<HttpExchange[]>([]);
 	const [sending, setSending] = useState(false);
 	const nextId = useRef(0);
+	const sessionRef = useRef(session);
 
 	useEffect(() => {
+		sessionRef.current = session;
 		setDraft(EMPTY_DRAFT);
 		setHistory([]);
 		setSending(false);
@@ -26,6 +28,9 @@ export function useHttpPanel(session: CreateSessionResponse | undefined) {
 		if (!session) return;
 		setSending(true);
 		const exchange = await sendHttp(session, draft, ++nextId.current);
+		// An answer from the session before a switch belongs to its history,
+		// which is gone: not to the new session's.
+		if (sessionRef.current !== session) return;
 		setSending(false);
 		setHistory((previous) => [exchange, ...previous].slice(0, HISTORY));
 	}, [draft, session]);

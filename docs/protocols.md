@@ -47,7 +47,11 @@ Server events include authoritative `project.files` catalogs, `run.state`, `prob
 
 ## Native probe channel
 
-The child inherits fd 1 for stdout, fd 2 for stderr/panics, and fd 3 for NDJSON probe records. Node adds session, run, version, timestamp and execution count. Records are capped at 64 KiB; the run channel is capped at 1 MiB and 10,000 events. The test binary uses the same fd 3 channel for its `test_start`/`test_result`/`test_summary` NDJSON records.
+The child inherits fd 1 for stdout, fd 2 for stderr/panics, and fd 3 for NDJSON probe records. Node adds session, run, version, timestamp and execution count. The test binary uses the same fd 3 channel for its `test_start`/`test_result`/`test_summary` NDJSON records.
+
+Every runtime throttles its probes so a hot loop does not send a record per iteration. Each probe sends its first 100 hits as they happen. Past those, it keeps only its latest value and sends that now and then: every 100 ms in Python, Node, Go, Rust and C++, and at each power-of-two hit count in C and Zig, which have no clock to read. It sends it once more when the program ends: through `atexit` in Python, on `process.on("exit")` in Node, via a `defer` the instrumenter puts at the top of `main` in Go and Zig, through a drop guard at the top of `main` in Rust, and from a destructor function in C/C++. So the editor ends on the last value. A run sends at most 10,000 records while it runs, plus one final value per probe. Each record carries an optional `hits` field: how many times the probe had run when the value was taken. The server uses it as the inline `×N` count; when it is missing (older runtimes), the server counts the records instead.
+
+Records are capped at 64 KiB. The run channel is capped at 16 MiB and 20,000 records, which leaves room for what the runtimes send. If a run goes past either cap, the server keeps draining fd 3 and drops the rest. It sends one `probes` information diagnostic saying the inline values were truncated, and the program runs on.
 ## Workspace reliability
 
 Every accepted source mutation emits `document.saved { documentVersion }`.

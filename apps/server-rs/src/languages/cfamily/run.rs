@@ -994,6 +994,7 @@ async fn run_tests(
                             .push_str(chunk);
                     })),
                     probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
+                    probe_capped: None,
                     quiet: None,
                 },
             },

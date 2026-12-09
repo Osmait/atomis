@@ -54,6 +54,7 @@ pub fn build(b: *std.Build) void {
         .{ "big_comptime_loop", true },
         .{ "big_comptime_loop", false },
         .{ "titlecase_paths", true },
+        .{ "comptime_main", true },
     }) |fixture| {
         const name, const auto_inspect = fixture;
         const instrument = b.addRunArtifact(instrumenter);
