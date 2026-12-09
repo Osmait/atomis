@@ -286,6 +286,7 @@ pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[Pr
         Regex::new(r"^(?:In file included from|\s+from) (.+?):(\d+)[:,]$").expect("static")
     });
     let lines: Vec<&str> = stderr.split('\n').map(|line| line.trim_end_matches('\r')).collect();
+    let project = crate::languages::common::ProjectPaths::new(root, files);
     let mut diagnostics = Vec::new();
     let mut outside_project = false;
     for (index, line) in lines.iter().enumerate() {
@@ -300,7 +301,7 @@ pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[Pr
         let line_number = capture.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
         let column = capture.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
         let message = capture.get(5).map_or("", |m| m.as_str());
-        let located = match crate::languages::common::project_file(file, root, files) {
+        let located = match project.file(file) {
             Some(path) => Some((path, line_number, column, message.to_string())),
             None => {
                 outside_project = true;
@@ -315,7 +316,7 @@ pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[Pr
                     })
                     .flatten()
                     .filter_map(|note| {
-                        let path = crate::languages::common::project_file(note.get(1)?.as_str(), root, files)?;
+                        let path = project.file(note.get(1)?.as_str())?;
                         let line = note.get(2)?.as_str().parse().ok()?;
                         let column = note.get(3)?.as_str().parse().ok()?;
                         Some((path, line, column, note.get(5)?.as_str().contains("requested here")))
@@ -330,7 +331,7 @@ pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[Pr
                         .rev()
                         .map_while(|previous| included.captures(previous))
                         .find_map(|include| {
-                            let path = crate::languages::common::project_file(include.get(1)?.as_str(), root, files)?;
+                            let path = project.file(include.get(1)?.as_str())?;
                             Some((path, include.get(2)?.as_str().parse().ok()?, 1))
                         })
                 };

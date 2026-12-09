@@ -507,32 +507,51 @@ pub fn aborted_message(per_test: &str, whole_run: &str) -> Option<String> {
     Some(tail_chars(whole_run, 1200))
 }
 
-/// A file of the project, as a crash report or compiler names it: under
-/// the session root (absolute, possibly as a `file://` URL) or relative to
-/// it, in `generated/` (the instrumented copy) or `src/`. Anything else —
-/// the toolchain's own `…/go/src/runtime/sema.go`, rustc's
+/// The files of the project, as a crash report or compiler names them:
+/// under the session root (absolute, possibly as a `file://` URL) or
+/// relative to it, in `generated/` (the instrumented copy) or `src/`.
+/// Anything else — the toolchain's own `…/go/src/runtime/sema.go`, rustc's
 /// `library/alloc/src/raw_vec/mod.rs`, a header in `/usr/include` — is not
 /// the project, however much of its path looks like it.
-pub fn project_file(path: &str, root: &std::path::Path, files: &[crate::protocol::ProjectFile]) -> Option<String> {
-    let normalized = path.replace('\\', "/");
-    let normalized = normalized.strip_prefix("file://").unwrap_or(&normalized);
-    let relative = if normalized.starts_with('/') {
-        let roots = [Some(root.to_path_buf()), std::fs::canonicalize(root).ok()];
-        roots.iter().flatten().find_map(|root| {
-            let root = root.to_string_lossy();
-            normalized.strip_prefix(root.trim_end_matches('/'))?.strip_prefix('/').map(str::to_string)
-        })?
-    } else {
-        normalized.strip_prefix("./").unwrap_or(normalized).to_string()
-    };
-    let rest = relative
-        .strip_prefix("generated/")
-        .or_else(|| relative.strip_prefix("src/"))?;
-    files.iter().any(|file| file.path == rest).then(|| format!("src/{rest}"))
+pub struct ProjectPaths<'a> {
+    /// The root as given and as the filesystem resolves it (node reports
+    /// real paths).
+    roots: Vec<String>,
+    files: &'a [crate::protocol::ProjectFile],
+}
+
+impl<'a> ProjectPaths<'a> {
+    pub fn new(root: &std::path::Path, files: &'a [crate::protocol::ProjectFile]) -> Self {
+        let mut roots = vec![root.to_string_lossy().trim_end_matches('/').to_string()];
+        if let Ok(real) = std::fs::canonicalize(root) {
+            let real = real.to_string_lossy().trim_end_matches('/').to_string();
+            if !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
+        ProjectPaths { roots, files }
+    }
+
+    /// `src/<path>` of the project file `path` names, if it names one.
+    pub fn file(&self, path: &str) -> Option<String> {
+        let normalized = path.replace('\\', "/");
+        let normalized = normalized.strip_prefix("file://").unwrap_or(&normalized);
+        let relative = if normalized.starts_with('/') {
+            self.roots
+                .iter()
+                .find_map(|root| normalized.strip_prefix(root.as_str())?.strip_prefix('/'))?
+        } else {
+            normalized.strip_prefix("./").unwrap_or(normalized)
+        };
+        let rest = relative
+            .strip_prefix("generated/")
+            .or_else(|| relative.strip_prefix("src/"))?;
+        self.files.iter().any(|file| file.path == rest).then(|| format!("src/{rest}"))
+    }
 }
 
 /// Where a crash report points into the project: the first `file:line[:col]`
-/// in `text` that is a file of the project (see [`project_file`]), with one
+/// in `text` that is a file of the project (see [`ProjectPaths`]), with one
 /// of `extensions` (a regex alternation such as `"ts|js"`). The first match
 /// anywhere used to win, and a Go deadlock's first frame is in the runtime.
 pub fn crash_location(
@@ -543,8 +562,9 @@ pub fn crash_location(
 ) -> Option<(String, u32, Option<u32>)> {
     let pattern = format!(r#"([^\s()\[\]<>"'`]+\.(?:{extensions})):(\d+)(?::(\d+))?"#);
     let re = regex::Regex::new(&pattern).ok()?;
+    let project = ProjectPaths::new(root, files);
     let found = re.captures_iter(text).find_map(|capture| {
-        let path = project_file(capture.get(1)?.as_str(), root, files)?;
+        let path = project.file(capture.get(1)?.as_str())?;
         let line = capture.get(2)?.as_str().parse().ok()?;
         let column = capture.get(3).and_then(|m| m.as_str().parse().ok());
         Some((path, line, column))
