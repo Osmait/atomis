@@ -102,7 +102,7 @@ export function instrument(source, options) {
 			[
 				"-x",
 				lang === "cpp" ? "c++" : "c",
-				`-std=${lang === "cpp" ? "c++20" : "c17"}`,
+				`-std=${lang === "cpp" ? "c++20" : "gnu17"}`,
 				"-nostdinc",
 				"-nostdinc++",
 				"-isystem",

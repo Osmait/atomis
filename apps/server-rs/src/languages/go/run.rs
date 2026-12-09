@@ -161,7 +161,15 @@ fn go_env(root: &std::path::Path) -> Vec<(String, String)> {
         // readable from the sandbox. Build metadata is irrelevant for these
         // temporary binaries, so do not let VCS stamping block compilation.
         ("GOFLAGS".into(), "-mod=mod -buildvcs=false".into()),
+        // Builds never fetch. `GOPROXY=off` alone is not that: a non-empty
+        // GONOPROXY (defaulting to GOPRIVATE, from the environment or
+        // `go env -w`) opens a direct route around it, and a go.sum line
+        // that is missing sends go to the checksum database. A pattern no
+        // module path matches closes the first; what is cached was checked
+        // when it was fetched, so the second has nothing to add offline.
         ("GOPROXY".into(), "off".into()),
+        ("GONOPROXY".into(), "atomis.invalid".into()),
+        ("GOSUMDB".into(), "off".into()),
         ("GO111MODULE".into(), "on".into()),
         ("CGO_ENABLED".into(), "0".into()),
     ]);
@@ -618,6 +626,16 @@ mod tests {
             .find_map(|(name, value)| (name == "GOFLAGS").then_some(value.as_str()));
 
         assert_eq!(goflags, Some("-mod=mod -buildvcs=false"));
+    }
+
+    #[test]
+    fn builds_have_no_route_to_the_network() {
+        let env = go_env(std::path::Path::new("/tmp/atomis-go"));
+        let value = |key: &str| env.iter().rev().find_map(|(name, value)| (name == key).then_some(value.as_str()));
+        assert_eq!(value("GOPROXY"), Some("off"));
+        assert_eq!(value("GONOPROXY"), Some("atomis.invalid"));
+        assert_eq!(value("GOSUMDB"), Some("off"));
+        assert_eq!(value("GOTOOLCHAIN"), Some("local"));
     }
 
     #[test]

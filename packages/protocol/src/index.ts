@@ -290,6 +290,10 @@ export interface Dependency {
 	name: string;
 	/** Empty when the manifest pins no version (path deps, zon URLs). */
 	version: string;
+	/** Required only through another module as far as the manifest says
+	 * (Go's `// indirect`, which is also how `go get` writes a module the
+	 * code does not import yet). */
+	indirect?: boolean;
 }
 
 export type DepsState = "idle" | "installing" | "removing" | "failed";

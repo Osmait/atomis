@@ -207,6 +207,7 @@ fn parse_requirement(raw: &str) -> Option<Dependency> {
     (!name.is_empty()).then(|| Dependency {
         name: name.to_string(),
         version: version.trim().to_string(),
+        ..Default::default()
     })
 }
 
@@ -235,6 +236,7 @@ fn parse_build_zon(text: &str) -> Vec<Dependency> {
                 found.push(Dependency {
                     name: name.to_string(),
                     version: String::new(),
+                    ..Default::default()
                 });
                 continue;
             }
@@ -349,6 +351,7 @@ fn parse_cargo_toml(text: &str) -> Vec<Dependency> {
                 found.push(Dependency {
                     name: name.trim().to_string(),
                     version: String::new(),
+                    ..Default::default()
                 });
             }
             continue;
@@ -382,6 +385,7 @@ fn parse_cargo_toml(text: &str) -> Vec<Dependency> {
         found.push(Dependency {
             name: name.to_string(),
             version,
+            ..Default::default()
         });
     }
     // A `[dependencies.x]` table may duplicate a plain entry — and not
@@ -406,9 +410,10 @@ fn parse_go_mod(text: &str) -> Vec<Dependency> {
             in_block = false;
             continue;
         }
-        if line.contains("// indirect") {
-            continue;
-        }
+        // `go get` before the code imports the module writes it as
+        // indirect: listed (and flagged), or a fresh add shows nothing and
+        // has no Remove button.
+        let indirect = line.contains("// indirect");
         let entry = if in_block {
             line
         } else if let Some(rest) = line.strip_prefix("require ") {
@@ -426,6 +431,7 @@ fn parse_go_mod(text: &str) -> Vec<Dependency> {
         found.push(Dependency {
             name: name.to_string(),
             version: version.to_string(),
+            indirect: indirect.then_some(true),
         });
     }
     found
@@ -444,6 +450,7 @@ fn parse_package_json(text: &str) -> Vec<Dependency> {
             found.push(Dependency {
                 name: name.clone(),
                 version: version.as_str().unwrap_or_default().to_string(),
+                ..Default::default()
             });
         }
     }
@@ -504,7 +511,7 @@ debug = 0
     }
 
     #[test]
-    fn reads_go_requires_and_skips_indirect_ones() {
+    fn reads_go_requires_and_flags_indirect_ones() {
         let manifest = r#"
 module atomis
 
@@ -522,11 +529,18 @@ require (
             vec![
                 Dependency {
                     name: "github.com/google/uuid".into(),
-                    version: "v1.6.0".into()
+                    version: "v1.6.0".into(),
+                    ..Default::default()
                 },
                 Dependency {
                     name: "golang.org/x/exp".into(),
-                    version: "v0.0.0-20240506".into()
+                    version: "v0.0.0-20240506".into(),
+                    ..Default::default()
+                },
+                Dependency {
+                    name: "github.com/pkg/errors".into(),
+                    version: "v0.9.1".into(),
+                    indirect: Some(true),
                 },
             ]
         );
@@ -543,11 +557,13 @@ require (
         assert_eq!(found.len(), 2);
         assert!(found.contains(&Dependency {
             name: "zod".into(),
-            version: "^3.23.0".into()
+            version: "^3.23.0".into(),
+            ..Default::default()
         }));
         assert!(found.contains(&Dependency {
             name: "typescript".into(),
-            version: "5.9.3".into()
+            version: "5.9.3".into(),
+            ..Default::default()
         }));
     }
 
@@ -585,11 +601,13 @@ require (
             vec![
                 Dependency {
                     name: "clap".into(),
-                    version: "0.12.0".into()
+                    version: "0.12.0".into(),
+                    ..Default::default()
                 },
                 Dependency {
                     name: "zul".into(),
-                    version: "0.1.0".into()
+                    version: "0.1.0".into(),
+                    ..Default::default()
                 },
             ]
         );
@@ -610,7 +628,8 @@ require (
             parse_manifest(Language::Zig, &without),
             vec![Dependency {
                 name: "zul".into(),
-                version: "0.1.0".into()
+                version: "0.1.0".into(),
+                ..Default::default()
             }]
         );
         // A name that is not there changes nothing.

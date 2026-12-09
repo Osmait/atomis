@@ -7,4 +7,9 @@ export type Dependency = { name: string,
 /**
  * Version as declared; empty when the manifest does not pin one.
  */
-version: string, };
+version: string, 
+/**
+ * Required only through another module, as far as the manifest says
+ * (Go's `// indirect`). Absent otherwise.
+ */
+indirect?: boolean, };
