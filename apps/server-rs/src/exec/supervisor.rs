@@ -455,9 +455,11 @@ async fn run_inner(
     let mut terminating = false;
     let mut exited: Option<std::process::ExitStatus> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(options.limits.timeout_ms);
-    let mut stdout_buf = [0u8; 16 * 1024];
-    let mut stderr_buf = [0u8; 16 * 1024];
-    let mut probe_buf = [0u8; 16 * 1024];
+    // On the heap: as arrays they made every future that runs a process
+    // 48 KiB larger, copied each time one of those futures moves.
+    let mut stdout_buf = vec![0u8; 16 * 1024].into_boxed_slice();
+    let mut stderr_buf = vec![0u8; 16 * 1024].into_boxed_slice();
+    let mut probe_buf = vec![0u8; 16 * 1024].into_boxed_slice();
     let mut stdout_done = stdout.is_none();
     let mut stderr_done = stderr.is_none();
     let mut probe_done = probe_reader.is_none();
@@ -707,6 +709,15 @@ mod tests {
             sandbox: None,
             callbacks: StreamCallbacks::default(),
         }
+    }
+
+    #[test]
+    fn a_running_process_keeps_its_read_buffers_off_the_future() {
+        // Three 16 KiB arrays held across the read loop's awaits made the
+        // future 48 KiB on their own, and every run future embeds this one.
+        let future = run("true", &[], options(1000, 1024));
+        let size = std::mem::size_of_val(&future);
+        assert!(size < 16 * 1024, "run's future is {size} bytes");
     }
 
     fn have(command: &str) -> bool {

@@ -4,6 +4,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { groupOutput } from "../../shared/lib/terminalFolds.js";
 import type { TerminalEntry } from "../../shared/types.js";
 import { Terminal } from "./Terminal.js";
+import { sanitizeTerminalText } from "../../shared/lib/ansi.js";
+
+// Counted, still real: how many lines were rendered again.
+vi.mock("../../shared/lib/ansi.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../shared/lib/ansi.js")>();
+	return { ...actual, sanitizeTerminalText: vi.fn(actual.sanitizeTerminalText) };
+});
 
 afterEach(cleanup);
 
@@ -92,6 +99,31 @@ function renderTerminal(
 }
 
 describe("Terminal", () => {
+	it("renders again only the lines that changed", () => {
+		const output = Array.from({ length: 200 }, (_, index) => ({
+			...entry(`line ${index}\n`, 100 + index, 3 + (index % 2)),
+			seq: index + 1,
+		}));
+		const props = { output, outputRows: groupOutput(output, { loops: false }) };
+		const view = render(<TerminalHarness {...props} onEntryClick={vi.fn()} />);
+		vi.mocked(sanitizeTerminalText).mockClear();
+		// A new chunk arrives, and the shell — re-rendering — hands down a
+		// fresh closure for every handler, as it does on every keystroke.
+		const next = [...output, { ...entry("fresh\n", 400), seq: 201 }];
+		const onEntryClick = vi.fn();
+		view.rerender(
+			<TerminalHarness
+				onEntryClick={onEntryClick}
+				output={next}
+				outputRows={groupOutput(next, { loops: false })}
+			/>,
+		);
+		expect(vi.mocked(sanitizeTerminalText)).toHaveBeenCalledTimes(1);
+		// A line that did not re-render still calls the newest handler.
+		fireEvent.click(screen.getByText("line 0", { selector: "pre" }));
+		expect(onEntryClick).toHaveBeenCalledWith(expect.objectContaining({ line: 3 }));
+	});
+
 	it("prints the prompt and the output with provenance affordances", () => {
 		const handlers = renderTerminal();
 		expect(screen.getByText("zig build run")).toBeTruthy();
@@ -251,3 +283,57 @@ describe("Terminal", () => {
 		expect(screen.getByText("rojo", { selector: "pre" })).toBeTruthy();
 	});
 });
+
+/** The Terminal with fixed props but fresh handler closures per render. */
+function TerminalHarness(
+	props: Pick<React.ComponentProps<typeof Terminal>, "output" | "outputRows" | "onEntryClick">,
+): React.JSX.Element {
+	return (
+		<Terminal
+			active={false}
+			allProblems={[]}
+			busy={false}
+			caseTone={() => ""}
+			depsBusy={false}
+			depsCount={0}
+			depsPanel={null}
+			dockEffective="right"
+			drawer={false}
+			drawerScore="0"
+			entryFile="main.zig"
+			focused={false}
+			httpPanel={null}
+			inputLines=""
+			inputPanel={null}
+			lspLabel=""
+			narrow={false}
+			onClearOutput={() => {}}
+			onCloseTerm={() => {}}
+			onDock={() => {}}
+			onEntryClick={(location) => props.onEntryClick(location)}
+			onEntryHover={() => {}}
+			onEntryLeave={() => {}}
+			onOpenDrawer={() => {}}
+			onProblemJump={() => {}}
+			onTab={() => {}}
+			onToggleDrawer={() => {}}
+			onToggleFold={() => {}}
+			onToggleMax={() => {}}
+			openFolds={new Set()}
+			output={props.output}
+			outputRows={props.outputRows}
+			probesLabel=""
+			runCommand="zig build run"
+			runStateLabel="ready"
+			stageLabel=""
+			tab="output"
+			termMax={false}
+			termTone="ok"
+			testCommand="zig test"
+			tests={[]}
+			testsLabel=""
+			testsTone=""
+			toolchainLabel=""
+		/>
+	);
+}
