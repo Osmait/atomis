@@ -698,7 +698,7 @@ async fn run_tests(
         &[],
         RunOptions {
             cwd: session.root.join("src"),
-            limits: ProcessLimits::new(settings.timeout_ms.max(3000), 512 * 1024, 512 * 1024),
+            limits: ProcessLimits::for_test_runner(settings.timeout_ms),
             cancel: cancel.clone(),
             probe_fd: true,
             env: Vec::new(),

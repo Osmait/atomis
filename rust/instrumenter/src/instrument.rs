@@ -883,6 +883,28 @@ mod tests {
         }
     }
 
+    /// Threads hitting one probe at once: its records must leave in hit
+    /// order. A record taken in order but written late (a slower thread's
+    /// first hit, or one of two overlapping flushes) used to arrive after a
+    /// newer one, and the editor showed the older value.
+    #[test]
+    fn threads_hitting_one_probe_send_its_records_in_hit_order() {
+        let (_, records) = run_with_runtime(
+            "order",
+            "fn main() {\n    let threads: Vec<_> = (0..8u64)\n        .map(|t| std::thread::spawn(move || {\n            for i in 0..20000u64 {\n                let shared = t * 100_000 + i;\n                std::hint::black_box(shared);\n            }\n        }))\n        .collect();\n    for thread in threads { thread.join().unwrap(); }\n}\n",
+        );
+        let hits: Vec<u64> = records
+            .iter()
+            .filter(|record| record.contains("\"name\":\"shared\""))
+            .map(|record| {
+                let from = record.find("\"hits\":").expect("hits") + 7;
+                record[from..].split(',').next().unwrap_or_default().parse().expect("hits")
+            })
+            .collect();
+        assert!(hits.windows(2).all(|pair| pair[0] < pair[1]), "out of order: {hits:?}");
+        assert_eq!(hits.last(), Some(&160_000));
+    }
+
     #[test]
     fn a_loop_past_the_first_hits_shows_its_last_iteration() {
         let (_, records) = run_with_runtime(

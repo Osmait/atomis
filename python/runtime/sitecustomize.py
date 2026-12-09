@@ -12,6 +12,9 @@ import json
 import os
 import reprlib
 import sys
+# _thread, not threading: importing threading at startup changes what a
+# program that monkey-patches it (gevent) sees.
+import _thread
 from time import monotonic as _monotonic
 
 _MAX_PREVIEW = 512
@@ -35,9 +38,16 @@ _records = 0
 # latest hit not yet sent: `held` is the value itself while `preview` is
 # None, else its type name. A hit's value and number travel together.
 _pending = {}
-# probe id -> the highest hit sent: a late snapshot of an older hit (a
-# thread whose __repr__ was slow) is never sent after a newer one.
+# probe id -> the highest hit written to fd 3, moved only under
+# _send_lock: a record is checked against it where it is written, so a
+# probe's records leave in hit order. A late snapshot of an older hit (a
+# thread whose __repr__ was slow, or one of two flushes at once) used to
+# be sent after a newer one, and the editor showed the older value.
 _sent = {}
+# Reentrant: a signal handler that probes runs on the thread holding it.
+# Held for the check, the numbering and the write; never while user code
+# (a __repr__) runs.
+_send_lock = _thread.RLock()
 _next_flush = 0.0
 # Kept as values and formatted when sent: immutable, and no __del__ or
 # weakref can tell they lived a little longer. Anything else is formatted
@@ -97,6 +107,14 @@ def _preview_of(value):
 
 
 def _send(probe_id, line, column, name, type_name, preview, truncated, hits):
+    with _send_lock:
+        if _sent.get(probe_id, 0) >= hits:
+            return
+        _sent[probe_id] = hits
+        _write_record(probe_id, line, column, name, type_name, preview, truncated, hits)
+
+
+def _write_record(probe_id, line, column, name, type_name, preview, truncated, hits):
     global _sequence
     record = {
         "protocolVersion": 1,
@@ -161,7 +179,6 @@ def _flush(final):
         hit, line, column, name, held, preview, truncated = entry
         if _sent.get(probe_id, 0) >= hit:
             continue
-        _sent[probe_id] = hit
         if preview is None:
             type_name = _type_name(held)
             preview, truncated = _truncate(_preview_of(held))
@@ -176,8 +193,17 @@ def _flush(final):
 # handlers (which may still hit probes). Not reached on os._exit, a fatal
 # signal or a crash of the interpreter: those lose the waiting values.
 atexit.register(_flush, True)
-# A forked child must not send its parent's waiting values as its own.
-os.register_at_fork(after_in_child=_pending.clear)
+
+
+def _after_fork_in_child():
+    global _send_lock
+    # A forked child must not send its parent's waiting values as its own,
+    # and another thread of the parent may have held the lock at the fork.
+    _pending.clear()
+    _send_lock = _thread.RLock()
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _stream(fd):

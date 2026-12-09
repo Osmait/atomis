@@ -184,14 +184,14 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const RUNTIME = new URL("../runtime/atomis_runtime.mjs", import.meta.url).href;
-const runWithRuntime = (source) => {
+const runWithRuntime = (source, nodeArgs = []) => {
 	const result = instrument(source, "file:///main.mjs", true, [], 1);
 	assert.ok(result.generated, JSON.stringify(result.parseDiagnostics));
 	const dir = mkdtempSync(join(tmpdir(), "tslive-runtime-"));
 	try {
 		const entry = join(dir, "main.mjs");
 		writeFileSync(entry, result.generated);
-		const ran = spawnSync(process.execPath, ["--import", RUNTIME, entry], {
+		const ran = spawnSync(process.execPath, [...nodeArgs, "--import", RUNTIME, entry], {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe", "pipe"],
 			maxBuffer: 64 * 1024 * 1024,
@@ -276,6 +276,27 @@ for (let i = 0; i < 100; i++) for (const f of fs) f(i);
 	const last = lastOf(run.records);
 	delete last.fs;
 	assert.deepEqual(new Set(Object.values(last).map(String)), new Set(["99,100"]));
+});
+
+test("runtime: past the run-wide budget a waiting value does not keep the program's object alive", () => {
+	const functions = Array.from({ length: 101 }, (_, n) => `function f${n}(i) { const v${n} = i; return v${n}; }`);
+	const run = runWithRuntime(`${functions.join("\n")}
+const fs = [${functions.map((_, n) => `f${n}`).join(", ")}];
+for (let i = 0; i < 100; i++) for (const f of fs) f(i);
+let ref;
+function hold() { const big = { payload: "p".repeat(1000) }; ref = new WeakRef(big); }
+hold();
+await new Promise((resolve) => setTimeout(resolve, 300));
+globalThis.gc();
+console.log(ref.deref() === undefined ? "freed" : "held");
+`, ["--expose-gc"]);
+	// Nothing can be sent before the exit; the waiting value held \`big\`
+	// (any graph it reached) alive until then.
+	assert.match(run.stdout, /^freed\n/);
+	const big = run.records.filter((record) => record.name === "big");
+	assert.equal(big.length, 1);
+	assert.equal(big[0].hits, 1);
+	assert.ok(big[0].preview.startsWith("{ payload: 'ppp"), big[0].preview);
 });
 
 test("runtime: a plain object with many keys is previewed from its first keys", () => {

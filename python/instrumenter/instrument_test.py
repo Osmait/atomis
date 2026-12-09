@@ -527,6 +527,36 @@ class RuntimeTests(unittest.TestCase):
         # Hit 102 finished formatting after hit 103 was kept.
         self.assertEqual((last["preview"], last["hits"]), ("Slow(103)", 103))
 
+    def test_a_probes_records_leave_in_hit_order(self):
+        _, records = _run_instrumented(
+            "import threading\n"
+            "started, newer = threading.Event(), threading.Event()\n"
+            "class Slow:\n"
+            "    def __init__(self, n, wait):\n"
+            "        self.n, self.wait = n, wait\n"
+            "    def __repr__(self):\n"
+            "        if self.wait:\n"
+            "            started.set()\n"
+            "            newer.wait()\n"
+            "        return 'Slow(%d)' % self.n\n"
+            "def probe(s):\n"
+            "    v = s\n"
+            "for i in range(98):\n"
+            "    probe(Slow(i, False))\n"
+            "late = threading.Thread(target=probe, args=(Slow(-1, True),))\n"
+            "late.start()\n"
+            "started.wait()\n"
+            "probe(Slow(100, False))\n"
+            "newer.set()\n"
+            "late.join()\n"
+        )
+        hits = [r["hits"] for r in records if r["name"] == "v"]
+        # Hit 99 finished formatting after hit 100 was sent: sent after it,
+        # it was the value the editor kept.
+        self.assertEqual(hits, sorted(set(hits)))
+        last = [r for r in records if r["name"] == "v"][-1]
+        self.assertEqual((last["preview"], last["hits"]), ("Slow(100)", 100))
+
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(
             "".join(f"def f{n}(i): v{n} = i; return v{n}\n" for n in range(150))

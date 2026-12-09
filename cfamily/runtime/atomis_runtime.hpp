@@ -4,15 +4,18 @@
 // readable type name extracted from __PRETTY_FUNCTION__.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <pthread.h>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 
@@ -74,27 +77,34 @@ constexpr std::chrono::nanoseconds flush_interval = std::chrono::milliseconds(10
 // literal's address names it: a lock-free table (atomics only, safe from
 // threads and signal handlers alike) finds the slot without reading the
 // string. Inline, so every translation unit shares one table.
+//
+// Its latest hit is a snapshot under a seqlock: `version` is odd while a
+// hit stores it, even when it is whole, and every field of it is read and
+// written with atomic operations, so a reader that copies it while a hit
+// stores it gets a torn copy it throws away, never a data race.
+constexpr std::size_t preview_words = (max_preview + 4 + 7) / 8;
 struct slot {
 	std::atomic<const char *> id{nullptr};
 	std::atomic<int> hits{0};
-	// Held by a hit while it writes the snapshot below. Never waited on: a
-	// hit from another thread (or a signal handler) that finds it taken
-	// leaves the snapshot to the hit writing it.
-	std::atomic_flag busy;
-	// A seqlock: odd while a hit writes the snapshot, even when it is
-	// whole. A sender copies the snapshot out and checks this did not
-	// move, so sending holds nothing a hit needs.
+	// Held by the hit storing the snapshot: one at a time, and each waits
+	// its turn (the store is a short copy, no I/O), so no hit's value is
+	// lost to another's.
+	std::atomic_flag writing;
+	// Held by the one sender of this slot's records. Nobody waits for it:
+	// a hit that finds it taken leaves its value in the snapshot, and the
+	// holder looks again after letting go. One sender at a time, and only
+	// newer hits than the last one sent: the slot's records leave in hit
+	// order, with the write itself outside of anything a hit waits for.
+	std::atomic_flag sending;
 	std::atomic<unsigned> version{0};
-	// The hit the snapshot is of (0: none yet) and the highest hit sent: a
-	// value and its count are one snapshot, and an older one is never sent
-	// after a newer one.
-	std::atomic<int> snapshot{0}, sent{0};
-	int line = 0, col = 0, size = 0, align = 0, bits = 0;
-	bool truncated = false;
-	const char *name = nullptr;
-	std::string_view type;
-	std::size_t length = 0;
-	char preview[max_preview + 4] = {};
+	// The hit stored in the snapshot (0: none yet), the same number
+	// published once the snapshot is whole, and the highest hit sent.
+	std::atomic<int> hit{0}, snapshot{0}, sent{0};
+	std::atomic<int> line{0}, col{0}, size{0}, align{0}, bits{0};
+	std::atomic<bool> truncated{false};
+	std::atomic<const char *> name{nullptr}, type{nullptr};
+	std::atomic<std::size_t> type_length{0}, length{0};
+	std::atomic<std::uint64_t> preview[preview_words] = {};
 };
 // Constant-initialized: a probe hit by a static initializer in another
 // translation unit, before main, finds the table ready.
@@ -102,6 +112,38 @@ inline constinit slot slots[probe_slots];
 inline std::atomic<int> records{0};
 // steady_clock nanoseconds at which the next periodic flush is due.
 inline std::atomic<long long> next_flush{0};
+// The slot this thread is storing a snapshot of: a signal handler that
+// interrupts that store and hits the same probe must not wait for it (it
+// would wait forever), and its value is dropped.
+inline thread_local slot *storing = nullptr;
+
+// A forked child has only the thread that forked: a flag another thread
+// held at that moment would stay held, and a store it was in the middle of
+// would stay odd.
+inline void after_fork() {
+	for (slot &site : slots) {
+		site.writing.clear(std::memory_order_relaxed);
+		site.sending.clear(std::memory_order_relaxed);
+		const unsigned version = site.version.load(std::memory_order_relaxed);
+		if (version & 1) site.version.store(version + 1, std::memory_order_relaxed);
+	}
+}
+struct WatchForks {
+	WatchForks() { pthread_atfork(nullptr, nullptr, after_fork); }
+};
+inline WatchForks watch_forks{};
+
+inline void relax(unsigned spin) {
+	if (spin % 64 == 63) {
+		std::this_thread::yield();
+		return;
+	}
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
 
 inline slot *slot_of(const char *id) {
 	const auto start = static_cast<std::size_t>(
@@ -158,36 +200,97 @@ inline void send(const char *id, int line, int col, const char *name,
 	(void)written;
 }
 
-// Whether `hit` is newer than any sent: it then counts as sent.
-inline bool claim(slot &site, int hit) {
-	int sent = site.sent.load(std::memory_order_relaxed);
-	while (sent < hit)
-		if (site.sent.compare_exchange_weak(sent, hit, std::memory_order_relaxed)) return true;
-	return false;
+// Stores a hit as the slot's snapshot, unless a newer one is stored. A hit
+// that finds another storing waits for it; once a newer hit is stored it
+// has nothing left to do.
+inline void store(slot &site, int hits, int line, int col, const char *name,
+                  std::string_view type, std::string_view preview,
+                  bool truncated, int size, int align, int bits) {
+	for (unsigned spin = 0; site.writing.test_and_set(std::memory_order_acquire);) {
+		if (storing == &site) return;
+		if (site.snapshot.load(std::memory_order_relaxed) >= hits) return;
+		// A bound, not a wait for ever: a store takes microseconds.
+		if (++spin == (1u << 20)) return;
+		relax(spin);
+	}
+	slot *const outer = storing;
+	storing = &site;
+	if (hits > site.hit.load(std::memory_order_relaxed)) {
+		std::uint64_t words[preview_words] = {};
+		const std::size_t length = std::min(preview.size(), sizeof words);
+		std::memcpy(words, preview.data(), length);
+		const unsigned version = site.version.load(std::memory_order_relaxed);
+		site.version.store(version + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		site.hit.store(hits, std::memory_order_relaxed);
+		site.line.store(line, std::memory_order_relaxed);
+		site.col.store(col, std::memory_order_relaxed);
+		site.name.store(name, std::memory_order_relaxed);
+		site.type.store(type.data(), std::memory_order_relaxed);
+		site.type_length.store(type.size(), std::memory_order_relaxed);
+		site.size.store(size, std::memory_order_relaxed);
+		site.align.store(align, std::memory_order_relaxed);
+		site.bits.store(bits, std::memory_order_relaxed);
+		site.truncated.store(truncated, std::memory_order_relaxed);
+		site.length.store(length, std::memory_order_relaxed);
+		for (std::size_t i = 0; i < (length + 7) / 8; ++i)
+			site.preview[i].store(words[i], std::memory_order_relaxed);
+		site.version.store(version + 2, std::memory_order_release);
+		// Published once whole; seq_cst, for the hand-off in drain().
+		site.snapshot.store(hits, std::memory_order_seq_cst);
+	}
+	storing = outer;
+	site.writing.clear(std::memory_order_release);
 }
 
-// Sends the slot's snapshot if no newer hit was sent. Copied out first, so
-// the write happens with nothing held; a copy a hit wrote over meanwhile
-// is taken again.
-inline void send_snapshot(slot &site) {
-	for (int attempt = 0; attempt < 64; ++attempt) {
-		const unsigned version = site.version.load(std::memory_order_acquire);
-		if (version & 1) continue;
-		const int hit = site.snapshot.load(std::memory_order_relaxed);
-		const int line = site.line, col = site.col, size = site.size;
-		const int align = site.align, bits = site.bits;
-		const bool truncated = site.truncated;
-		const char *name = site.name;
-		const std::string_view type = site.type;
-		const std::size_t length = site.length;
-		char preview[sizeof site.preview];
-		std::memcpy(preview, site.preview, sizeof preview);
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (site.version.load(std::memory_order_relaxed) != version) continue;
-		if (hit > 0 && length <= sizeof preview && claim(site, hit))
-			send(site.id.load(std::memory_order_relaxed), line, col, name, type,
-			     std::string_view(preview, length), truncated, size, align, bits, hit);
-		return;
+// Sends the slot's snapshot while it is newer than the last record sent,
+// if this thread can be the slot's sender: see `sending`. The first record
+// is paid for by the caller (or is the exit flush's); any further one, a
+// hit another thread stored meanwhile, comes out of the run's budget. The
+// flag is let go before looking again, and both are seq_cst, as is the
+// snapshot's publication: a hit that stored a newer snapshot and then found
+// the flag taken is seen by that second look.
+inline void drain(slot &site, bool final) {
+	for (int round = 0; round < 8; ++round) {
+		if (site.snapshot.load(std::memory_order_seq_cst) <=
+		    site.sent.load(std::memory_order_relaxed))
+			return;
+		if (site.sending.test_and_set(std::memory_order_seq_cst)) return;
+		for (unsigned attempt = 0; attempt < 1024; ++attempt) {
+			const unsigned version = site.version.load(std::memory_order_acquire);
+			if (version & 1) {
+				relax(attempt);
+				continue;
+			}
+			const int hit = site.hit.load(std::memory_order_relaxed);
+			const int line = site.line.load(std::memory_order_relaxed);
+			const int col = site.col.load(std::memory_order_relaxed);
+			const char *name = site.name.load(std::memory_order_relaxed);
+			const char *type = site.type.load(std::memory_order_relaxed);
+			const std::size_t type_length = site.type_length.load(std::memory_order_relaxed);
+			const int size = site.size.load(std::memory_order_relaxed);
+			const int align = site.align.load(std::memory_order_relaxed);
+			const int bits = site.bits.load(std::memory_order_relaxed);
+			const bool truncated = site.truncated.load(std::memory_order_relaxed);
+			const std::size_t length = site.length.load(std::memory_order_relaxed);
+			std::uint64_t words[preview_words];
+			for (std::size_t i = 0; i < preview_words; ++i)
+				words[i] = site.preview[i].load(std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (site.version.load(std::memory_order_relaxed) != version) continue;
+			if (hit > site.sent.load(std::memory_order_relaxed) &&
+			    (round == 0 || final || spend())) {
+				char preview[sizeof words];
+				std::memcpy(preview, words, sizeof preview);
+				site.sent.store(hit, std::memory_order_relaxed);
+				send(site.id.load(std::memory_order_relaxed), line, col, name,
+				     std::string_view(type, type_length),
+				     std::string_view(preview, std::min(length, sizeof preview)),
+				     truncated, size, align, bits, hit);
+			}
+			break;
+		}
+		site.sending.clear(std::memory_order_seq_cst);
 	}
 }
 
@@ -199,11 +302,11 @@ inline void flush(bool final) {
 	for (int pass = 0; pass < (final ? 3 : 1); ++pass) {
 		bool sent_any = false;
 		for (slot &site : slots) {
-			if (site.snapshot.load(std::memory_order_relaxed) <=
+			if (site.snapshot.load(std::memory_order_seq_cst) <=
 			    site.sent.load(std::memory_order_relaxed))
 				continue;
 			if (!final && !spend()) return;
-			send_snapshot(site);
+			drain(site, final);
 			sent_any = true;
 		}
 		if (!sent_any) return;
@@ -214,36 +317,27 @@ inline void emit(const char *id, int line, int col, const char *name,
                  std::string_view type, std::string_view preview,
                  bool truncated, int size, int align, int bits) {
 	slot *site = slot_of(id);
-	// (A full table leaves only the run-wide bound.)
-	const int hits = site ? site->hits.fetch_add(1, std::memory_order_relaxed) + 1 : 1;
-	if ((hits <= max_hits_per_probe || site == nullptr) && spend()) {
-		send(id, line, col, name, type, preview, truncated, size, align, bits, hits);
+	// A full table leaves only the run-wide bound.
+	if (site == nullptr) {
+		if (spend()) send(id, line, col, name, type, preview, truncated, size, align, bits, 1);
 		return;
 	}
-	if (site == nullptr || site->busy.test_and_set(std::memory_order_acquire)) return;
-	if (hits > site->snapshot.load(std::memory_order_relaxed) &&
-	    hits > site->sent.load(std::memory_order_relaxed)) {
-		const unsigned version = site->version.load(std::memory_order_relaxed);
-		site->version.store(version + 1, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
-		site->line = line;
-		site->col = col;
-		site->name = name;
-		site->type = type;
-		site->size = size;
-		site->align = align;
-		site->bits = bits;
-		site->truncated = truncated;
-		site->length = preview.copy(site->preview, sizeof site->preview);
-		site->snapshot.store(hits, std::memory_order_relaxed);
-		site->version.store(version + 2, std::memory_order_release);
+	const int hits = site->hits.fetch_add(1, std::memory_order_relaxed) + 1;
+	// Every hit is stored, and its first ones are sent as they happen; past
+	// those, with the others at most every flush_interval. What is sent is
+	// the slot's latest: this hit's own, unless another thread's newer one
+	// came in between.
+	const bool now = hits <= max_hits_per_probe && spend();
+	store(*site, hits, line, col, name, type, preview, truncated, size, align, bits);
+	if (now) {
+		drain(*site, false);
+		return;
 	}
-	site->busy.clear(std::memory_order_release);
-	const long long now = std::chrono::steady_clock::now().time_since_epoch().count();
+	const long long clock = std::chrono::steady_clock::now().time_since_epoch().count();
 	long long due = next_flush.load(std::memory_order_relaxed);
 	// One thread wins each tick; the others go on.
-	if (now >= due && next_flush.compare_exchange_strong(
-	                      due, now + flush_interval.count(), std::memory_order_relaxed))
+	if (clock >= due && next_flush.compare_exchange_strong(
+	                        due, clock + flush_interval.count(), std::memory_order_relaxed))
 		flush(false);
 }
 

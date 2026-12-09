@@ -42,6 +42,11 @@ pub struct Site {
     hits: AtomicU64,
     listed: AtomicBool,
     pending: Mutex<Waiting>,
+    /// The highest hit written to fd 3, moved only under LOCK: a record
+    /// is checked against it where it is written, so a site's records
+    /// leave in hit order. Taking a hit in order is not enough — two
+    /// flushes, or a first hit still formatting, write in any order.
+    written: AtomicU64,
 }
 
 /// A site's latest hit not yet sent, with its number: its value and its
@@ -70,6 +75,7 @@ impl Site {
             hits: AtomicU64::new(0),
             listed: AtomicBool::new(false),
             pending: Mutex::new(Waiting { hit: None, sent: 0 }),
+            written: AtomicU64::new(0),
         }
     }
 
@@ -81,7 +87,7 @@ impl Site {
             && RECORDS.load(Ordering::Relaxed) < MAX_RECORDS
             && RECORDS.fetch_add(1, Ordering::Relaxed) < MAX_RECORDS
         {
-            emit_probe(hit, hits);
+            emit_probe(self, hit, hits);
             return;
         }
         if let Ok(mut waiting) = self.pending.lock() {
@@ -130,7 +136,7 @@ fn flush(final_flush: bool) {
             Some((number, hit))
         });
         match hit {
-            Some((number, hit)) => emit_probe(hit, number),
+            Some((number, hit)) => emit_probe(site, hit, number),
             None if !final_flush => {
                 RECORDS.fetch_sub(1, Ordering::Relaxed);
             }
@@ -274,7 +280,7 @@ impl<T> FallbackProbe for &Wrap<&T> {
     }
 }
 
-fn emit_probe(hit: Hit, hits: u64) {
+fn emit_probe(site: &Site, hit: Hit, hits: u64) {
     let (preview, truncated) = truncate_preview(hit.preview);
     let mut record = String::with_capacity(preview.len() + 200);
     record.push_str("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"");
@@ -286,6 +292,12 @@ fn emit_probe(hit: Hit, hits: u64) {
     record.push_str("\",\"preview\":\"");
     push_json_escaped(&mut record, &preview);
     let guard = LOCK.lock();
+    // An older hit than one already written comes too late: the editor
+    // shows the last record of a probe, which must be its newest.
+    if site.written.load(Ordering::Relaxed) >= hits {
+        return;
+    }
+    site.written.store(hits, Ordering::Relaxed);
     // Numbered under the write lock, so records leave in sequence order.
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     record.push_str(&format!(

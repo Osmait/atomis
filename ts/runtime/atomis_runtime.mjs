@@ -28,7 +28,10 @@ const FLUSH_MS = 100;
 // what the runtime does.
 const hits = Object.create(null);
 /** probe id -> the latest hit not yet sent, its value kept as is: it is
- * formatted when sent, so an object changed since shows as it is then. */
+ * formatted when sent, so an object changed since shows as it is then.
+ * Once the run's budget is spent nothing goes out before the exit, and a
+ * kept value would hold the program's objects (a whole graph) alive until
+ * then: each flush tick swaps it for its formatted text (`shown`). */
 const pending = Object.create(null);
 const now = performance.now.bind(performance);
 let records = 0;
@@ -142,8 +145,17 @@ function typeName(value) {
 	}
 }
 
-function send(probeId, line, column, name, value, count) {
+/** A value as a record shows it. */
+function shown(value) {
 	const { preview, truncated } = truncate(renderPreview(value));
+	return { typeName: typeName(value), preview, truncated };
+}
+
+function send(probeId, line, column, name, value, count) {
+	sendShown(probeId, line, column, name, shown(value), count);
+}
+
+function sendShown(probeId, line, column, name, { typeName, preview, truncated }, count) {
 	const record = {
 		protocolVersion: 1,
 		kind: "probe_value",
@@ -151,13 +163,25 @@ function send(probeId, line, column, name, value, count) {
 		name,
 		line,
 		column,
-		typeName: typeName(value),
+		typeName,
 		preview,
 		truncated,
 		hits: count,
 		sequence: sequence++,
 	};
 	writeFd(3, `${JSON.stringify(record)}\n`);
+}
+
+/** Past the run's budget: the waiting values become their text, and the
+ * program's objects are the program's again. */
+function settle() {
+	const waiting = keys(pending);
+	for (let index = 0; index < waiting.length; index++) {
+		const hit = pending[waiting[index]];
+		if (hit === undefined || hit.shown !== undefined) continue;
+		hit.shown = shown(hit.value);
+		hit.value = undefined;
+	}
 }
 
 /** Sends the latest value of every probe that has one waiting: within the
@@ -172,13 +196,16 @@ function flush(final) {
 		const waiting = keys(pending);
 		if (waiting.length === 0) return;
 		for (let index = 0; index < waiting.length; index++) {
-			if (!final && records >= MAX_RECORDS) return;
+			if (!final && records >= MAX_RECORDS) {
+				settle();
+				return;
+			}
 			const probeId = waiting[index];
 			const hit = pending[probeId];
 			if (hit === undefined) continue;
 			delete pending[probeId];
 			if (!final) records++;
-			send(probeId, hit.line, hit.column, hit.name, hit.value, hits[probeId]);
+			sendShown(probeId, hit.line, hit.column, hit.name, hit.shown ?? shown(hit.value), hits[probeId]);
 		}
 	}
 }

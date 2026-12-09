@@ -329,8 +329,9 @@ const RUNTIME = {
 };
 
 /** Instruments every file, compiles them into one program the way the
- * server does (one clang call, runtime `-include`d), and runs it. */
-function buildAndRun(t, files, lang) {
+ * server does (one clang call, runtime `-include`d), and runs it.
+ * `flags` go to the compiler as well (a sanitizer). */
+function buildAndRun(t, files, lang, flags = []) {
 	const compiler = lang === "cpp" ? "clang++" : "clang";
 	if (spawnSync(compiler, ["--version"]).status !== 0) {
 		t.skip(`${compiler} is not installed`);
@@ -353,7 +354,7 @@ function buildAndRun(t, files, lang) {
 		const binary = join(dir, "main");
 		const compiled = spawnSync(compiler, [
 			lang === "cpp" ? "-std=c++20" : "-std=c17", "-Wall", "-Wextra", "-Werror",
-			"-Wno-unused-function", "-include", RUNTIME[lang], ...paths, "-o", binary,
+			"-Wno-unused-function", ...flags, "-include", RUNTIME[lang], ...paths, "-o", binary,
 		], { encoding: "utf8" });
 		const generated = Object.values(results).map((result) => result.generated).join("\n");
 		assert.equal(compiled.status, 0, `${compiled.stderr}\n${generated}`);
@@ -742,7 +743,9 @@ int main() {
 		// sent on the way.
 		const ticks = built.probes.filter((probe) => probe.name === "tick").map((probe) => probe.hits);
 		if (lang === "c") assert.deepEqual(ticks.slice(100), [128, 256, 512, 1024, 2048, 4096]);
-		else assert.ok(ticks.length > 102 && ticks.at(-1) > 101, `${ticks.slice(100)}`);
+		// A clock: how many ticks fit in the run depends on the machine;
+		// that one went out on the way does not.
+		else assert.ok(ticks.some((hits) => hits > 100), `${ticks.slice(100)}`);
 	});
 
 	test(`${label}: past the run-wide budget probes wait for the exit`, (t) => {
@@ -902,5 +905,114 @@ for (const lang of ["c", "cpp"]) {
 		if (!built) return;
 		const values = built.probes.filter((probe) => probe.name === "value");
 		assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 151]);
+	});
+}
+
+/** Whether this compiler can build and run a ThreadSanitizer program. */
+function threadSanitizerWorks(compiler) {
+	const dir = mkdtempSync(join(tmpdir(), "clive-tsan-"));
+	try {
+		const source = join(dir, "probe.c");
+		writeFileSync(source, "int main(void) { return 0; }\n");
+		const binary = join(dir, "probe");
+		const compiled = spawnSync(compiler, ["-x", "c", "-fsanitize=thread", source, "-o", binary]);
+		return compiled.status === 0 && spawnSync(binary).status === 0;
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const THREADED_PROBES = {
+	c: (rounds) => `#include <pthread.h>
+static int go = 0;
+static int step(int i) {
+	int shared = i;
+	return shared;
+}
+static void *work(void *arg) {
+	/* 5 is __ATOMIC_SEQ_CST: a macro there would keep the probes after
+	 * it out of the instrumenter's reach. */
+	while (!__atomic_load_n(&go, 5)) {
+	}
+	long sum = 0;
+	for (int i = 0; i < ${rounds}; i++) {
+		int mine = step(i);
+		sum += mine;
+	}
+	(void)sum;
+	return arg;
+}
+int main(void) {
+	pthread_t threads[8];
+	for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, work, NULL);
+	__atomic_store_n(&go, 1, 5);
+	for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`,
+	cpp: (rounds) => `#include <atomic>
+#include <thread>
+#include <vector>
+static std::atomic<bool> go{false};
+static int step(int i) {
+	int shared = i;
+	return shared;
+}
+static void work() {
+	while (!go.load()) {
+	}
+	long sum = 0;
+	for (int i = 0; i < ${rounds}; i++) {
+		int mine = step(i);
+		sum += mine;
+	}
+	(void)sum;
+}
+int main() {
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 8; i++) threads.emplace_back(work);
+	go.store(true);
+	for (auto &thread : threads) thread.join();
+	return 0;
+}
+`,
+};
+
+/** Each probe's records leave in hit order, the last with every hit. */
+function assertInHitOrder(probes, total) {
+	for (const name of ["shared", "mine"]) {
+		const hits = probes.filter((probe) => probe.name === name).map((probe) => probe.hits);
+		for (let index = 1; index < hits.length; index++)
+			assert.ok(hits[index] > hits[index - 1],
+				`${name}: hit ${hits[index]} arrived after ${hits[index - 1]}`);
+		assert.equal(hits.at(-1), total, `${name}: the last record is not the last hit`);
+	}
+}
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	// Eight threads on two probes: a hit that found another storing the
+	// value used to drop its own (the last record lost hits), two senders
+	// wrote in either order (an older hit arrived last), and a value was
+	// copied out while a hit wrote it (a data race).
+	test(`${label}: threads probing at once send each probe in hit order, ending on the last hit`, (t) => {
+		for (let run = 0; run < 2; run++) {
+			const built = buildAndRun(t, { [file]: THREADED_PROBES[lang](20_000) }, lang);
+			if (!built) return;
+			assertInHitOrder(built.probes, 8 * 20_000);
+		}
+	});
+
+	test(`${label}: threads probing at once race on nothing (ThreadSanitizer)`, (t) => {
+		const compiler = lang === "cpp" ? "clang++" : "clang";
+		if (spawnSync(compiler, ["--version"]).status !== 0 || !threadSanitizerWorks(compiler)) {
+			t.skip(`${compiler} cannot build with -fsanitize=thread here`);
+			return;
+		}
+		// A report makes the program exit 66, which buildAndRun refuses.
+		const built = buildAndRun(t, { [file]: THREADED_PROBES[lang](2_000) }, lang, ["-fsanitize=thread", "-g"]);
+		assert.doesNotMatch(built.stdout, /ThreadSanitizer/);
+		assertInHitOrder(built.probes, 8 * 2_000);
 	});
 }

@@ -189,6 +189,48 @@ const (
 	__atomisMaxDepth  = 8
 )
 
+// A map's table never shrinks: one that held millions of entries and now
+// holds three is still millions of slots to walk, and a preview walked
+// them on every hit (a 4M-entry peak is ~9 ms a walk, twice a preview:
+// the fit check, then fmt). Bounding the entries bounds nothing there.
+// So each walk of a map is timed, and a map found slow to walk twice —
+// slow for the few entries it gave, which a dense map never is, unlike a
+// map that is merely in the middle of a GC pause once — is remembered by
+// its table: its previews show its length and walk nothing.
+const (
+	__atomisSlowMapWalk     = 250 * __atomisTime.Microsecond
+	__atomisSlowMapPerEntry = 20 * __atomisTime.Microsecond
+	__atomisSlowMapsKept    = 4096
+)
+
+var (
+	// __atomisVisit of a map -> *atomic.Int32, its slow walks so far.
+	__atomisSlowMaps     sync.Map
+	__atomisSlowMapCount atomic.Int32
+)
+
+func __atomisIsSlowMap(visit __atomisVisit) bool {
+	walks, ok := __atomisSlowMaps.Load(visit)
+	return ok && walks.(*atomic.Int32).Load() >= 2
+}
+
+// __atomisTimedWalk notes one walk of a map that started at `start` and
+// gave `entries` entries; whether the map now counts as slow.
+func __atomisTimedWalk(visit __atomisVisit, start __atomisTime.Time, entries int) bool {
+	elapsed := __atomisTime.Since(start)
+	if elapsed < __atomisSlowMapWalk || elapsed < __atomisSlowMapPerEntry*__atomisTime.Duration(entries+1) {
+		return false
+	}
+	walks, ok := __atomisSlowMaps.Load(visit)
+	if !ok {
+		if __atomisSlowMapCount.Add(1) > __atomisSlowMapsKept {
+			return false
+		}
+		walks, _ = __atomisSlowMaps.LoadOrStore(visit, new(atomic.Int32))
+	}
+	return walks.(*atomic.Int32).Add(1) >= 2
+}
+
 // A map or slice being walked, by where its data lives: meeting it again
 // inside itself is a cycle.
 type __atomisVisit struct {
@@ -273,14 +315,24 @@ func __atomisFits(v reflect.Value, depth int, budget *int, path map[__atomisVisi
 		if v.Len() > __atomisMaxItems {
 			return false
 		}
+		if v.IsNil() || v.Len() == 0 {
+			return true
+		}
+		visit := __atomisVisit{v.Kind(), v.Pointer(), v.Type()}
+		if __atomisIsSlowMap(visit) {
+			return false
+		}
+		start := __atomisTime.Now()
 		entries := v.MapRange()
-		for entries.Next() {
+		count := 0
+		for ; entries.Next(); count++ {
 			if !__atomisFits(entries.Key(), depth+1, budget, path) ||
 				!__atomisFits(entries.Value(), depth+1, budget, path) {
 				return false
 			}
 		}
-		return true
+		// fmt would walk it again: a slow one is left to the walker.
+		return !__atomisTimedWalk(visit, start, count)
 	case reflect.Struct:
 		if v.NumField() > __atomisMaxItems {
 			return false
@@ -395,18 +447,28 @@ func __atomisRender(out *strings.Builder, v reflect.Value, depth int, path map[_
 			return
 		}
 		out.WriteString(typ.String() + "{")
+		visit := __atomisVisit{v.Kind(), v.Pointer(), v.Type()}
+		if v.Len() > 0 && __atomisIsSlowMap(visit) {
+			fmt.Fprintf(out, "… (len %d)}", v.Len())
+			return
+		}
+		start := __atomisTime.Now()
 		entries := v.MapRange()
-		for i := 0; entries.Next(); i++ {
-			if i > 0 {
+		count := 0
+		for ; entries.Next(); count++ {
+			if count > 0 {
 				out.WriteString(", ")
 			}
-			if i == __atomisMaxItems || out.Len() > __atomisMaxPreview*2 {
+			if count == __atomisMaxItems || out.Len() > __atomisMaxPreview*2 {
 				fmt.Fprintf(out, "… (len %d)", v.Len())
 				break
 			}
 			__atomisRender(out, entries.Key(), depth+1, path)
 			out.WriteString(":")
 			__atomisRender(out, entries.Value(), depth+1, path)
+		}
+		if v.Len() > 0 {
+			__atomisTimedWalk(visit, start, count)
 		}
 		out.WriteString("}")
 	case reflect.Struct:
