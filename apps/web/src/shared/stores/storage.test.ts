@@ -426,6 +426,29 @@ describe("this tab's own saves coming back over the socket", () => {
 		await vi.runAllTimersAsync();
 	});
 
+	it("give up a stalled save and retry it, so the queue is never held for good", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		const sent: string[] = [];
+		stubFetch((_url, init) => {
+			if (init?.method !== "PUT") return json({ preferences: {} });
+			sent.push(String(init.body));
+			if (sent.length > 1) return json({});
+			// The first save never answers until it is aborted.
+			return new Promise<Response>((_resolve, reject) => {
+				init.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+			});
+		});
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(CHROME, '{"toolbar":false}');
+		await vi.advanceTimersByTimeAsync(400);
+		expect(sent).toHaveLength(1);
+		await vi.runAllTimersAsync();
+		expect(sent).toHaveLength(2);
+		expect(sent[1]).toContain("latte");
+		expect(sent[1]).toContain("toolbar");
+	});
+
 	it("are skipped however many saves carried the same value", async () => {
 		const saves: Save[] = [];
 		recordSaves(saves, () => ({ [CHROME]: bothOn }));

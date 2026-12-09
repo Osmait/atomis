@@ -35,6 +35,10 @@ const FLUSH_DELAY_MS = 400;
 const MAX_RETRY_MS = 30_000;
 /** Long enough for a slow tablet, short enough not to hang on a dead server. */
 const HYDRATE_TIMEOUT_MS = 5000;
+/** A save holds the tab's queue (one at a time), so a stalled one is given
+ * up after this and retried: resending the same values is harmless whether
+ * or not the stalled request was committed. */
+const SAVE_TIMEOUT_MS = 15_000;
 
 /**
  * The server's copy, or null while it is unknown — a failed or timed-out
@@ -156,11 +160,14 @@ async function flush(): Promise<void> {
 	pending = new Map();
 	for (const key of sending.keys()) sendingKeys.add(key);
 	flushing = true;
+	const controller = new AbortController();
+	const deadline = setTimeout(() => controller.abort(), SAVE_TIMEOUT_MS);
 	try {
 		const response = await apiFetch(ENDPOINT, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
 			body: saveBody(sending),
+			signal: controller.signal,
 		});
 		if (!response.ok) throw new Error(String(response.status));
 		consecutiveFailures = 0;
@@ -178,6 +185,7 @@ async function flush(): Promise<void> {
 			Math.min(FLUSH_DELAY_MS * 2 ** consecutiveFailures, MAX_RETRY_MS),
 		);
 	} finally {
+		clearTimeout(deadline);
 		for (const key of sending.keys()) sendingKeys.delete(key);
 		flushing = false;
 		if (flushDueAfterCurrent) {
