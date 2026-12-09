@@ -39,10 +39,27 @@ pub async fn read() -> Preferences {
     read_at(&path()).await
 }
 
+/// Why a merge was not stored: a patch the limits refuse, or a store the
+/// server failed to write — the client's fault, or the server's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeError {
+    Invalid(&'static str),
+    Io(String),
+}
+
+impl std::fmt::Display for MergeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MergeError::Invalid(message) => f.write_str(message),
+            MergeError::Io(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Merges `patch` key by key and returns what is now stored. Merging rather
 /// than replacing is what lets two devices change different settings
 /// without either one clobbering the other's.
-pub async fn merge(patch: PreferencesPatch) -> Result<Preferences, String> {
+pub async fn merge(patch: PreferencesPatch) -> Result<Preferences, MergeError> {
     merge_at(&path(), patch).await
 }
 
@@ -55,13 +72,13 @@ async fn read_at(path: &std::path::Path) -> Preferences {
 
 /// The rule itself, with the file passed in so tests never have to reach
 /// for a process-global env var from parallel threads.
-async fn merge_at(path: &std::path::Path, patch: PreferencesPatch) -> Result<Preferences, String> {
+async fn merge_at(path: &std::path::Path, patch: PreferencesPatch) -> Result<Preferences, MergeError> {
     for (key, value) in &patch {
         if key.is_empty() || key.len() > MAX_KEY_BYTES {
-            return Err("Invalid preference key".into());
+            return Err(MergeError::Invalid("Invalid preference key"));
         }
         if value.as_ref().is_some_and(|v| v.len() > MAX_VALUE_BYTES) {
-            return Err("Preference value is too large".into());
+            return Err(MergeError::Invalid("Preference value is too large"));
         }
     }
 
@@ -78,24 +95,24 @@ async fn merge_at(path: &std::path::Path, patch: PreferencesPatch) -> Result<Pre
         }
     }
     if stored.len() > MAX_KEYS {
-        return Err("Too many preferences".into());
+        return Err(MergeError::Invalid("Too many preferences"));
     }
 
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| MergeError::Io(format!("create {}: {e}", parent.display())))?;
     }
-    let raw = serde_json::to_string_pretty(&stored).map_err(|e| e.to_string())?;
+    let raw = serde_json::to_string_pretty(&stored).map_err(|e| MergeError::Io(e.to_string()))?;
     // Write then rename: a device loading the page mid-save reads the
     // previous file, never half of the new one.
     let temporary = path.with_extension("json.tmp");
     tokio::fs::write(&temporary, raw)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| MergeError::Io(format!("write {}: {e}", temporary.display())))?;
     tokio::fs::rename(&temporary, &path)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| MergeError::Io(format!("rename {} -> {}: {e}", temporary.display(), path.display())))?;
     Ok(stored)
 }
 
@@ -170,9 +187,23 @@ mod tests {
         assert!(merge_at(&prefs.0, patch(&[("atomis.theme", Some(big.as_str()))]))
             .await
             .is_err());
-        assert!(merge_at(&prefs.0, patch(&[("", Some("x"))])).await.is_err());
+        assert_eq!(
+            merge_at(&prefs.0, patch(&[("", Some("x"))])).await,
+            Err(MergeError::Invalid("Invalid preference key"))
+        );
         // Nothing was written by the refused calls.
         assert!(read_at(&prefs.0).await.is_empty());
+    }
+
+    /// The server's failure, not the client's, and it says where.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_written_is_an_io_error_naming_the_path() {
+        let blocker = TempPrefs::new("blocker");
+        std::fs::write(&blocker.0, "a file where a directory should be").expect("seed");
+        let inside = blocker.0.join("preferences.json");
+        let error = merge_at(&inside, patch(&[("atomis.theme", Some("mocha"))])).await.unwrap_err();
+        let MergeError::Io(message) = error else { panic!("{error:?} is not an I/O error") };
+        assert!(message.contains(&blocker.0.display().to_string()), "{message}");
     }
 
     #[tokio::test]

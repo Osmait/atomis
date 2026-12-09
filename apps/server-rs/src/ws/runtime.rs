@@ -782,34 +782,57 @@ async fn handle_message(
     };
     let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
     if let Some(workspace) = session.workspace_id.as_deref() {
-        if let Some((_, path, _, base)) = &mutation {
+        if let Some((version, path, _, base)) = &mutation {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
-                let _ = outbox.send(ServerEvent::DocumentConflict { path: path.clone(), revision: conflict.current });
-                if let Some((version, ..)) = &mutation {
-                    let files = if message.is_file_operation() {
-                        session.refresh_files().await.ok().map(|snapshot| snapshot.files)
-                    } else {
-                        None
-                    };
-                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: *version, files });
-                }
+                refuse_conflict(session, outbox, path, *version, message.is_file_operation(), conflict).await;
                 return Ok(());
             }
         }
         if lock.is_some() { session.refresh_files().await?; }
     }
+    let file_operation = message.is_file_operation();
     handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
     if let Some((version, path, source, base)) = mutation {
         if let Some(workspace) = session.workspace_id.as_deref() {
-            let revision = match source {
+            let recorded = match source {
                 Some(source) => collab.record_edit(workspace, &session.id, &path, &source, base).await,
                 None => collab.record_files(workspace, &session.id, base).await,
-            }.map_err(|_| "Workspace revision changed while locked")?;
+            };
+            // The revision moved after the check above: the same answer
+            // that check gives, so the client learns the revision it is
+            // behind rather than reading a bare error.
+            let revision = match recorded {
+                Ok(revision) => revision,
+                Err(conflict) => {
+                    refuse_conflict(session, outbox, &path, version, file_operation, conflict).await;
+                    return Ok(());
+                }
+            };
             let _ = outbox.send(ServerEvent::DocumentChanged { path: String::new(), source: String::new(), revision });
         }
         let _ = outbox.send(ServerEvent::DocumentSaved { document_version: version });
     }
     Ok(())
+}
+
+/// A write built on a revision that has moved on: says which revision is
+/// current, and refuses the edit — a refused file operation with the files
+/// the server now holds, so the client can undo it.
+async fn refuse_conflict(
+    session: &Arc<Session>,
+    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    path: &str,
+    version: u64,
+    file_operation: bool,
+    conflict: crate::domain::collab::Conflict,
+) {
+    let _ = outbox.send(ServerEvent::DocumentConflict { path: path.to_string(), revision: conflict.current });
+    let files = if file_operation {
+        session.refresh_files().await.ok().map(|snapshot| snapshot.files)
+    } else {
+        None
+    };
+    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: version, files });
 }
 
 async fn handle_message_inner(
