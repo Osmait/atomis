@@ -16,6 +16,9 @@ pub const MAX_RUNTIME_MESSAGE_BYTES: usize = MAX_SOURCE_BYTES + 64 * 1024;
 pub const MAX_INPUT_BYTES: usize = 512 * 1024;
 /// One message of interactive input: a typed (or pasted) line.
 pub const MAX_TYPED_INPUT_BYTES: usize = 64 * 1024;
+/// The close code of a runtime socket that a newer one for the same
+/// session replaced: the client must not reconnect and take it back.
+pub const RUNTIME_REPLACED_CLOSE_CODE: u16 = 4409;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]

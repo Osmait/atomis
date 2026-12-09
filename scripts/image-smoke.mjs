@@ -57,10 +57,16 @@ async function runOnce(language, entry) {
 	if (token) url.searchParams.set("t", token);
 	const socket = new WebSocket(url, { headers: { origin: base } });
 	let values = 0;
+	// TS: the type checker runs beside the program and was once dead in
+	// the image (its platform package missing) while every run passed, so
+	// a deliberate type error must come back as a compiler diagnostic.
+	let typeErrors = 0;
 	const finished = new Promise((resolve) => {
 		socket.addEventListener("message", (event) => {
 			const message = JSON.parse(String(event.data));
 			if (message.type === "probe_value") values++;
+			if (message.type === "diagnostics" && message.owner === "compiler")
+				typeErrors += message.diagnostics.filter((item) => item.path === `src/${entry}`).length;
 			if (message.type === "run.finished" && message.documentVersion === 2) resolve(message.result);
 		});
 		socket.addEventListener("close", () => resolve({ reason: "socket closed" }));
@@ -71,14 +77,22 @@ async function runOnce(language, entry) {
 	});
 	const send = (message) => socket.send(JSON.stringify({ sessionId: session.sessionId, ...message }));
 	send({ type: "settings.update", autoRun: false, autoInspect: true, debounceMs: 150, timeoutMs: 10_000, manualProbeIds: [] });
-	send({ type: "document.update", version: 2, path: entry, source: `${file.source}\n` });
+	const typeError = language === "ts" ? 'export const smokeTypeError: number = "not a number";\n' : "";
+	send({ type: "document.update", version: 2, path: entry, source: `${file.source}\n${typeError}` });
 	send({ type: "run.request", version: 2, reason: "manual", language });
 	const timer = setTimeout(() => socket.close(), RUN_TIMEOUT_MS);
 	const result = await finished;
 	clearTimeout(timer);
+	if (language === "ts" && typeErrors === 0) {
+		// The diagnostics may trail the run by a moment.
+		await new Promise((resolve) => {
+			setTimeout(resolve, 5_000);
+		});
+	}
 	socket.close();
 	if (result.exitCode !== 0) return `run failed: exit ${result.exitCode} ${result.reason ?? ""}`.trim();
 	if (values === 0) return "the run reported no probe values";
+	if (language === "ts" && typeErrors === 0) return "the type checker reported no error for a deliberate one";
 	return lspAnswers(session, file);
 }
 
@@ -116,6 +130,18 @@ async function lspAnswers(session, file) {
 	return problem;
 }
 
+/** A command the Dependencies tab runs must at least start. */
+async function managers() {
+	const { execFile } = await import("node:child_process");
+	const container = process.env.ATOMIS_SMOKE_CONTAINER;
+	if (!container) return [];
+	const tools = ["npm", "uv"];
+	const results = await Promise.all(tools.map((tool) => new Promise((resolve) => {
+		execFile("docker", ["exec", "-u", "atomis", container, tool, "--version"], (error) => resolve(!error));
+	})));
+	return tools.filter((_, index) => !results[index]).map((tool) => `${tool} --version failed in the image`);
+}
+
 // All at once: each language runs in its own session.
 const problems = await Promise.all(
 	Object.entries(LANGUAGES).map(([language, entry]) => runOnce(language, entry).catch(String)),
@@ -123,4 +149,6 @@ const problems = await Promise.all(
 const languages = Object.keys(LANGUAGES);
 for (const [index, problem] of problems.entries())
 	console.log(`${problem ? "✗" : "✓"} ${languages[index]}${problem ? ` — ${problem}` : ""}`);
-process.exitCode = problems.some(Boolean) ? 1 : 0;
+const managerProblems = await managers();
+for (const problem of managerProblems) console.log(`✗ ${problem}`);
+process.exitCode = problems.some(Boolean) || managerProblems.length > 0 ? 1 : 0;

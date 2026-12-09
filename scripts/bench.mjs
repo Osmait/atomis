@@ -312,8 +312,8 @@ try {
 		["ts", "Node.js"],
 		["py", "Python python3"],
 		["go", "Go go"],
-		["rust", "Rust rustc"],
-		["cpp", "C/C++ clang++"],
+		["rust", "Rust cargo"],
+		["cpp", "C++ clang++"],
 	]
 		.filter(([, check]) => available.has(check))
 		.map(([id]) => id)

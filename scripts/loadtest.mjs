@@ -539,10 +539,10 @@ try {
 	const toolchains = [
 		["zig", "Zig compiler", "ZLS language server"],
 		["ts", "Node.js", "TS typescript-language-server"],
-		["py", "Python python3", "Python pyright"],
+		["py", "Python python3", "Python pyright-langserver"],
 		["go", "Go go", "Go gopls"],
-		["rust", "Rust rustc", "Rust rust-analyzer"],
-		["cpp", "C/C++ clang++", "C/C++ clangd"],
+		["rust", "Rust cargo", "Rust rust-analyzer"],
+		["cpp", "C++ clang++", "C clangd"],
 	].filter(([id]) => !ONLY || ONLY.split(",").includes(id));
 	const languages = toolchains.filter(([, run]) => ok.has(run)).map(([id]) => id);
 	const lspLanguages = toolchains.filter(([, run, lsp]) => ok.has(run) && present.has(lsp)).map(([id]) => id);
