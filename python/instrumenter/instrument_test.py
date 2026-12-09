@@ -107,6 +107,212 @@ class InstrumentTests(unittest.TestCase):
         self.assertIn("debug", seen)
         self.assertIn("total", seen)
 
+    def _run(self, source):
+        result = instrument(source, "file:///main.py", True, [], 1)
+        generated = result["generated"]
+        self.assertIsNotNone(generated, result["parseDiagnostics"])
+        markers = []
+        namespace = {
+            "_atomis_probe": lambda *args: None,
+            "_atomis_log": lambda *args: markers.append(args[0]),
+            "_atomis_log_loop": lambda *args: markers.append(args[0]),
+        }
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            exec(compile(generated, "main.py", "exec"), namespace)  # noqa: S102
+        return generated, markers, namespace
+
+    def test_a_for_else_and_a_nested_def_never_read_an_unbound_loop_variable(self):
+        # An empty list: the else runs and `item` never existed.
+        _, _, namespace = self._run(
+            "found = None\n"
+            "for item in []:\n"
+            "    break\n"
+            "else:\n"
+            "    print('not found')\n"
+            "for item in [1]:\n"
+            "    def later():\n"
+            "        print('inside')\n"
+            "        item = 2\n"
+            "        return item\n"
+            "    result = later()\n"
+        )
+        self.assertEqual(namespace["result"], 2)
+
+    def test_stderr_prints_get_stderr_markers_and_a_file_of_the_programs_none(self):
+        generated, markers, _ = self._run(
+            "import sys, io\n"
+            "buf = io.StringIO()\n"
+            "print('out')\n"
+            "print('err', file=sys.stderr)\n"
+            "print('mine', file=buf)\n"
+        )
+        self.assertEqual(markers, [1, 2])
+        self.assertNotIn("_atomis_log(1, 1, 5", generated)
+
+    def test_a_print_to_file_none_is_a_stdout_print(self):
+        # `file=None` is print's default, not a file of the program's: it
+        # keeps its marker, and the loop attribution with it.
+        generated, markers, _ = self._run(
+            "print('value', file=None)\n"
+            "for i in range(2):\n"
+            "    print(i, file=None)\n"
+        )
+        self.assertEqual(markers, [1, 1, 1])
+        self.assertIn("_atomis_log(1, 1, 1, 1)", generated)
+        self.assertIn('_atomis_log_loop(1, 1, 3, 5, 2, 1, "i", i)', generated)
+
+    def test_a_while_condition_names_its_leftmost_plain_name(self):
+        generated, _, _ = self._run(
+            "queue = [1, 2]\n"
+            "while len(queue) > 0:\n"
+            "    print(queue.pop())\n"
+            "n = 2\n"
+            "while n > 0:\n"
+            "    print(n)\n"
+            "    n -= 1\n"
+        )
+        self.assertNotIn('"len"', generated)
+        self.assertIn('"n", n)', generated)
+
+    def _run_test_runner(self, source):
+        """Runs the test runner on one test file; its fd-3 events and its
+        exit code."""
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        runner = os.path.join(os.path.dirname(__file__), "..", "test-runner", "atomis_test_runner.py")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "sample_test.py")
+            with open(path, "w") as handle:
+                handle.write(source)
+            read, write = os.pipe()
+            completed = subprocess.run(
+                [sys.executable, runner, path],
+                # 3 too: the descriptor the child dup2s the pipe onto.
+                pass_fds=(write, 3),
+                preexec_fn=lambda: os.dup2(write, 3),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            os.close(write)
+            with os.fdopen(read) as events:
+                return list(map(json.loads, events)), completed.returncode
+
+    @staticmethod
+    def _results(events):
+        return {
+            event["name"]: (event["status"], event.get("error"))
+            for event in events
+            if event["kind"] == "test_result"
+        }
+
+    @staticmethod
+    def _summary(events):
+        summaries = [event for event in events if event["kind"] == "test_summary"]
+        return (summaries[0]["passed"], summaries[0]["failed"]) if summaries else None
+
+    def test_the_runner_awaits_async_tests_and_runs_class_fixtures(self):
+        events, _ = self._run_test_runner(
+            "import unittest\n"
+            "async def test_async_fails():\n"
+            "    assert False\n"
+            "class Shared(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        cls.value = 41\n"
+            "    def test_uses(self):\n"
+            "        self.assertEqual(self.value + 1, 42)\n"
+        )
+        self.assertEqual(
+            {name: status for name, (status, _) in self._results(events).items()},
+            {"sample_test.test_async_fails": "failed", "sample_test.Shared.test_uses": "passed"},
+        )
+
+    def test_a_class_fixture_calling_sys_exit_fails_without_ending_the_run(self):
+        events, code = self._run_test_runner(
+            "import sys, unittest\n"
+            "class Exits(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        sys.exit(1)\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "class ExitsAfter(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def tearDownClass(cls):\n"
+            "        sys.exit(2)\n"
+            "    def test_b(self):\n"
+            "        pass\n"
+            "def test_later():\n"
+            "    pass\n"
+        )
+        self.assertEqual(
+            self._results(events),
+            {
+                "sample_test.Exits.test_a": ("failed", "SystemExit(1)"),
+                "sample_test.ExitsAfter.test_b": ("passed", None),
+                "sample_test.ExitsAfter.tearDownClass": ("failed", "SystemExit(2)"),
+                "sample_test.test_later": ("passed", None),
+            },
+        )
+        self.assertEqual(self._summary(events), (2, 2))
+        self.assertEqual(code, 1)
+
+    def test_class_cleanups_run_and_count_when_a_class_fixture_fails(self):
+        events, code = self._run_test_runner(
+            "import unittest\n"
+            "STATE = {'patched': False}\n"
+            "def unpatch():\n"
+            "    STATE['patched'] = False\n"
+            "class A_TeardownFails(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        STATE['patched'] = True\n"
+            "        cls.addClassCleanup(unpatch)\n"
+            "    @classmethod\n"
+            "    def tearDownClass(cls):\n"
+            "        raise AssertionError('teardown')\n"
+            "    def test_passes(self):\n"
+            "        pass\n"
+            "class B_SetupFails(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        STATE['patched'] = True\n"
+            "        cls.addClassCleanup(unpatch)\n"
+            "        raise RuntimeError('setup')\n"
+            "    def test_never_runs(self):\n"
+            "        pass\n"
+            "class C_CleanupFails(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        assert not STATE['patched']\n"
+            "        cls.addClassCleanup(lambda: 1 / 0)\n"
+            "    def test_passes(self):\n"
+            "        pass\n"
+            "def test_unpatched():\n"
+            "    assert not STATE['patched']\n"
+        )
+        self.assertEqual(
+            self._results(events),
+            {
+                "sample_test.A_TeardownFails.test_passes": ("passed", None),
+                "sample_test.A_TeardownFails.tearDownClass": ("failed", "AssertionError"),
+                "sample_test.B_SetupFails.test_never_runs": ("failed", "RuntimeError"),
+                "sample_test.C_CleanupFails.test_passes": ("passed", None),
+                "sample_test.C_CleanupFails.doClassCleanups": ("failed", "ZeroDivisionError"),
+                "sample_test.test_unpatched": ("passed", None),
+            },
+        )
+        self.assertEqual(self._summary(events), (3, 3))
+        self.assertEqual(code, 1)
+
     def test_a_file_with_a_bom_still_instruments(self):
         # Editors on Windows prepend U+FEFF; CPython runs such a file, so
         # the instrumenter must too — read with plain utf-8 the BOM reached
