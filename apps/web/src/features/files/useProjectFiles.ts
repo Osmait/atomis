@@ -6,7 +6,7 @@ import {
 	type Language,
 } from "@atomis/protocol";
 import type * as MonacoApi from "monaco-editor";
-import { languageForPath } from "../editor/languagePacks.js";
+import { languageForPath, lspLanguageForPath } from "../editor/languagePacks.js";
 import type { LspClient } from "../editor/lsp/LspClient.js";
 import {
 	isValidProjectPath,
@@ -273,7 +273,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				activePathRef.current = newPath;
 				setActivePath(newPath);
 			}
-			const oldLanguage = languageForPath(path);
+			const oldLanguage = lspLanguageForPath(path, languageForPath(entryRef.current));
 			if (oldLanguage) lspClientsRef.current[oldLanguage]?.close(current.uri);
 			// The old name's diagnostics go with it; the new name earns its
 			// own from the next publish/run.
@@ -340,7 +340,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				activePathRef.current = entryRef.current;
 				setActivePath(entryRef.current);
 			}
-			const language = languageForPath(path);
+			const language = lspLanguageForPath(path, languageForPath(entryRef.current));
 			if (language) lspClientsRef.current[language]?.close(current.uri);
 			pruneDiagnosticsFor(path);
 			monacoRef.current?.editor
@@ -393,7 +393,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 		const paths = new Set(files.map(file => file.path));
 		for (const old of previousCatalogRef.current) {
 			if (paths.has(old.path)) continue;
-			const language = languageForPath(old.path);
+			const language = lspLanguageForPath(old.path, languageForPath(entryRef.current));
 			if (language) lspClientsRef.current[language]?.close(old.uri);
 			pruneDiagnosticsFor(old.path);
 		}
@@ -424,7 +424,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				continue;
 			if (model.getValue() !== file.source) {
 				model.setValue(file.source);
-				const language = languageForPath(file.path);
+				const language = lspLanguageForPath(file.path, languageForPath(entryRef.current));
 				if (language) lspClientsRef.current[language]?.change(model, versionRef.current, file.source);
 			}
 			syncedModels.set(model, {
