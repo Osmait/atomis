@@ -410,14 +410,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		});
 		/** A catalog with the local text the server does not have kept in
 		 * it: unconfirmed, too large to send, or refused. */
-		const keepLocalWork = (files: ProjectFile[]): ProjectFile[] => {
+		const keepLocalWork = (files: ProjectFile[], mirror: readonly ProjectFile[] = filesRef.current): ProjectFile[] => {
 			const dirty = new Set([
 				...unacknowledgedRef.current.values(),
 				...localOnlyRef.current.values(),
 				...conflictedRef.current.values(),
 			].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
 			if (dirty.size === 0) return files;
-			const local = filesRef.current.filter(file => dirty.has(file.path));
+			const local = mirror.filter(file => dirty.has(file.path));
 			return [...files.filter(file => !dirty.has(file.path)), ...local];
 		};
 		socket.addEventListener("message", (message) => {
@@ -448,12 +448,40 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						conflictedRef.current.set(refused.path, refused);
 					// A create, rename or delete applied ahead of the answer:
 					// the file it made is a phantom, the one it removed is
-					// still there. Nothing held under the phantom's name is
-					// unsaved work — every edit of it is refused in turn — so
-					// the catalog that came along undoes it.
+					// still there.
 					if (refused === undefined || !FILE_OPERATIONS.has(refused.type ?? "")) return;
-					const phantom = refused.type === "file.rename" ? refused.newPath : refused.type === "file.create" ? refused.path : undefined;
-					if (phantom !== undefined) {
+					let mirror: readonly ProjectFile[] = filesRef.current;
+					if (refused.type === "file.rename" && refused.path !== undefined && refused.newPath !== undefined) {
+						// A rename undone: the file goes back to its old name
+						// with its local text, and so does every record of
+						// unsaved work about it — what was held before the
+						// rename moved with it, and the edits sent under the
+						// new name are refused in their turn. The latest of
+						// those is held as refused text, saved with the next
+						// edit, as after a conflict.
+						const [from, to] = [refused.newPath, refused.path];
+						for (const held of [localOnlyRef.current, conflictedRef.current]) {
+							const record = held.get(from);
+							if (record === undefined) continue;
+							held.delete(from);
+							held.set(to, { ...record, path: to });
+						}
+						let latest: QueuedMessage | undefined;
+						for (const [version, pending] of unacknowledgedRef.current) {
+							if (pending.type !== "document.update" || pending.path !== from) continue;
+							unacknowledgedRef.current.delete(version);
+							if (latest === undefined || version > (latest.version ?? 0)) latest = pending;
+						}
+						if (latest !== undefined && !localOnlyRef.current.has(to))
+							conflictedRef.current.set(to, { ...latest, path: to });
+						const uri = event.files?.find(file => file.path === to)?.uri;
+						mirror = filesRef.current.map(file => file.path === from
+							? { ...file, path: to, ...(uri === undefined ? {} : { uri }) }
+							: file);
+					} else if (refused.type === "file.create" && refused.path !== undefined) {
+						// A create undone: nothing held under the phantom's name
+						// is unsaved work — every edit of it is refused in turn.
+						const phantom = refused.path;
 						localOnlyRef.current.delete(phantom);
 						conflictedRef.current.delete(phantom);
 						for (const [version, pending] of unacknowledgedRef.current)
@@ -461,7 +489,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								unacknowledgedRef.current.delete(version);
 					}
 					if (event.files === undefined) return;
-					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files) });
+					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files, mirror) });
 					return;
 				}
 				// A catalog (a peer's change, or the one answering a replay)

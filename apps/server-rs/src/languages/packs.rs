@@ -378,10 +378,37 @@ async fn copy_once(root: &Path, from: PathBuf, to: PathBuf) -> std::io::Result<(
 /// runs the scaffold, and rewriting what a peer's build or install is
 /// reading at that moment bumps mtimes (a rebuild) for nothing.
 async fn write_if_changed(root: &Path, to: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if beneath::read(root, to).await.is_ok_and(|existing| existing == bytes) {
+    if holds_exactly(root, to, bytes).await {
         return Ok(());
     }
     beneath::write(root, to, bytes, None).await
+}
+
+/// Whether `to` is a regular file holding exactly `bytes`. Whatever the
+/// program left there, this neither blocks nor reads more than one byte
+/// past the template: the open is O_NONBLOCK (a FIFO would otherwise wait
+/// for a writer forever, stalling the session's creation) and O_NOFOLLOW,
+/// the type is checked on the open file, and the read is bounded (an
+/// 8 GiB sparse file is not read into memory to say "no").
+async fn holds_exactly(root: &Path, to: &Path, bytes: &[u8]) -> bool {
+    use tokio::io::AsyncReadExt;
+    if beneath::check(root, to).is_err() {
+        return false;
+    }
+    let Ok(file) = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(to)
+        .await
+    else {
+        return false;
+    };
+    match file.metadata().await {
+        Ok(meta) if meta.is_file() && meta.len() == bytes.len() as u64 => {}
+        _ => return false,
+    }
+    let mut existing = Vec::with_capacity(bytes.len() + 1);
+    file.take(bytes.len() as u64 + 1).read_to_end(&mut existing).await.is_ok() && existing == bytes
 }
 
 pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
@@ -540,6 +567,36 @@ mod scaffold_tests {
         std::fs::write(root.join("build.zig"), "stale").unwrap();
         super::scaffold(super::Language::Zig, &root).await.expect("repair");
         assert_ne!(std::fs::read_to_string(root.join("build.zig")).unwrap(), "stale");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fifo_or_a_huge_file_at_a_scaffold_target_is_replaced_without_waiting() {
+        let root = std::env::temp_dir().join(format!("atomis-scaffold-odd-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        // A FIFO: pre-fix the comparison's open waited for a writer forever.
+        let fifo = std::ffi::CString::new(root.join("build.zig").into_os_string().into_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        // A sparse 8 GiB file: pre-fix read whole into memory to compare.
+        std::fs::File::create(root.join("zls.json")).unwrap().set_len(8 << 30).unwrap();
+        let scaffolded = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::scaffold(super::Language::Zig, &root),
+        )
+        .await;
+        if scaffolded.is_err() {
+            // Let a blocked open go, so the test can end and report.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(root.join("build.zig"));
+        }
+        scaffolded.expect("scaffold stalled").expect("scaffold");
+        for name in ["build.zig", "zls.json"] {
+            let meta = std::fs::symlink_metadata(root.join(name)).unwrap();
+            assert!(meta.is_file() && meta.len() < 1 << 20, "{name} replaced by the template");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

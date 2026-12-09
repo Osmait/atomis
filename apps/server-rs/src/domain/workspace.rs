@@ -170,16 +170,24 @@ pub struct Sources {
     /// never count; binary files do once past the file cap, where nothing
     /// is read to tell.
     pub omitted: usize,
+    /// The scan of `src/` stopped at `MAX_SCANNED_ENTRIES`: more was left
+    /// out than `omitted` counts, how much is not known.
+    pub scan_truncated: bool,
 }
 
 impl Sources {
     /// What the UI says about a workspace bigger than a snapshot can hold.
     pub fn notice(&self) -> Option<String> {
         use crate::protocol::{MAX_PROJECT_BYTES, MAX_PROJECT_FILES};
+        let limits = format!("{MAX_PROJECT_FILES} files, {} MiB", MAX_PROJECT_BYTES / (1024 * 1024));
+        if self.scan_truncated {
+            return Some(format!(
+                "src/ holds more than a project can show ({limits}): over {MAX_SCANNED_ENTRIES} entries, only part of it was looked at"
+            ));
+        }
         (self.omitted > 0).then(|| {
             format!(
-                "src/ holds more than a project can show ({MAX_PROJECT_FILES} files, {} MiB): {} file{} left out of the editor",
-                MAX_PROJECT_BYTES / (1024 * 1024),
+                "src/ holds more than a project can show ({limits}): {} file{} left out of the editor",
                 self.omitted,
                 if self.omitted == 1 { "" } else { "s" },
             )
@@ -203,6 +211,10 @@ impl Sources {
 /// to ever commit is not worth building. `source_root` itself must resolve
 /// inside `root`: a program can replace `src` with a link to anywhere.
 pub async fn read_sources(root: &Path, source_root: &Path, entry: &str) -> Sources {
+    read_sources_scanning(root, source_root, entry, MAX_SCANNED_ENTRIES).await
+}
+
+async fn read_sources_scanning(root: &Path, source_root: &Path, entry: &str, max_scanned: usize) -> Sources {
     use crate::protocol::{MAX_PROJECT_BYTES, MAX_PROJECT_FILES};
     let mut sources = Sources::default();
     if crate::exec::beneath::check_no_follow(root, source_root).is_err() {
@@ -217,7 +229,8 @@ pub async fn read_sources(root: &Path, source_root: &Path, entry: &str) -> Sourc
         };
         while let Ok(Some(dir_entry)) = entries.next_entry().await {
             scanned += 1;
-            if scanned > MAX_SCANNED_ENTRIES {
+            if scanned > max_scanned {
+                sources.scan_truncated = true;
                 break 'scan;
             }
             let path = dir_entry.path();
@@ -431,6 +444,24 @@ mod tests {
         );
         assert!(first.files.iter().any(|(path, _)| path == "a000.py"));
         assert!(!first.files.iter().any(|(path, _)| path == "a999.py"));
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scan_cut_short_says_so_even_with_nothing_counted() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        for extra in 0..12 {
+            tokio::fs::write(src.join(format!("a{extra:02}.py")), b"x").await.unwrap();
+        }
+        // Few files reach the read, so none are counted as left out: pre-fix
+        // that read as "nothing to report".
+        let sources = read_sources_scanning(&root, &src, "main.py", 5).await;
+        assert!(sources.scan_truncated);
+        assert_eq!(sources.omitted, 0);
+        assert!(sources.notice().is_some_and(|notice| notice.contains("only part")));
+        assert!(read_sources(&root, &src, "main.py").await.notice().is_none());
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 

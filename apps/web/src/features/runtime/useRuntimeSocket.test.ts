@@ -334,6 +334,39 @@ describe("useRuntimeSocket", () => {
 		expect(catalog.files.map(file => file.path)).toEqual(["main.zig", "lib/a.zig"]);
 	});
 
+	test("a refused rename goes back to its old name with the local text it carried", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		files.push({ path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine" });
+		// Typed before the rename, refused (a conflict): held, never resent.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 3, path: "util.zig", source: "mine"}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 3}));
+		// Renamed ahead of the answer, as useProjectFiles does, then typed in.
+		files[1] = { path: "Main.zig", uri: "file:///ws/src/Main.zig", source: "mine, more" };
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 4, path: "util.zig", newPath: "Main.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "Main.zig", source: "mine, more"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "util.zig", uri: "file:///ws/src/util.zig", source: "older" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 4, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 5});
+		});
+		const undo = events.find(event => event.type === "document.refused") as { files?: { path: string; uri: string; source: string }[] } | undefined;
+		// Pre-fix the held text was dropped with the phantom name, and the
+		// server's older text came back under the old one.
+		expect(undo?.files?.find(file => file.path === "util.zig")).toEqual({ path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine, more" });
+		expect(undo?.files?.some(file => file.path === "Main.zig")).toBe(false);
+		// Still unsaved work afterwards: a later catalog does not replace it.
+		files[1] = { path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine, more" };
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string; source: string }[] };
+		expect(catalog.files.find(file => file.path === "util.zig")?.source).toBe("mine, more");
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));

@@ -263,8 +263,13 @@ impl Session {
                 .collect();
         if !files.iter().any(|file| file.path == self.entry_path) {
             if let Some(entry) = snapshot.files.iter().find(|file| file.path == self.entry_path) {
-                if files.len() >= MAX_PROJECT_FILES {
-                    files.pop();
+                // Room for it under both limits, or the next save of a file
+                // the same size is refused as "exceeds 8 MiB": the last files
+                // by path give way, as they would have in the read itself.
+                let mut bytes: usize = files.iter().map(|file| file.source.len()).sum();
+                while files.len() >= MAX_PROJECT_FILES || bytes + entry.source.len() > MAX_PROJECT_BYTES {
+                    let Some(dropped) = files.pop() else { break };
+                    bytes -= dropped.source.len();
                 }
                 files.push(entry.clone());
             }
@@ -1382,6 +1387,29 @@ mod big_workspace_tests {
         assert!(snapshot.files.len() <= MAX_PROJECT_FILES);
         session.update(version + 1, "main.zig", "pub fn main() void {}\n").await.expect("save");
         assert!(src.join("main.zig").exists());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_entry_fits_the_byte_limit_too() {
+        let root = std::env::temp_dir().join(format!("atomis-big-bytes-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        // src/ fills the 8 MiB on its own; the entry is gone from disk.
+        let chunk = "x".repeat(MAX_PROJECT_BYTES / 8);
+        for index in 0..8 {
+            tokio::fs::write(src.join(format!("data{index}.txt")), &chunk).await.unwrap();
+        }
+        let entry = "y".repeat(1024 * 1024 - 1);
+        let session = workspace_session(&root, &[("main.zig", &entry)]);
+        let snapshot = session.refresh_files().await.expect("refresh");
+        let bytes: usize = snapshot.files.iter().map(|file| file.source.len()).sum();
+        assert!(bytes <= MAX_PROJECT_BYTES, "{bytes}");
+        assert_eq!(snapshot.source, entry);
+        // Pre-fix: "Project source exceeds 8388608 bytes" for a save of the
+        // same size, from a snapshot that was already over.
+        let saved = format!("{}z", &entry[1..]);
+        session.update(snapshot.version + 1, "main.zig", &saved).await.expect("same-size save");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }
