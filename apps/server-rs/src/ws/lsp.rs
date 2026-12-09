@@ -453,7 +453,14 @@ impl LspProxy {
             for (key, value) in crate::exec::sandbox::child_env(&policy) {
                 builder.env(key, value);
             }
-            let policy = crate::exec::sandbox::with_program(&policy, command);
+            // The language's own toolchain too: ZLS runs `zig` and reads its
+            // std lib, gopls runs `go`, and a toolchain installed outside
+            // the system paths (a CI tool cache, ~/.local) is reachable only
+            // by being named.
+            let policy = crate::exec::sandbox::with_program(
+                &crate::exec::sandbox::with_program(&policy, command),
+                packs::pack(self.language).run.command,
+            );
             match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
                 Ok(Some(ruleset)) => unsafe {
                     builder.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
