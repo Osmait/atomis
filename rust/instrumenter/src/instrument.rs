@@ -102,6 +102,14 @@ struct Collector<'a> {
     manual_ids: &'a [String],
     probes: Vec<Probe>,
     insertions: Vec<(usize, String)>,
+    /// `(start, end, text)`: source bytes `start..end` the text replaces.
+    replacements: Vec<(usize, usize, String)>,
+    /// Print macros the program may define or import itself (`macro_rules! println`),
+    /// which a rewritten call would bypass.
+    own_macros: Vec<String>,
+    /// Whether `std::…` (relative) and `::std::…` certainly name the
+    /// standard library here; see [`std_paths_certain`].
+    std_certain: (bool, bool),
     loops: Vec<LoopMeta>,
     loop_counter: usize,
     test_depth: usize,
@@ -508,6 +516,60 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
                 (meta.line, meta.column, variable, meta.shadow.clone())
             })
         });
+        // print!/println!/eprint!/eprintln! become the runtime's, which
+        // formats the text and writes it with its marker under the
+        // stream's lock: a marker written after the print raced every
+        // other thread's output, and a line took another's location.
+        // `println!("{x}")` → `crate::atomis_print!(1, true, 7, 3, 5; "{x}")`.
+        // (`dbg!` returns its value and names its own location: it keeps
+        // the marker after it.)
+        let path_start = stmt_macro
+            .mac
+            .path
+            .leading_colon
+            .map(|colon| colon.span().byte_range().start)
+            .or_else(|| stmt_macro.mac.path.segments.first().map(|first| first.ident.span().byte_range().start));
+        let path_end = segment.ident.span().byte_range().end;
+        let open = stmt_macro.mac.delimiter.span().open().byte_range().end;
+        // Only where the call is certainly std's: `println!` with no print
+        // of the program's own in sight, or `std::println!`/
+        // `::std::println!` where `std` is certainly the standard library
+        // (a module of the program's may be called `std`) — never
+        // `mymod::println!` — and a path on one line, or replacing it
+        // would join lines. Anything else keeps the marker after the
+        // statement, as before.
+        let path = &stmt_macro.mac.path;
+        let segments: Vec<String> = path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+        let is_std = path.segments.iter().all(|segment| segment.arguments.is_none())
+            && match segments.as_slice() {
+                [_] => path.leading_colon.is_none() && !self.own_macros.contains(&macro_name),
+                [krate, _] => {
+                    krate == "std" && if path.leading_colon.is_some() { self.std_certain.1 } else { self.std_certain.0 }
+                }
+                _ => false,
+            };
+        let one_line = path_start.is_some_and(|start| !self.source[start..path_end].contains('\n'));
+        if macro_name != "dbg" && is_std && one_line {
+            if let Some(path_start) = path_start {
+                let newline = macro_name.ends_with("ln");
+                let (target, meta) = match &enclosing {
+                    Some((lline, lcolumn, variable, shadow)) => (
+                        "crate::atomis_print_loop",
+                        format!(
+                            "{fd}, {newline}, {file}, {line}, {column}, {lline}, {lcolumn}, \"{variable}\", captured &{shadow}; ",
+                            file = self.file_id,
+                        ),
+                    ),
+                    None => (
+                        "crate::atomis_print",
+                        format!("{fd}, {newline}, {file}, {line}, {column}; ", file = self.file_id),
+                    ),
+                };
+                self.replacements.push((path_start, path_end, target.to_string()));
+                self.insertions.push((open, meta));
+                return;
+            }
+        }
         let insertion = match enclosing {
             // `captured &shadow`, never `&variable`: the preview was taken
             // at the top of the body, so a print after the variable moved
@@ -534,6 +596,7 @@ const RUNTIME_MODULE: &str = "\n#[path = \"atomis_runtime.rs\"]\nmod __atomis_ru
 /// `#![forbid(unsafe_code)]` would refuse.
 const FLUSH_GUARD: &str = " let _atomis_flush_guard = crate::__atomis_runtime::FlushGuard;";
 
+#[cfg(test)]
 pub fn instrument(
     source: &str,
     uri: &str,
@@ -542,17 +605,224 @@ pub fn instrument(
     file_id: u32,
     entry: bool,
 ) -> Output {
+    instrument_with(source, uri, auto_inspect, manual_ids, file_id, entry, false)
+}
+
+const GENERATED_MACROS: [&str; 5] = ["atomis_probe", "atomis_log", "atomis_log_loop", "atomis_print", "atomis_print_loop"];
+
+/// Whether the file holds a `crate::atomis_…!` call the instrumenter wrote.
+fn already_instrumented(file: &syn::File) -> bool {
+    struct Finder(bool);
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let segments: Vec<String> = mac.path.segments.iter().map(|segment| segment.ident.to_string()).collect();
+            if let [krate, name] = segments.as_slice() {
+                if krate == "crate" && GENERATED_MACROS.contains(&name.as_str()) {
+                    self.0 = true;
+                }
+            }
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_file(file);
+    finder.0
+}
+
+/// The print macros this file may have of its own: a `macro_rules!` of that
+/// name anywhere in it (an item or a statement), a `use` that binds the
+/// name, and — conservatively — any glob import from outside std or this
+/// crate and any `#[macro_use]`, either of which may bring one. A miss
+/// would call std's in place of the program's; a false alarm only keeps
+/// the marker after the call. A `macro_rules!` in ANOTHER file reaches this
+/// one too (textual scope, `#[macro_export]`): the server checks the whole
+/// project and passes `--plain-prints` (see `instrument_with`).
+fn own_print_macros(file: &syn::File) -> Vec<String> {
+    struct Finder(Vec<String>);
+    impl Finder {
+        fn add(&mut self, name: &str) {
+            if LOG_MACROS.contains(&name) && !self.0.iter().any(|known| known == name) {
+                self.0.push(name.to_string());
+            }
+        }
+        fn all(&mut self) {
+            for name in LOG_MACROS {
+                self.add(name);
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+            if let Some(ident) = &item.ident {
+                self.add(&ident.to_string());
+            }
+            syn::visit::visit_item_macro(self, item);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // Macros can define macros: a `macro_rules!` that holds another
+            // (`($name:ident) => { macro_rules! $name … }`) may define any
+            // print, and a call that names a print bare (`define!(println)`,
+            // not a `println!(…)` call in its arguments) may be one. Which,
+            // only expansion knows: every such name is taken as the
+            // program's own.
+            fn names(tokens: proc_macro2::TokenStream, found: &mut Vec<String>, nested_rules: &mut bool) {
+                let mut tokens = tokens.into_iter().peekable();
+                while let Some(token) = tokens.next() {
+                    match token {
+                        proc_macro2::TokenTree::Group(group) => names(group.stream(), found, nested_rules),
+                        proc_macro2::TokenTree::Ident(ident) => {
+                            let called = matches!(tokens.peek(), Some(proc_macro2::TokenTree::Punct(punct)) if punct.as_char() == '!');
+                            if ident == "macro_rules" {
+                                *nested_rules = true;
+                            } else if !called {
+                                found.push(ident.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let (mut found, mut nested_rules) = (Vec::new(), false);
+            let mut tokens = mac.tokens.clone().into_iter();
+            if mac.path.is_ident("macro_rules") {
+                if let Some(proc_macro2::TokenTree::Ident(ident)) = tokens.next() {
+                    self.add(&ident.to_string());
+                }
+                names(tokens.collect(), &mut Vec::new(), &mut nested_rules);
+                if nested_rules {
+                    self.all();
+                }
+            } else {
+                names(tokens.collect(), &mut found, &mut nested_rules);
+                if nested_rules {
+                    self.all();
+                }
+                for name in &found {
+                    self.add(name);
+                }
+            }
+            syn::visit::visit_macro(self, mac);
+        }
+        fn visit_use_tree(&mut self, tree: &'ast syn::UseTree) {
+            match tree {
+                syn::UseTree::Name(name) => self.add(&name.ident.to_string()),
+                syn::UseTree::Rename(rename) => self.add(&rename.rename.to_string()),
+                _ => {}
+            }
+            syn::visit::visit_use_tree(self, tree);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            // `use std::…::*` and this crate's own globs bring no foreign
+            // macro (one of this crate's is a `macro_rules!`, which the
+            // project check sees).
+            fn foreign_glob(tree: &syn::UseTree, first: Option<String>) -> bool {
+                match tree {
+                    syn::UseTree::Path(path) => {
+                        foreign_glob(&path.tree, first.or_else(|| Some(path.ident.to_string())))
+                    }
+                    syn::UseTree::Group(group) => group.items.iter().any(|item| foreign_glob(item, first.clone())),
+                    syn::UseTree::Glob(_) => !matches!(
+                        first.as_deref(),
+                        Some("std" | "core" | "alloc" | "crate" | "self" | "super")
+                    ),
+                    _ => false,
+                }
+            }
+            if foreign_glob(&item.tree, None) {
+                self.all();
+            }
+            syn::visit::visit_item_use(self, item);
+        }
+        fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+            if attribute.path().is_ident("macro_use") {
+                self.all();
+            }
+            syn::visit::visit_attribute(self, attribute);
+        }
+    }
+    let mut finder = Finder(Vec::new());
+    finder.visit_file(file);
+    finder.0
+}
+
+/// Whether `std::…` and `::std::…` certainly name the standard library in
+/// this file. A relative `std` is whatever the file's scope binds by that
+/// name first — a `mod std`, a `use … as std`, any item so named, or a glob
+/// that may bring one (any glob but std's, core's or alloc's) — and only
+/// then the extern crate. `::std` is the extern crate unless an `extern
+/// crate … as std` renames another one to it.
+fn std_paths_certain(file: &syn::File) -> (bool, bool) {
+    struct Finder {
+        relative: bool,
+        absolute: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let ident = match item {
+                syn::Item::Mod(item) => Some(&item.ident),
+                syn::Item::Fn(item) => Some(&item.sig.ident),
+                syn::Item::Struct(item) => Some(&item.ident),
+                syn::Item::Enum(item) => Some(&item.ident),
+                syn::Item::Union(item) => Some(&item.ident),
+                syn::Item::Trait(item) => Some(&item.ident),
+                syn::Item::Type(item) => Some(&item.ident),
+                syn::Item::Const(item) => Some(&item.ident),
+                syn::Item::Static(item) => Some(&item.ident),
+                syn::Item::ExternCrate(item) => {
+                    if item.rename.as_ref().is_some_and(|(_, rename)| rename == "std") {
+                        self.absolute = false;
+                    }
+                    Some(item.rename.as_ref().map_or(&item.ident, |(_, rename)| rename))
+                }
+                _ => None,
+            };
+            if ident.is_some_and(|ident| ident == "std") {
+                self.relative = false;
+            }
+            syn::visit::visit_item(self, item);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            fn binds_std(tree: &syn::UseTree, first: Option<String>) -> bool {
+                match tree {
+                    syn::UseTree::Path(path) => binds_std(&path.tree, first.or_else(|| Some(path.ident.to_string()))),
+                    syn::UseTree::Group(group) => group.items.iter().any(|item| binds_std(item, first.clone())),
+                    syn::UseTree::Name(name) => name.ident == "std",
+                    syn::UseTree::Rename(rename) => rename.rename == "std",
+                    syn::UseTree::Glob(_) => !matches!(first.as_deref(), Some("std" | "core" | "alloc")),
+                }
+            }
+            if binds_std(&item.tree, None) {
+                self.relative = false;
+            }
+            syn::visit::visit_item_use(self, item);
+        }
+    }
+    let mut finder = Finder { relative: true, absolute: true };
+    finder.visit_file(file);
+    (finder.relative, finder.absolute)
+}
+
+/// [`instrument`]; `plain_prints` keeps every print macro in its old form
+/// (the marker written after it), for a project where another file may
+/// define a print macro of its own.
+#[allow(clippy::too_many_arguments)]
+pub fn instrument_with(
+    source: &str,
+    uri: &str,
+    auto_inspect: bool,
+    manual_ids: &[String],
+    file_id: u32,
+    entry: bool,
+    plain_prints: bool,
+) -> Output {
     // syn strips a BOM before parsing, which would shift every byte offset
     // three bytes off the text we splice into. Strip it ourselves and work
     // on the same bytes syn sees; rustc is happy without it.
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    // Exact generated forms only: a user merely *mentioning* atomis_log in
-    // a comment or string must not silently turn instrumentation off.
-    if source.contains("crate::atomis_probe!(")
-        || source.contains("crate::atomis_log!(")
-        || source.contains("crate::atomis_log_loop!(")
-        || source.contains(FLUSH_GUARD)
-    {
+    // The flush guard is no macro call: its exact text marks a generated
+    // entry file too. (Generated macro calls are found in the syntax,
+    // below, where a mention in a comment or a string is not one.)
+    if source.contains(FLUSH_GUARD) {
         return Output {
             generated: Some(source.to_string()),
             probes: Vec::new(),
@@ -580,6 +850,16 @@ pub fn instrument(
             };
         }
     };
+    // Already instrumented: a generated call in the syntax, not in a comment
+    // or a string, where merely mentioning one used to turn instrumentation
+    // off (and leave an entry file without its runtime module).
+    if already_instrumented(&file) {
+        return Output {
+            generated: Some(source.to_string()),
+            probes: Vec::new(),
+            parse_diagnostics: Vec::new(),
+        };
+    }
     let mut collector = Collector {
         source,
         uri,
@@ -588,6 +868,15 @@ pub fn instrument(
         manual_ids,
         probes: Vec::new(),
         insertions: Vec::new(),
+        replacements: Vec::new(),
+        // `--plain-prints`: another file may bring a print of its own, or
+        // a `std` of its own, which no path here can be proved free of.
+        std_certain: if plain_prints { (false, false) } else { std_paths_certain(&file) },
+        own_macros: if plain_prints {
+            LOG_MACROS.iter().map(|name| name.to_string()).collect()
+        } else {
+            own_print_macros(&file)
+        },
         loops: Vec::new(),
         loop_counter: 0,
         test_depth: 0,
@@ -620,11 +909,20 @@ pub fn instrument(
     }
 
     let mut generated = source.to_string();
-    let mut insertions = collector.insertions;
-    insertions.sort_by(|left, right| right.0.cmp(&left.0));
-    for (byte, text) in insertions {
-        if byte <= generated.len() && generated.is_char_boundary(byte) {
-            generated.insert_str(byte, &text);
+    let mut edits: Vec<(usize, usize, String)> = collector
+        .insertions
+        .into_iter()
+        .map(|(byte, text)| (byte, byte, text))
+        .chain(collector.replacements)
+        .collect();
+    // From the end back, so earlier offsets stay valid; at one start, a
+    // replacement (a print's path) before an insertion there (a probe for
+    // the statement just before, as in `let x=1;println!(..)`), which then
+    // lands in front of it instead of inside the replaced span.
+    edits.sort_by_key(|edit| (std::cmp::Reverse(edit.0), edit.1 == edit.0));
+    for (start, end, text) in edits {
+        if end <= generated.len() && generated.is_char_boundary(start) && generated.is_char_boundary(end) {
+            generated.replace_range(start..end, &text);
         }
     }
     if entry {
@@ -680,10 +978,13 @@ mod tests {
             generated.contains("let __atomis_loop_v1 = crate::atomis_loop_capture!(&i);"),
             "{generated}"
         );
-        assert!(generated.contains(
-            "crate::atomis_log_loop!(1, 7, 5, 9, 4, 5, \"i\", captured &__atomis_loop_v1);"
-        ));
-        assert!(generated.contains("crate::atomis_log!(2, 7, 7, 5);"));
+        assert!(
+            generated.contains(
+                "crate::atomis_print_loop!(1, true, 7, 5, 9, 4, 5, \"i\", captured &__atomis_loop_v1; \"iter {i}\");"
+            ),
+            "{generated}"
+        );
+        assert!(generated.contains("crate::atomis_print!(2, true, 7, 7, 5; \"done\");"), "{generated}");
         must_parse(&generated);
     }
 
@@ -708,8 +1009,8 @@ mod tests {
         // Markers inside the closure and the nested fn are plain logs: a
         // loop marker there would change the closure's capture set, or
         // reference a variable a nested fn cannot see at all (E0434).
-        assert!(!generated.contains("atomis_log_loop"), "{generated}");
-        assert!(generated.contains("crate::atomis_log!("));
+        assert!(!generated.contains("atomis_print_loop"), "{generated}");
+        assert!(generated.contains("crate::atomis_print!("));
         // And nothing captures the loop variable nobody printed.
         assert!(!generated.contains("atomis_loop_capture"), "{generated}");
         must_parse(&generated);
@@ -883,6 +1184,28 @@ mod tests {
         }
     }
 
+    /// Threads hitting one probe at once: its records must leave in hit
+    /// order. A record taken in order but written late (a slower thread's
+    /// first hit, or one of two overlapping flushes) used to arrive after a
+    /// newer one, and the editor showed the older value.
+    #[test]
+    fn threads_hitting_one_probe_send_its_records_in_hit_order() {
+        let (_, records) = run_with_runtime(
+            "order",
+            "fn main() {\n    let threads: Vec<_> = (0..8u64)\n        .map(|t| std::thread::spawn(move || {\n            for i in 0..20000u64 {\n                let shared = t * 100_000 + i;\n                std::hint::black_box(shared);\n            }\n        }))\n        .collect();\n    for thread in threads { thread.join().unwrap(); }\n}\n",
+        );
+        let hits: Vec<u64> = records
+            .iter()
+            .filter(|record| record.contains("\"name\":\"shared\""))
+            .map(|record| {
+                let from = record.find("\"hits\":").expect("hits") + 7;
+                record[from..].split(',').next().unwrap_or_default().parse().expect("hits")
+            })
+            .collect();
+        assert!(hits.windows(2).all(|pair| pair[0] < pair[1]), "out of order: {hits:?}");
+        assert_eq!(hits.last(), Some(&160_000));
+    }
+
     #[test]
     fn a_loop_past_the_first_hits_shows_its_last_iteration() {
         let (_, records) = run_with_runtime(
@@ -946,6 +1269,174 @@ mod tests {
         assert!(!module.contains("FlushGuard"));
         let again = instrument(&entry, "file:///main.rs", true, &[], 1, true);
         assert_eq!(again.generated.as_deref(), Some(entry.as_str()));
+    }
+
+    #[test]
+    fn every_print_form_is_rewritten_and_compiles() {
+        let source = "fn main() {\n    let total = 3;\n    for i in 0..total {\n        print!(\"{i} \");\n        println!(\"{}\", i,);\n    }\n    eprintln!(\"done\");\n    std::println!();\n    eprint!(\"x\");\n    dbg!(total);\n}\n";
+        let output = instrument(source, "file:///main.rs", true, &[], 1, true);
+        let generated = output.generated.unwrap();
+        for expected in [
+            "crate::atomis_print_loop!(1, false, 1, 4, 9, 3, 5, \"i\", captured &__atomis_loop_v1; \"{i} \");",
+            "crate::atomis_print_loop!(1, true, 1, 5, 9, 3, 5, \"i\", captured &__atomis_loop_v1; \"{}\", i,);",
+            "crate::atomis_print!(2, true, 1, 7, 5; \"done\");",
+            "crate::atomis_print!(1, true, 1, 8, 5; );",
+            "crate::atomis_print!(2, false, 1, 9, 5; \"x\");",
+            // dbg! returns its value: it keeps the marker after it.
+            "dbg!(total); crate::atomis_log!(2, 1, 10, 5);",
+        ] {
+            assert!(generated.contains(expected), "missing {expected}\n{generated}");
+        }
+        must_compile(source);
+        // A program with its own `println!` keeps calling it.
+        let own = "macro_rules! println { ($($t:tt)*) => {} }\nfn main() {\n    println!(\"mine\");\n}\n";
+        let generated = instrument(own, "file:///main.rs", true, &[], 1, false).generated.unwrap();
+        assert!(!generated.contains("atomis_print"), "{generated}");
+    }
+
+    /// A probe for the statement just before a print, or a loop's opening
+    /// brace, sits where the print's path starts: the probe goes in front
+    /// of the rewritten print, not inside it.
+    #[test]
+    fn a_print_right_after_another_statement_keeps_both() {
+        let source = "fn main(){let x=1;println!(\"{x}\");for i in 0..2{println!(\"{i}\");}}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("crate::atomis_probe!("), "{generated}");
+        assert!(generated.contains(";crate::atomis_print!(1, true, 1, 1, 19; \"{x}\");"), "{generated}");
+        must_compile(source);
+    }
+
+    /// Where the call is not certainly std's print, the marker follows the
+    /// statement as before: the program must keep calling its own macro
+    /// and keep compiling.
+    #[test]
+    fn prints_that_may_not_be_stds_keep_the_marker_after() {
+        for (source, kept) in [
+            // macro_rules! with its name on the next line.
+            ("macro_rules!\nprintln { ($($t:tt)*) => {} }\nfn main() {\n    println!(token);\n}\n", "println!(token);"),
+            // A statement-level definition.
+            ("fn main() {\n    macro_rules! eprintln { ($($t:tt)*) => {} }\n    eprintln!(token);\n}\n", "eprintln!(token);"),
+            // A module's own macro, called by its path.
+            ("mod m {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as print;\n}\nfn main() {\n    m::print!(token);\n}\n", "m::print!(token);"),
+            // A path split over lines: replacing it would join them.
+            ("fn main() {\n    std\n    ::println!(\"ok\");\n}\n", "::println!(\"ok\");"),
+            // A module of the program's called `std`, and one brought in
+            // under that name: `std::println!` is theirs.
+            ("mod std {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
+            ("mod out {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nuse out as std;\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
+            // A print defined by expanding a macro of the program's (where
+            // std's prints are not in scope to make the name ambiguous).
+            ("mod m {\n    #![no_implicit_prelude]\n    macro_rules! define {\n        ($name:ident) => { macro_rules! $name { (token) => {} } };\n    }\n    define!(println);\n    pub fn run() {\n        println!(token);\n    }\n}\nfn main() {\n    m::run();\n}\n", "println!(token);"),
+        ] {
+            let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+            assert!(!generated.contains("atomis_print"), "{generated}");
+            assert!(generated.contains(&format!("{kept} crate::atomis_log!(")), "{generated}");
+            must_compile(source);
+        }
+        for (source, why) in [
+            ("use other::println;\nfn main() {\n    println!(\"x\");\n}\n", "an imported print"),
+            ("use other::prelude::*;\nfn main() {\n    println!(\"x\");\n}\n", "a foreign glob"),
+            ("other::define!(println);\nfn main() {\n    println!(\"x\");\n}\n", "a print a macro call may define"),
+            ("#[macro_use]\nextern crate other;\nfn main() {\n    println!(\"x\");\n}\n", "macro_use"),
+        ] {
+            let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+            assert!(!generated.contains("atomis_print"), "{why}: {generated}");
+        }
+        // std's globs and the crate's own bring no foreign print.
+        let source = "use std::collections::*;\nfn main() {\n    println!(\"x\");\n}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("crate::atomis_print!("), "{generated}");
+        // The server's project-wide check, which a `std::` path honours
+        // too: another file may bind `std` where a glob brings it here.
+        let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        assert!(!generated.contains("atomis_print"), "{generated}");
+        let qualified = "fn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
+        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        assert!(!generated.contains("atomis_print"), "{generated}");
+        // A glob that may bring a `std` leaves `std::` uncertain; `::std`
+        // is still the extern crate.
+        let globbed = "mod helpers {}\nuse helpers::*;\nfn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
+        let generated = instrument(globbed, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("std::println!(\"x\"); crate::atomis_log!("), "{generated}");
+        assert!(generated.contains("crate::atomis_print!(1, true, 1, 5, 5; \"y\");"), "{generated}");
+        must_compile(globbed);
+        // Nothing of the program's called `std`: both are std's.
+        let generated = instrument(qualified, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert_eq!(generated.matches("crate::atomis_print!(").count(), 2, "{generated}");
+    }
+
+    #[test]
+    fn a_generated_form_named_in_a_comment_or_string_is_not_instrumented_code() {
+        let source = "// crate::atomis_print!(1, true, 1, 1, 1; \"x\");\nfn main() {\n    let note = \"crate::atomis_probe!(\";\n    println!(\"{note}\");\n}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("crate::atomis_print!(1, true, 1, 4, 5; \"{note}\");"), "{generated}");
+        assert!(generated.ends_with(RUNTIME_MODULE), "{generated}");
+        must_compile(source);
+    }
+
+    /// Builds and runs an instrumented program whose threads print at once:
+    /// every line must arrive with its own marker and loop value. Text and
+    /// marker written apart, they interleaved.
+    #[test]
+    fn threads_printing_at_once_keep_their_own_markers() {
+        let source = "fn main() {\n    let workers: Vec<_> = (0..8)\n        .map(|id| std::thread::spawn(move || {\n            for k in 0..200 {\n                println!(\"worker {id} step {k}\");\n            }\n        }))\n        .collect();\n    for worker in workers {\n        worker.join().unwrap();\n    }\n}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        let dir = std::env::temp_dir().join(format!("rustlive-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), &generated).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/atomis_runtime.rs"),
+            dir.join("atomis_runtime.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(dir.join("program"))
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc");
+        assert!(compiled.status.success(), "{}\n{generated}", String::from_utf8_lossy(&compiled.stderr));
+        let run = std::process::Command::new(dir.join("program")).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        let frames: Vec<&str> = stdout.strip_suffix('\u{1f}').unwrap_or(&stdout).split('\u{1f}').collect();
+        assert_eq!(frames.len(), 8 * 200);
+        for frame in frames {
+            let (text, marker) = frame.split_once("\n\u{1e}ATOMIS_LOG:1:5:17:4:13:k:").unwrap_or_else(|| panic!("{frame:?}"));
+            let (_, step) = text.rsplit_once(' ').unwrap();
+            assert!(!text.contains('\n') && step == marker, "a line and its marker came apart: {frame:?}");
+        }
+    }
+
+    /// `println!` panics when its write fails; the instrumented print must
+    /// too, or a program that stopped there would carry on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_failed_print_still_panics() {
+        let source = "fn main() {\n    println!(\"to a full disk\");\n    std::process::exit(7);\n}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        assert!(generated.contains("crate::atomis_print!("), "{generated}");
+        let dir = std::env::temp_dir().join(format!("rustlive-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), &generated).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/atomis_runtime.rs"),
+            dir.join("atomis_runtime.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(dir.join("program"))
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc");
+        assert!(compiled.status.success(), "{}\n{generated}", String::from_utf8_lossy(&compiled.stderr));
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let run = std::process::Command::new(dir.join("program")).stdout(full).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(101), "{stderr}");
+        assert!(stderr.contains("failed printing to stdout"), "{stderr}");
     }
 
     #[test]

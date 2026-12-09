@@ -196,6 +196,38 @@ func main() {
 	}
 }
 
+// A map's table never shrinks: one that held 2M entries and now holds 3 is
+// a walk of the whole table per preview, and a probe in a loop previewed
+// it on every hit. Past a couple of slow walks its previews show only its
+// length; a dense map of the same size keeps its entries.
+func TestRuntimeDoesNotWalkASparseMapOnEveryHit(t *testing.T) {
+	_, records := runWithRuntime(t, `package main
+
+func main() {
+	sparse := map[int]int{}
+	for i := 0; i < 2_000_000; i++ {
+		sparse[i] = i
+	}
+	for i := 3; i < 2_000_000; i++ {
+		delete(sparse, i)
+	}
+	dense := map[int]int{0: 0, 1: 1, 2: 2}
+	for i := 0; i < 300; i++ {
+		view := sparse
+		small := dense
+		_, _ = view, small
+	}
+}
+`)
+	previews := previewsByName(records)
+	if view := previews["view"]; view.Preview != "map[int]int{… (len 3)}" || view.Hits != 300 {
+		t.Fatalf("view: %+v", view)
+	}
+	if small := previews["small"]; small.Preview != "map[int]int{0:0, 1:1, 2:2}" {
+		t.Fatalf("small: %+v", small)
+	}
+}
+
 func TestRuntimeRunWideBudgetStopsEveryProbe(t *testing.T) {
 	var source strings.Builder
 	source.WriteString("package main\n\n")
@@ -220,12 +252,7 @@ func TestRuntimeRunWideBudgetStopsEveryProbe(t *testing.T) {
 }
 
 func TestRuntimePreviewsAreBounded(t *testing.T) {
-	stdout, records := runWithRuntime(t, `package main
-
-import (
-	"fmt"
-	"time"
-)
+	_, records := runWithRuntime(t, `package main
 
 type Graph struct {
 	Name  string
@@ -236,7 +263,6 @@ type Point struct{ X, Y int }
 
 func main() {
 	g := Graph{Name: "g", Edges: make([]int, 2_000_000)}
-	start := time.Now()
 	for i := 0; i < 20; i++ {
 		copy := g
 		_ = copy
@@ -249,7 +275,6 @@ func main() {
 		rows := grid
 		_ = rows
 	}
-	fmt.Println(time.Since(start).Milliseconds())
 	small := Point{X: 1, Y: 2}
 	ptr := &small
 	words := map[string]int{"b": 2, "a": 1}
@@ -257,14 +282,9 @@ func main() {
 	_, _, _ = ptr, words, none
 }
 `)
-	elapsed, err := strconv.Atoi(strings.TrimSpace(strings.SplitN(stdout, "\n", 2)[0]))
-	if err != nil {
-		t.Fatalf("unexpected output %q", stdout)
-	}
-	// %#v of 2M ints is ~85 ms a probe; eight rows of 1M, ~340.
-	if elapsed > 300 {
-		t.Fatalf("probes took %d ms", elapsed)
-	}
+	// No wall-clock bound: a loaded CI machine made one fail a correct
+	// runtime. That the walker, not fmt, rendered the big values is in
+	// the previews: `%#v` of 2M ints keeps no "… (len 2000000)".
 	previews := previewsByName(records)
 	for name, want := range map[string]string{
 		// What fits is fmt's own %#v, as before.

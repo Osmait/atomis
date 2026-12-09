@@ -8,10 +8,14 @@ log markers ride the same stream objects `print` uses so ordering is exact.
 
 import atexit
 import builtins
+import io
 import json
 import os
 import reprlib
 import sys
+# _thread, not threading: importing threading at startup changes what a
+# program that monkey-patches it (gevent) sees.
+import _thread
 from time import monotonic as _monotonic
 
 _MAX_PREVIEW = 512
@@ -35,9 +39,16 @@ _records = 0
 # latest hit not yet sent: `held` is the value itself while `preview` is
 # None, else its type name. A hit's value and number travel together.
 _pending = {}
-# probe id -> the highest hit sent: a late snapshot of an older hit (a
-# thread whose __repr__ was slow) is never sent after a newer one.
+# probe id -> the highest hit written to fd 3, moved only under
+# _send_lock: a record is checked against it where it is written, so a
+# probe's records leave in hit order. A late snapshot of an older hit (a
+# thread whose __repr__ was slow, or one of two flushes at once) used to
+# be sent after a newer one, and the editor showed the older value.
 _sent = {}
+# Reentrant: a signal handler that probes runs on the thread holding it.
+# Held for the check, the numbering and the write; never while user code
+# (a __repr__) runs.
+_send_lock = _thread.RLock()
 _next_flush = 0.0
 # Kept as values and formatted when sent: immutable, and no __del__ or
 # weakref can tell they lived a little longer. Anything else is formatted
@@ -97,6 +108,14 @@ def _preview_of(value):
 
 
 def _send(probe_id, line, column, name, type_name, preview, truncated, hits):
+    with _send_lock:
+        if _sent.get(probe_id, 0) >= hits:
+            return
+        _sent[probe_id] = hits
+        _write_record(probe_id, line, column, name, type_name, preview, truncated, hits)
+
+
+def _write_record(probe_id, line, column, name, type_name, preview, truncated, hits):
     global _sequence
     record = {
         "protocolVersion": 1,
@@ -161,7 +180,6 @@ def _flush(final):
         hit, line, column, name, held, preview, truncated = entry
         if _sent.get(probe_id, 0) >= hit:
             continue
-        _sent[probe_id] = hit
         if preview is None:
             type_name = _type_name(held)
             preview, truncated = _truncate(_preview_of(held))
@@ -176,8 +194,18 @@ def _flush(final):
 # handlers (which may still hit probes). Not reached on os._exit, a fatal
 # signal or a crash of the interpreter: those lose the waiting values.
 atexit.register(_flush, True)
-# A forked child must not send its parent's waiting values as its own.
-os.register_at_fork(after_in_child=_pending.clear)
+
+
+def _after_fork_in_child():
+    global _send_lock, _print_lock
+    # A forked child must not send its parent's waiting values as its own,
+    # and another thread of the parent may have held a lock at the fork.
+    _pending.clear()
+    _send_lock = _thread.RLock()
+    _print_lock = _thread.RLock()
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def _stream(fd):
@@ -189,22 +217,20 @@ def _stream(fd):
     return sys.stderr if sys.stderr is sys.__stderr__ else None
 
 
-def _log(fd, file_id, line, column):
-    stream = _stream(fd)
-    if stream is None:
-        return
-    try:
-        stream.write(
-            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}"
-        )
-    except Exception:  # noqa: BLE001
-        pass
+# Held while a marker, or a print's text with its marker, is written: one
+# thread's text and marker are never split by another's. Reentrant: a
+# signal handler that prints runs on the thread holding it.
+_print_lock = _thread.RLock()
+# The builtin as it was at startup. A print that is not it (the program's
+# own, or a replacement: mock.patch, a logging shim) is called as written.
+_builtin_print = builtins.print
 
 
-def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
-    stream = _stream(fd)
-    if stream is None:
-        return
+def _marker(file_id, line, column):
+    return f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}"
+
+
+def _loop_marker(file_id, line, column, loop_line, loop_column, variable, value):
     preview = _preview_of(value)
     preview, _ = _truncate(preview)
     # The marker travels in-band on stdout: a preview carrying the marker's
@@ -215,15 +241,131 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
         .replace(_MARKER_END, "?")
         .replace("\n", "\\n")
     )
+    return (
+        f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
+        f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
+    )
+
+
+def _write_marker(fd, marker):
+    stream = _stream(fd)
+    if stream is None:
+        return
     try:
-        stream.write(
-            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
-            f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
-        )
+        with _print_lock:
+            stream.write(marker)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _log(fd, file_id, line, column):
+    _write_marker(fd, _marker(file_id, line, column))
+
+
+def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    if _stream(fd) is not None:
+        _write_marker(fd, _loop_marker(file_id, line, column, loop_line, loop_column, variable, value))
+
+
+# Values whose str() runs no code of the program's and cannot fail halfway:
+# a print of only these is formatted up front and written with its marker
+# in one write, under the lock.
+_PLAIN_TYPES = (str, int, float, bool, type(None), complex)
+_PRINT_KEYWORDS = frozenset(("sep", "end", "file", "flush"))
+
+
+def _plain_print(args, kwargs):
+    return (
+        _PRINT_KEYWORDS.issuperset(kwargs)
+        and all(type(arg) in _PLAIN_TYPES for arg in args)
+        and all(type(kwargs.get(key)) in (str, type(None)) for key in ("sep", "end"))
+        # Only a literal `flush=True`/`False`: any other is truthy or not by
+        # the program's own code, which must not run under the lock (it
+        # could wait on a printing thread).
+        and type(kwargs.get("flush", False)) is bool
+    )
+
+
+def _marked(printer, fd, marker):
+    """The print the instrumented call makes.
+
+    The builtin print of plain values (str, numbers, None) to the stream
+    the marker belongs on: its text is formatted first, then written with
+    the marker in ONE write under the lock (print writes each argument,
+    separator and ending apart, and another thread's line could land
+    between them and the marker).
+
+    Anything else runs exactly as before, the marker after it: a print of
+    the program's own, another stream, or a value whose __str__ is the
+    program's code. That code must run where print runs it, between the
+    writes (what it prints itself, or a failure halfway, show as they
+    did), and never under the lock: it could wait on a thread that is
+    printing. `marker()` makes the marker after the text, as before (a
+    loop value's __repr__ runs after the arguments' __str__), and outside
+    the lock for the same reason."""
+
+    def marked(*args, **kwargs):
+        stream = _stream(fd)
+        target = kwargs.get("file")
+        if target is None:
+            target = sys.stdout
+        if (
+            printer is not _builtin_print
+            or stream is None
+            or target is not stream
+            or not _plain_print(args, kwargs)
+        ):
+            result = printer(*args, **kwargs)
+            if _stream(fd) is not None:
+                _write_marker(fd, marker())
+            return result
+        try:
+            text = io.StringIO()
+            _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
+            text = text.getvalue()
+            tail = marker()
+        except Exception:  # noqa: BLE001
+            # A huge int past the digit limit, say: let print fail as it
+            # does, having written what it writes before failing.
+            return _unmarked(args, kwargs, fd, marker)
+        with _print_lock:
+            try:
+                stream.write(text + tail)
+            except UnicodeEncodeError:
+                # Nothing was written (the text is encoded whole first).
+                # The program's own text fails as it did; a marker that
+                # the stream cannot encode is dropped, never the print.
+                pass
+            else:
+                if kwargs.get("flush"):
+                    stream.flush()
+                return None
+        return _unmarked(args, kwargs, fd, lambda: tail)
+
+    return marked
+
+
+def _unmarked(args, kwargs, fd, marker):
+    """The builtin print as written, then the marker, best effort."""
+    _builtin_print(*args, **kwargs)
+    _write_marker(fd, marker())
+    return None
+
+
+def _print(printer, fd, file_id, line, column):
+    return _marked(printer, fd, lambda: _marker(file_id, line, column))
+
+
+def _print_loop(printer, fd, file_id, line, column, loop_line, loop_column, variable, value):
+    return _marked(
+        printer,
+        fd,
+        lambda: _loop_marker(file_id, line, column, loop_line, loop_column, variable, value),
+    )
 
 
 builtins._atomis_probe = _probe
 builtins._atomis_log = _log
 builtins._atomis_log_loop = _log_loop
+builtins._atomis_print = _print
+builtins._atomis_print_loop = _print_loop

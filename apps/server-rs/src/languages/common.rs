@@ -954,14 +954,52 @@ pub fn report_aborted_tests(
 /// clock. Rust, go and ts already mark them all as timed out; zig, python
 /// and the C family leaving theirs blank made half the drawer look stuck
 /// for no reason. Returns how many results it sent.
+/// A test run the supervisor stopped at a limit (`probes`: its fd-3
+/// results outgrew the test runner's cap). Whatever arrived is real, but
+/// the run is not complete: say so, and report every test that has no
+/// result as failed, "not run", so the summary can never pass for a whole
+/// run's. Returns how many it reported.
+pub fn report_limit_remainder(
+    limit: &str,
+    catalog: &[crate::protocol::TestCase],
+    reported_ids: &mut std::collections::HashSet<String>,
+    events: &Events,
+) -> u32 {
+    let _ = events.send(RunnerEvent::Output {
+        stream: crate::protocol::Stream::Stderr,
+        chunk: format!("{limit} limit exceeded: the test run was stopped, and its results are incomplete\n"),
+        category: crate::protocol::OutputCategory::Error,
+        source_location: None,
+    });
+    let mut reported = 0;
+    for test in catalog {
+        // Each test gets one result, whichever stop reports it first (a
+        // run can both time out and outgrow a limit).
+        if !reported_ids.insert(test.test_id.clone()) {
+            continue;
+        }
+        reported += 1;
+        let _ = events.send(RunnerEvent::TestResult {
+            test_id: Some(test.test_id.clone()),
+            name: test.name.clone(),
+            status: TestStatus::Failed,
+            duration_ms: 0.0,
+            message: Some(format!("not run: the test run was stopped ({limit} limit exceeded)")),
+        });
+    }
+    reported
+}
+
 pub fn report_timed_out_remainder(
     catalog: &[crate::protocol::TestCase],
-    reported_ids: &std::collections::HashSet<String>,
+    reported_ids: &mut std::collections::HashSet<String>,
     events: &Events,
 ) -> u32 {
     let mut reported = 0;
     for test in catalog {
-        if reported_ids.contains(&test.test_id) {
+        // Each test gets one result, whichever stop reports it first (a
+        // run can both time out and outgrow a limit).
+        if !reported_ids.insert(test.test_id.clone()) {
             continue;
         }
         reported += 1;
@@ -1384,11 +1422,11 @@ mod editor_column_tests {
     #[test]
     fn columns_in_the_instrumented_copy_map_back_to_the_source() {
         // Verbatim golive-instrument output, and go build's two errors on it
-        // (`./main.go:6:124`, `./main.go:7:29`: bytes of the generated line).
+        // (`./main.go:6:127`, `./main.go:7:57`: bytes of the generated line).
         let source = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; fmt.Println(x); y := undefinedVar\n\tfmt.Println(\"año 日本\", undefinedVar)\n}\n";
-        let generated = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; __atomis_probe(\"28df883d9db99ba499b6f22d0f9ad28e\", 6, 2, \"x\", x); fmt.Println(x); __atomis_log(1, 1, 6, 10); y := undefinedVar; __atomis_probe(\"562a98d7dee6f517aa13570769714db9\", 6, 26, \"y\", y)\n\tfmt.Println(\"año 日本\", undefinedVar); __atomis_log(1, 1, 7, 2)\n}\n";
+        let generated = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; __atomis_probe(\"28df883d9db99ba499b6f22d0f9ad28e\", 6, 2, \"x\", x); __atomis_print(1, 1, 6, 10, fmt.Sprintln(x)); y := undefinedVar; __atomis_probe(\"562a98d7dee6f517aa13570769714db9\", 6, 26, \"y\", y)\n\t__atomis_print(1, 1, 7, 2, fmt.Sprintln(\"año 日本\", undefinedVar))\n}\n";
         let (root, files) = project(source, Some(generated));
-        let mut diagnostics = vec![diagnostic(6, 124), diagnostic(7, 29)];
+        let mut diagnostics = vec![diagnostic(6, 127), diagnostic(7, 57)];
         editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
         assert_eq!((diagnostics[0].column, diagnostics[1].column), (31, 24));
         // `fmt` follows a probe whose id has an `f` in it: still `fmt`.
@@ -1424,7 +1462,7 @@ mod editor_column_tests {
     fn a_line_too_long_to_align_whole_still_maps_its_columns() {
         let padding = "a".repeat(1200);
         let source = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; fmt.Println(x, nope)\n}}\n");
-        let generated = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; __atomis_probe(\"id\", 3, 2, \"x\", x); fmt.Println(x, nope); __atomis_log(1, 1, 3, 20)\n}}\n");
+        let generated = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; __atomis_probe(\"id\", 3, 2, \"x\", x); __atomis_print(1, 1, 3, 20, fmt.Sprintln(x, nope))\n}}\n");
         let (root, files) = project(&source, Some(&generated));
         let generated_line = generated.split('\n').nth(2).unwrap();
         let mut diagnostics = vec![diagnostic(3, generated_line.find("nope").unwrap() as u32 + 1)];
