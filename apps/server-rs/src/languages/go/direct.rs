@@ -64,7 +64,16 @@ fn language_version(go_mod: &str) -> Option<String> {
         let word = line.split_whitespace().next().unwrap_or("");
         match word {
             "module" | "" | "//" => {}
-            "go" => version = line.split_whitespace().nth(1).map(|v| format!("go{v}")),
+            // `-lang` takes major.minor only: `go get` writes `go 1.24.0`,
+            // and the compiler refuses `-lang=go1.24.0` outright.
+            "go" => {
+                version = line.split_whitespace().nth(1).and_then(|v| {
+                    let mut parts = v.split('.');
+                    let (major, minor) = (parts.next()?, parts.next()?);
+                    let minor: String = minor.chars().take_while(char::is_ascii_digit).collect();
+                    (!minor.is_empty()).then(|| format!("go{major}.{minor}"))
+                })
+            }
             _ if word.starts_with("//") => {}
             // require, replace, exclude, retract, toolchain, godebug…
             _ => return None,
@@ -176,7 +185,9 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
         if name.ends_with(".go") && !name.ends_with("_test.go") {
             let source = tokio::fs::read_to_string(entry.path()).await.ok()?;
             // Build constraints choose files; that is the go command's job.
-            if source.contains("//go:build") || source.contains("// +build") {
+            // Embedded files need the configuration only the go command
+            // writes.
+            if source.contains("//go:build") || source.contains("// +build") || source.contains("//go:embed") {
                 return None;
             }
             sources.push(source);
@@ -249,8 +260,13 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
             RESOLVED.lock().await.remove(build.root);
             return None;
         }
-        // A compiler that never ran is go build's to try.
+        // A compiler that never ran is go build's to try, and so is a
+        // failure that is not about the program (a flag, a toolchain): only
+        // a positioned diagnostic is the program's.
         compile.exit_code?;
+        if !compile.stderr.lines().any(|line| line.contains(".go:")) {
+            return None;
+        }
         return Some(compile);
     }
 
@@ -299,7 +315,10 @@ mod tests {
     #[test]
     fn only_a_plain_module_is_built_directly() {
         assert_eq!(language_version("module atomis\n\ngo 1.22\n").as_deref(), Some("go1.22"));
-        assert_eq!(language_version("// comment\nmodule atomis\ngo 1.23.4\n").as_deref(), Some("go1.23.4"));
+        // The compiler takes major.minor only; `go get` writes a patch level.
+        assert_eq!(language_version("// comment\nmodule atomis\ngo 1.23.4\n").as_deref(), Some("go1.23"));
+        assert_eq!(language_version("module atomis\n\ngo 1.24.0\n").as_deref(), Some("go1.24"));
+        assert_eq!(language_version("module atomis\n\ngo 1.25rc1\n").as_deref(), Some("go1.25"));
         assert_eq!(language_version("module atomis\ngo 1.22\nrequire example.com/x v1.0.0\n"), None);
         assert_eq!(language_version("module atomis\ngo 1.22\ntoolchain go1.23.0\n"), None);
         assert_eq!(language_version("module atomis\n"), None);

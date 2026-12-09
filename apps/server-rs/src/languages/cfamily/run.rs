@@ -167,7 +167,11 @@ pub struct CFamilyConfig {
 pub const C_CONFIG: CFamilyConfig = CFamilyConfig {
     language: Language::C,
     compiler: "clang",
-    std: "c17",
+    // gnu17, not c17: the runtime header is included before the program's
+    // first line, so libc's feature macros are settled before a
+    // `#define _GNU_SOURCE` in main.c could ask for strdup, getline or
+    // CLOCK_MONOTONIC. gnu17 has them on, as plain `clang` does.
+    std: "gnu17",
     runtime_header: "atomis_runtime.h",
     header_language: "c-header",
     test_main_name: "__atomis_test_main.c",
@@ -310,6 +314,13 @@ fn linker_args() -> &'static [&'static str] {
     } else {
         &[]
     }
+}
+
+/// Whether clang refused a precompiled header rather than the program.
+fn pch_is_stale(stderr: &str) -> bool {
+    stderr.contains("has been modified since the precompiled header")
+        || stderr.contains("PCH file")
+        || stderr.contains("precompiled header")
 }
 
 async fn runtime_pch_is_fresh(
@@ -572,46 +583,44 @@ pub async fn run(
         .join(format!("{lang_flag}-bin"));
     let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
     let (pch, pch_ms) = runtime_pch(session, settings, &config, &cancel).await;
-    let mut compile_args: Vec<String> = vec![
-        format!("-std={}", config.std),
-        "-g".into(),
-        "-O0".into(),
-    ];
-    match &pch {
-        Some(pch) => {
-            compile_args.push("-include-pch".into());
-            compile_args.push(pch.to_string_lossy().into_owned());
+    let compile_with = |pch: Option<&std::path::Path>| {
+        let mut compile_args: Vec<String> = vec![
+            format!("-std={}", config.std),
+            "-g".into(),
+            "-O0".into(),
+        ];
+        match pch {
+            Some(pch) => {
+                compile_args.push("-include-pch".into());
+                compile_args.push(pch.to_string_lossy().into_owned());
+            }
+            None => {
+                compile_args.push("-include".into());
+                compile_args.push(
+                    session
+                        .root
+                        .join("generated")
+                        .join(config.runtime_header)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
-        None => {
-            compile_args.push("-include".into());
+        for file in &code_files {
             compile_args.push(
                 session
                     .root
                     .join("generated")
-                    .join(config.runtime_header)
+                    .join(&file.path)
                     .to_string_lossy()
                     .into_owned(),
             );
         }
-    }
-    for file in &code_files {
-        compile_args.push(
-            session
-                .root
-                .join("generated")
-                .join(&file.path)
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    compile_args.extend(linker_args().iter().map(|arg| arg.to_string()));
-    compile_args.push("-o".into());
-    compile_args.push(executable.to_string_lossy().into_owned());
-    compile_args.push("-lm".into());
-    let compile = supervisor::run(
-        config.compiler,
-        &compile_args,
-        RunOptions {
+        compile_args.extend(linker_args().iter().map(|arg| arg.to_string()));
+        compile_args.push("-o".into());
+        compile_args.push(executable.to_string_lossy().into_owned());
+        compile_args.push("-lm".into());
+        let options = RunOptions {
             cwd: session.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
             cancel: cancel.clone(),
@@ -619,9 +628,22 @@ pub async fn run(
             env: Vec::new(),
             sandbox: session.sandbox(settings),
             callbacks: StreamCallbacks::default(),
-        },
-    )
-    .await;
+        };
+        async move { supervisor::run(config.compiler, &compile_args, options).await }
+    };
+    let mut compile = compile_with(pch.as_deref()).await;
+    // A system header updated under a persistent workspace (a libc or
+    // libstdc++ upgrade without a clang one) makes clang refuse the PCH;
+    // its stamp only knows the compiler. Drop it and compile with the
+    // header itself — the next run rebuilds it.
+    if let Some(stale) = pch.as_deref().filter(|_| compile.exit_code != Some(0) && pch_is_stale(&compile.stderr)) {
+        let _ = crate::exec::beneath::remove_file(&session.root, stale).await;
+        let mut stamp = stale.as_os_str().to_owned();
+        stamp.push(".toolchain");
+        let _ = crate::exec::beneath::remove_file(&session.root, std::path::Path::new(&stamp)).await;
+        let retry = compile_with(None).await;
+        compile = supervisor::ProcessResult { duration_ms: compile.duration_ms + retry.duration_ms, ..retry };
+    }
     // Building the header counts as compiling: it is time the person waits.
     metrics.compilation_ms = compile.duration_ms + pch_ms;
     if compile.cancelled || cancel.is_cancelled() {
@@ -980,8 +1002,8 @@ async fn run_tests(
 #[cfg(test)]
 mod tests {
     use super::{
-        compile_objects, compiler_stamp, runtime_pch_is_fresh, runtime_pch_stamp, CFamilyConfig, ObjectBuild,
-        ObjectsBuilt, C_CONFIG, CPP_CONFIG,
+        compile_objects, compiler_stamp, pch_is_stale, runtime_pch_is_fresh, runtime_pch_stamp, CFamilyConfig,
+        ObjectBuild, ObjectsBuilt, C_CONFIG, CPP_CONFIG,
     };
     use std::path::Path;
 
@@ -1122,6 +1144,37 @@ mod tests {
     #[tokio::test]
     async fn cpp_pch_rejects_previous_mount_and_legacy_cache() {
         check_pch_relocation(CPP_CONFIG).await;
+    }
+
+    /// The runtime header comes first, as the server compiles: a program's
+    /// own `#define _GNU_SOURCE` came too late under c17.
+    #[test]
+    fn a_program_asking_for_gnu_extensions_builds_after_the_runtime_header() {
+        let dir = std::env::temp_dir().join(format!("atomis-gnu-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = PchFixture(dir.clone());
+        let main = dir.join("main.c");
+        std::fs::write(
+            &main,
+            "#define _GNU_SOURCE\n#include <string.h>\n#include <time.h>\nint main(void) {\n    struct timespec t;\n    clock_gettime(CLOCK_MONOTONIC, &t);\n    char *s = strdup(\"x\");\n    return s[0] == 'x' ? 0 : 1;\n}\n",
+        )
+        .unwrap();
+        let header = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cfamily/runtime").join(C_CONFIG.runtime_header);
+        let output = std::process::Command::new(C_CONFIG.compiler)
+            .arg(format!("-std={}", C_CONFIG.std))
+            .args(["-Werror=implicit-function-declaration", "-fsyntax-only", "-include"])
+            .arg(&header)
+            .arg(&main)
+            .output()
+            .expect("clang");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        drop(fixture);
+    }
+
+    #[test]
+    fn a_refused_header_is_told_from_a_broken_program() {
+        assert!(pch_is_stale("fatal error: file '/usr/include/stdio.h' has been modified since the precompiled header '/x/target/atomis_runtime.h-runtime.pch' was built: mtime changed"));
+        assert!(!pch_is_stale("generated/main.c:3:5: error: use of undeclared identifier 'y'"));
     }
 
     #[test]
