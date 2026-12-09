@@ -736,12 +736,19 @@ export class LspClient {
 		this.diagnosed.clear();
 	}
 
-	public dispose(): void {
+	/**
+	 * Closes the client for good. Its diagnostics go with it — the session
+	 * they describe is being left — unless `keepDiagnostics`: a client let go
+	 * while its server lives on (a dropped runtime socket, an idle tab) has
+	 * nothing wrong to show, and its replacement publishes over it.
+	 */
+	public dispose({ keepDiagnostics = false }: { keepDiagnostics?: boolean } = {}): void {
 		for (const uri of this.openedModels.keys())
 			this.notify("textDocument/didClose", { textDocument: { uri } });
 		this.openedModels.clear();
 		this.pendingOpens.clear();
 		this.disposeProviders();
+		if (!keepDiagnostics) this.clearDiagnostics();
 		// Closed by the owner, who is already dropping this client from its
 		// cache — flip the flag first so the socket's own close event cannot
 		// re-enter through onClose while the owner iterates that cache.

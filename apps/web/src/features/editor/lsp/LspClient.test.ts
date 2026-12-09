@@ -402,4 +402,46 @@ describe("LspClient", () => {
 		expect(closures.count).toBe(1);
 		expect(statuses.at(-1)).toContain("server already initialized");
 	});
+
+	it("dispose clears what it published, unless told to keep it", async () => {
+		const publish = {
+			jsonrpc: "2.0",
+			method: "textDocument/publishDiagnostics",
+			params: {
+				uri: "file:///ws/src/main.zig",
+				diagnostics: [
+					{
+						range: {
+							start: { line: 0, character: 0 },
+							end: { line: 0, character: 1 },
+						},
+						message: "unused",
+					},
+				],
+			},
+		};
+		// Leaving the session: its diagnostics leave with it.
+		const left = connectClient();
+		registry.models.set("file:///ws/src/main.zig", left.model);
+		left.socket.opens();
+		await left.completeHandshake();
+		left.socket.receives(publish);
+		left.client.dispose();
+		expect(registry.markers.at(-1)).toEqual({
+			uri: "file:///ws/src/main.zig",
+			owner: "zls",
+			count: 0,
+		});
+		expect(left.published.at(-1)).toEqual({ uri: "file:///ws/src/main.zig", count: 0 });
+
+		// A dropped runtime socket: the server lives on, and so do they.
+		const kept = connectClient();
+		kept.socket.opens();
+		await kept.completeHandshake();
+		kept.socket.receives(publish);
+		const markersBefore = registry.markers.length;
+		kept.client.dispose({ keepDiagnostics: true });
+		expect(registry.markers).toHaveLength(markersBefore);
+		expect(kept.published).toHaveLength(1);
+	});
 });

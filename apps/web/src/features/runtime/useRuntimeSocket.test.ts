@@ -420,6 +420,9 @@ describe("useRuntimeSocket", () => {
 		// clients go all the same, and dispose() fires no onClose of theirs.
 		act(() => socket()?.disconnects());
 		expect(dispose).toHaveBeenCalledTimes(2);
+		// The servers live on: what they said still holds until the
+		// replacement clients publish over it.
+		expect(dispose).toHaveBeenCalledWith({ keepDiagnostics: true });
 		expect(onIdlePause).toHaveBeenCalledWith(["py", "c"]);
 		expect(lspClientsRef.current).toEqual({});
 	});
@@ -434,7 +437,7 @@ describe("useRuntimeSocket", () => {
 		hide(true);
 		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
 		expect(socket()?.readyState).toBe(3);
-		expect(dispose).toHaveBeenCalled();
+		expect(dispose).toHaveBeenCalledWith({ keepDiagnostics: true });
 		expect(onIdlePause).toHaveBeenCalledWith(["py"]);
 		expect(lspClientsRef.current).toEqual({});
 		// Its close is not a crash: no reconnect, however long it waits.

@@ -467,7 +467,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// language marked paused gets a new client from the next edit.
 			const languages = Object.keys(lspClientsRef.current) as Language[];
 			for (const client of Object.values(lspClientsRef.current))
-				client?.dispose();
+				client?.dispose({ keepDiagnostics: true });
 			lspClientsRef.current = {};
 			onIdlePause?.(languages);
 			// The server cancels an install or removal when its socket goes:
@@ -567,7 +567,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			}
 			socket?.close();
 			const languages = Object.keys(lspClientsRef.current) as Language[];
-			for (const client of Object.values(lspClientsRef.current)) client?.dispose();
+			for (const client of Object.values(lspClientsRef.current))
+				client?.dispose({ keepDiagnostics: true });
 			lspClientsRef.current = {};
 			onIdlePause?.(languages);
 			setStatus("Disconnected while idle — reconnects when you come back");

@@ -327,6 +327,10 @@ struct ProxyState {
     /// Cleared by the watcher once the process is reaped, after which the
     /// pid may belong to someone else and must not be signalled.
     child_pid: Option<i32>,
+    /// Counts the servers this proxy has adopted. A task bound to one
+    /// server — its stdout reader — checks it before acting on `child_pid`,
+    /// which by then may be a restarted server's.
+    generation: u64,
     /// The handshake as the running server saw it, for the next editor.
     handshake: Handshake,
 }
@@ -342,8 +346,12 @@ struct Handshake {
     pending_id: Option<Value>,
     /// The server's answer, replayed to every later `initialize`.
     result: Option<Value>,
-    /// Set by a replay: the editor's `initialized` that follows it is not
-    /// passed on either.
+    /// Whether the server has had its `initialized`. An editor that left
+    /// between the server's answer and its own `initialized` did not send
+    /// one, and the next editor's must then go through.
+    initialized_sent: bool,
+    /// Set by a replay after the server had its `initialized`: the
+    /// editor's that follows is not passed on.
     swallow_initialized: bool,
     /// Documents the editors have open in the server. A replay closes them,
     /// so the new editor's didOpen opens them afresh.
@@ -374,6 +382,7 @@ impl LspProxy {
                 socket_task: None,
                 child: None,
                 child_pid: None,
+                generation: 0,
                 handshake: Handshake::default(),
             }),
         }
@@ -564,7 +573,7 @@ impl LspProxy {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        {
+        let generation = {
             let mut state = self.state.lock().await;
             if state.closing {
                 // Stopped while this one was starting (a restart racing the
@@ -575,7 +584,9 @@ impl LspProxy {
             state.stdin = stdin.map(spawn_stdin_writer);
             // Before the reader starts: a framing error kills by this pid.
             state.child_pid = child.id().map(|pid| pid as i32);
-        }
+            state.generation += 1;
+            state.generation
+        };
 
         if let Some(mut stderr) = stderr {
             let command_name = command.to_string();
@@ -624,12 +635,7 @@ impl LspProxy {
                         // would soon block on it and stop reading its stdin.
                         // Stopped, it goes through the exit watcher's
                         // restart like any crash.
-                        let state = proxy.state.lock().await;
-                        if let Some(pid) = state.child_pid {
-                            unsafe {
-                                libc::kill(pid, libc::SIGKILL);
-                            }
-                        }
+                        proxy.kill_server(generation).await;
                         break;
                     }
                 }
@@ -691,6 +697,21 @@ impl LspProxy {
         });
     }
 
+    /// Kills the server of `generation`, if it is still the one running:
+    /// a reader that was held up (sending to a slow editor) while its own
+    /// server died and a restart took over must not kill the restart.
+    async fn kill_server(&self, generation: u64) {
+        let state = self.state.lock().await;
+        if state.generation != generation {
+            return;
+        }
+        if let Some(pid) = state.child_pid {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
     /// One message from the editor: passed on to the language server, or,
     /// for an `initialize` the server has already answered, answered here
     /// — the reply is returned, for the editor that asked.
@@ -707,16 +728,25 @@ impl LspProxy {
         match method {
             Some("initialize") => {
                 if let Some(result) = handshake.result.clone() {
-                    handshake.swallow_initialized = true;
-                    let stale = std::mem::take(&mut handshake.open_documents);
+                    handshake.swallow_initialized = handshake.initialized_sent;
+                    let stale = handshake.open_documents.clone();
                     drop(state);
+                    // Each is forgotten once its close is queued: a pump
+                    // aborted on the way (a newer editor attached while the
+                    // server was slow to read) leaves the rest to close.
                     for uri in stale {
                         self.to_server(&serde_json::json!({
                             "jsonrpc": "2.0",
                             "method": "textDocument/didClose",
-                            "params": { "textDocument": { "uri": uri } },
+                            "params": { "textDocument": { "uri": &uri } },
                         }))
                         .await;
+                        self.state
+                            .lock()
+                            .await
+                            .handshake
+                            .open_documents
+                            .retain(|open| *open != uri);
                     }
                     return Some(serde_json::json!({
                         "jsonrpc": "2.0",
@@ -726,9 +756,11 @@ impl LspProxy {
                 }
                 handshake.pending_id = message.get("id").cloned();
             }
-            Some("initialized") if handshake.swallow_initialized => {
-                handshake.swallow_initialized = false;
-                return None;
+            Some("initialized") => {
+                if std::mem::take(&mut handshake.swallow_initialized) {
+                    return None;
+                }
+                handshake.initialized_sent = true;
             }
             Some("textDocument/didOpen") => {
                 if let Some(uri) = uri() {
@@ -1100,15 +1132,7 @@ mod proxy_tests {
         assert_eq!(reply["result"], capabilities);
         assert_eq!(proxy.editor_sent(&initialized).await, None);
         assert_eq!(proxy.editor_sent(&open).await, None);
-        let methods = || {
-            let bytes = std::fs::read(&log).unwrap_or_default();
-            LspFramer::new()
-                .push(&bytes)
-                .unwrap_or_default()
-                .iter()
-                .map(|message| message["method"].as_str().unwrap_or_default().to_string())
-                .collect::<Vec<_>>()
-        };
+        let methods = || methods_in(&log);
         until("the server to read it all", async || methods().len() >= 5).await;
         assert_eq!(
             methods(),
@@ -1121,6 +1145,107 @@ mod proxy_tests {
         }
         until("the restart", async || proxy.state.lock().await.restarts == 1).await;
         assert_eq!(proxy.editor_sent(&initialize).await, None);
+        proxy.close().await;
+    }
+
+    /// What a `cat > log` stand-in server has read so far, by method.
+    fn methods_in(log: &std::path::Path) -> Vec<String> {
+        let bytes = std::fs::read(log).unwrap_or_default();
+        LspFramer::new()
+            .push(&bytes)
+            .unwrap_or_default()
+            .iter()
+            .map(|message| message["method"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_replay_passes_on_the_initialized_the_server_never_had() {
+        let proxy = proxy();
+        let log = proxy.session.root.join("stdin.log");
+        proxy
+            .adopt(fake_server(&format!("exec cat > '{}'", log.display())), "cat")
+            .await;
+        let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let initialized = serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+        assert_eq!(proxy.editor_sent(&initialize).await, None);
+        proxy
+            .forward(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } }))
+            .await;
+        // The first editor left before its `initialized`.
+        assert!(proxy.editor_sent(&initialize).await.is_some());
+        assert_eq!(proxy.editor_sent(&initialized).await, None);
+        until("the server to read it", async || methods_in(&log).len() >= 2).await;
+        assert_eq!(methods_in(&log), ["initialize", "initialized"]);
+        proxy.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_replay_keeps_the_closes_it_did_not_send() {
+        let proxy = proxy();
+        // Reads nothing: the stdin queue fills, and the replay's closes wait.
+        proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+        let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        assert_eq!(proxy.editor_sent(&initialize).await, None);
+        proxy
+            .forward(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } }))
+            .await;
+        for uri in ["file:///ws/src/a.zig", "file:///ws/src/b.zig"] {
+            let open = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": uri } },
+            });
+            assert_eq!(proxy.editor_sent(&open).await, None);
+        }
+        let filler = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                let change = serde_json::json!({ "method": "didChange", "text": "x".repeat(256 * 1024) });
+                for _ in 0..64 {
+                    proxy.to_server(&change).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // A newer editor attaches and aborts this pump mid-replay.
+        let replay = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move { proxy.editor_sent(&initialize).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        replay.abort();
+        filler.abort();
+        assert_eq!(
+            proxy.state.lock().await.handshake.open_documents,
+            ["file:///ws/src/a.zig", "file:///ws/src/b.zig"]
+        );
+        proxy.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_held_up_reader_does_not_kill_the_restarted_server() {
+        let proxy = proxy();
+        proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+        let (first, first_pid) = {
+            let state = proxy.state.lock().await;
+            (state.generation, state.child_pid.expect("pid"))
+        };
+        // The test plays the restart itself.
+        proxy.state.lock().await.restarts = 1;
+        unsafe {
+            libc::kill(first_pid, libc::SIGKILL);
+        }
+        until("the first server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
+        proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+        let second_pid = proxy.state.lock().await.child_pid.expect("pid");
+        // The first server's reader, back from a slow send, acts late.
+        proxy.kill_server(first).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0, "the restarted server was killed");
+        // Its own reader's error does stop it.
+        proxy.kill_server(first + 1).await;
+        until("the second server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         proxy.close().await;
     }
 
