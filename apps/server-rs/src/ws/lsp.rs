@@ -630,6 +630,7 @@ impl LspProxy {
         }
 
         let proxy = Arc::clone(self);
+        let server_name = command.to_string();
         let reader = tokio::spawn(async move {
             let Some(mut stdout) = stdout else { return };
             let mut framer = LspFramer::for_server();
@@ -659,7 +660,7 @@ impl LspProxy {
                             serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "method": "window/showMessage",
-                                "params": { "type": 1, "message": format!("Invalid framing from {}: {error}", pack.lsp_command.unwrap_or("the language server")) },
+                                "params": { "type": 1, "message": format!("Invalid framing from {server_name}: {error}") },
                             })
                             .to_string(),
                         )
