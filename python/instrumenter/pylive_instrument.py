@@ -199,9 +199,10 @@ class Collector(ast.NodeVisitor):
     @staticmethod
     def _print_fd(call):
         """Where a print writes: 1, 2 for `file=sys.stderr`, or None for a
-        file of the program's own, which must not get markers."""
+        file of the program's own, which must not get markers. A literal
+        `file=None` is print's default: stdout."""
         target = next((keyword.value for keyword in call.keywords if keyword.arg == "file"), None)
-        if target is None:
+        if target is None or (isinstance(target, ast.Constant) and target.value is None):
             return 1
         if (
             isinstance(target, ast.Attribute)
