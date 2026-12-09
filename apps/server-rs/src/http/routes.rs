@@ -434,9 +434,9 @@ pub(crate) async fn ws_lsp_route(
         });
     }
     upgrade.on_upgrade(move |mut socket| async move {
-        // Marked before the check, against the reaper of unattached
-        // sessions, which checks the mark under the lock it removes under.
-        session.lsp_attached.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Counted before the check, against the reaper of unattached
+        // sessions, which reads the count under the lock it removes under.
+        let attachment = crate::domain::session::LspAttachment::new(Arc::clone(&session));
         if !state.sessions.is_registered(&session).await {
             let _ = socket
                 .send(axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
@@ -446,6 +446,6 @@ pub(crate) async fn ws_lsp_route(
                 .await;
             return;
         }
-        state.lsp_registry.attach(session, language, socket).await;
+        state.lsp_registry.attach(session, language, socket, attachment).await;
     })
 }

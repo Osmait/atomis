@@ -694,7 +694,7 @@ pub(crate) mod tests {
             support,
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
-            lsp_attached: std::sync::atomic::AtomicBool::new(false),
+            lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: 0,
             sandbox_policy: std::sync::Arc::new(crate::exec::sandbox::policy_for(
                 &root, &root, None,

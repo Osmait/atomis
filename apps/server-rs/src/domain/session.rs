@@ -134,11 +134,11 @@ pub struct Session {
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
     pub attach_generation: std::sync::atomic::AtomicU64,
-    /// Set by the first language server socket, before it checks that the
-    /// session is still registered: the reaper of unattached sessions
-    /// checks it under the same lock it removes under, so one of the two
-    /// always sees the other.
-    pub lsp_attached: AtomicBool,
+    /// Language server sockets connected now, counted by `LspAttachment`.
+    /// One counts itself before it checks that the session is still
+    /// registered; the reaper of unattached sessions reads the count under
+    /// the lock it removes under, so one of the two always sees the other.
+    pub lsp_sockets: std::sync::atomic::AtomicUsize,
     /// When the session was created, for reaping one nobody attached to.
     pub created_ms: u64,
     /// Allowlist handed to every child process while the sandbox is on.
@@ -469,6 +469,24 @@ impl Drop for PortReservation<'_> {
     }
 }
 
+/// A language server socket connected to a session, for as long as it is:
+/// a session nothing else ever attached to is released once the last one
+/// is gone.
+pub struct LspAttachment(Arc<Session>);
+
+impl LspAttachment {
+    pub fn new(session: Arc<Session>) -> Self {
+        session.lsp_sockets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LspAttachment(session)
+    }
+}
+
+impl Drop for LspAttachment {
+    fn drop(&mut self) {
+        self.0.lsp_sockets.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Ports picked for sessions still being created: they are not in
@@ -584,7 +602,7 @@ impl SessionManager {
                 .filter(|session| {
                     session.created_ms < cutoff
                         && session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == 0
-                        && !session.lsp_attached.load(std::sync::atomic::Ordering::SeqCst)
+                        && session.lsp_sockets.load(std::sync::atomic::Ordering::SeqCst) == 0
                 })
                 .map(|session| session.id.clone())
                 .collect();
@@ -862,7 +880,7 @@ impl SessionManager {
             support,
             runtime_connected: AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
-            lsp_attached: AtomicBool::new(false),
+            lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: now_ms(),
             sandbox_policy,
             workspace_id: workspace.clone(),
@@ -1053,12 +1071,17 @@ mod reap_tests {
         let root = std::env::temp_dir().join(format!("atomis-reap-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
-        session.lsp_attached.store(true, std::sync::atomic::Ordering::SeqCst);
+        let first = LspAttachment::new(Arc::clone(&session));
+        let second = LspAttachment::new(Arc::clone(&session));
         manager.sessions.lock().await.insert(session.id.clone(), Arc::clone(&session));
+        assert!(manager.reap_unattached().await.is_empty());
+        drop(first);
+        // Another editor socket is still connected.
         assert!(manager.reap_unattached().await.is_empty());
         assert!(manager.is_registered(&session).await);
 
-        session.lsp_attached.store(false, std::sync::atomic::Ordering::SeqCst);
+        // The last one gone, the session is released like any other.
+        drop(second);
         assert_eq!(manager.reap_unattached().await, vec![session.id.clone()]);
         assert!(!manager.is_registered(&session).await);
         assert!(!root.exists());
