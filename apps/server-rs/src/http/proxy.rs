@@ -209,7 +209,10 @@ fn scoped_response_header(
 /// backslash, all of which a browser would resolve — so the result can
 /// never climb out of the prefix once the browser follows it.
 fn scoped_location(location: &str, prefix: &str, request_path: &str, port: u16) -> Option<String> {
-    let location = location.trim();
+    // What a browser drops from any URL before parsing it: a tab inside
+    // `.\t.` would otherwise hide a `..` from the segment check below.
+    let location: String = location.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let location = location.as_str();
     let own = [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
     let reference = if let Some(rest) = own.iter().find_map(|origin| location.strip_prefix(origin.as_str())) {
         if !rest.is_empty() && !rest.starts_with(['/', '?', '#']) {
@@ -245,6 +248,10 @@ fn scoped_location(location: &str, prefix: &str, request_path: &str, port: u16) 
             None => format!("/{path}"),
         }
     };
+    // The request path is decoded (`%5c` is a backslash by now) and joins
+    // the result: the whole path is normalized again, not just the
+    // program's half of it.
+    let path: String = path.replace('\\', "/").chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
     let mut segments: Vec<&str> = Vec::new();
     let parts: Vec<&str> = path.split('/').skip(1).collect();
     for (index, segment) in parts.iter().enumerate() {
@@ -315,6 +322,11 @@ mod tests {
         // Relative to the requested path, like the browser would.
         assert_eq!(at("2").as_deref(), Some("/api/sessions/abc/http/todos/2"));
         assert_eq!(at("../users").as_deref(), Some("/api/sessions/abc/http/users"));
+        // A decoded backslash in the request path climbs nothing either.
+        assert_eq!(
+            scoped_location("W", PREFIX, "a\\..\\..\\..\\..\\workspaces/x", 20001).as_deref(),
+            Some("/api/sessions/abc/http/workspaces/W")
+        );
         // A request at the top has no directory to add.
         assert_eq!(scoped_location("next", PREFIX, "login", 20001).as_deref(), Some("/api/sessions/abc/http/next"));
         // A backslash in the query is the program's data, not a separator.
@@ -326,6 +338,7 @@ mod tests {
             "/..\\..\\..\\workspaces/W",
             "/a/.%2E/../../../workspaces/W",
             "http://127.0.0.1:20001/..\\..\\..\\workspaces/W",
+            "/.\t./.\t./.\t./workspaces/W",
         ] {
             assert_eq!(at(escape).as_deref(), Some("/api/sessions/abc/http/workspaces/W"), "{escape}");
         }
