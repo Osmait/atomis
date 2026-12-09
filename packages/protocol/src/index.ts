@@ -36,6 +36,12 @@ export const MAX_TYPED_INPUT_BYTES = 64 * 1024;
  * take the session back from it, and the two would trade it forever.
  */
 export const RUNTIME_REPLACED_CLOSE_CODE = 4409;
+/**
+ * The close code of a runtime socket whose session's workspace was deleted
+ * (protocol.rs WORKSPACE_DELETED_CLOSE_CODE): there is nothing to reconnect
+ * to, and recovering the session would only be refused.
+ */
+export const WORKSPACE_DELETED_CLOSE_CODE = 4410;
 
 export const runStates = [
 	"idle",

@@ -10,7 +10,7 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
-    RUNTIME_REPLACED_CLOSE_CODE,
+    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
 use crate::domain::session::{Session, SessionSettings};
@@ -26,6 +26,8 @@ fn run_disabled_message(language: Language) -> String {
         crate::languages::packs::pack(language).run.expected
     )
 }
+
+const WORKSPACE_DELETED_REASON: &str = "This workspace was deleted";
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
 /// blip can pick it back up instead of losing the workspace.
@@ -78,7 +80,11 @@ async fn serve_runtime(
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
     // The newest connection wins; the one it replaces tears down first.
     let Some(lease) = session.runtime_seat.take().await else {
-        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        if session.runtime_seat.is_evicted() {
+            close_with(socket, WORKSPACE_DELETED_CLOSE_CODE, WORKSPACE_DELETED_REASON).await;
+        } else {
+            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        }
         return;
     };
     // Authenticated just before a teardown removed it: attaching to a
@@ -90,7 +96,7 @@ async fn serve_runtime(
     }
     session.runtime_connected.store(true, Ordering::SeqCst);
 
-    let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    let (outbox_tx, mut outbox_rx) = crate::domain::outbox::channel();
     let scheduler = new_scheduler(Arc::clone(&session), outbox_tx.clone());
     state
         .lsp_registry
@@ -326,18 +332,25 @@ async fn serve_runtime(
     }
     preferences.abort();
     if replaced {
-        // Told, so it does not reconnect and take the session back. A peer
-        // that is really gone never reads it; the wait is bounded.
-        let _ = close_tx.send(axum::extract::ws::CloseFrame {
-            code: RUNTIME_REPLACED_CLOSE_CODE,
-            reason: "Replaced by a newer connection to this session".into(),
-        });
+        // Told, so it does not reconnect and take the session back — or,
+        // its workspace deleted, try to bring it back. A peer that is
+        // really gone never reads it; the wait is bounded.
+        let frame = if session.runtime_seat.is_evicted() {
+            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETED_CLOSE_CODE, reason: WORKSPACE_DELETED_REASON.into() }
+        } else {
+            axum::extract::ws::CloseFrame {
+                code: RUNTIME_REPLACED_CLOSE_CODE,
+                reason: "Replaced by a newer connection to this session".into(),
+            }
+        };
+        let _ = close_tx.send(frame);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
     }
     writer.abort();
     session.runtime_connected.store(false, Ordering::SeqCst);
     // The seat goes to the connection that replaced this one, which owns
-    // the session from here: no teardown to schedule.
+    // the session from here — or to the workspace's deletion, which ends
+    // the session itself: no teardown to schedule.
     drop(lease);
     if replaced {
         return;
@@ -390,7 +403,7 @@ struct DepsControl {
 /// after every change instead of caching it.
 async fn send_deps_catalog(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
 ) {
     let language = session.language;
     let Some(support) = crate::languages::deps::support(language) else {
@@ -429,7 +442,7 @@ async fn send_deps_catalog(
 fn install_then_run(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     deps: &DepsControl,
     settings_arrived: &tokio_util::sync::CancellationToken,
     names: Vec<crate::protocol::DependencyName>,
@@ -482,7 +495,7 @@ fn install_then_run(
 /// reaches both child processes, so closing the tab leaves no headless npm.
 fn spawn_deps_command(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     deps: &DepsControl,
     name: crate::protocol::DependencyName,
     installing: bool,
@@ -513,7 +526,7 @@ fn spawn_deps_command(
 /// holds it; `None` if this socket closed while waiting.
 async fn wait_for_workspace(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     if crate::languages::deps::workspace_busy(&session.root) {
@@ -527,7 +540,7 @@ async fn wait_for_workspace(
 
 async fn run_deps_command(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     name: crate::protocol::DependencyName,
     installing: bool,
     cancel: tokio_util::sync::CancellationToken,
@@ -707,7 +720,7 @@ async fn run_deps_command(
 async fn handle_message(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     collab: &crate::domain::collab::Collab,
     deps: &DepsControl,
     first_settings: &mut FirstSettings,
@@ -776,7 +789,7 @@ async fn forward_workspace_changes(
     workspace: String,
     shared_state: Arc<AppState>,
     peer_session: Arc<Session>,
-    outbox_tx: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox_tx: crate::domain::scheduler::Outbox,
 ) {
     let own_id = peer_session.id.clone();
     // The files on disk and the revision they are at, read under the edit
@@ -854,7 +867,7 @@ async fn forward_workspace_changes(
 /// the server now holds, so the client can undo it.
 async fn refuse_conflict(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     path: &str,
     version: Option<u64>,
     file_operation: bool,
@@ -873,7 +886,7 @@ async fn refuse_conflict(
 
 async fn handle_message_inner(
     session: &Arc<Session>, scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
+    outbox: &crate::domain::scheduler::Outbox, deps: &DepsControl,
     first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
@@ -948,13 +961,21 @@ async fn handle_message_inner(
         }
         RuntimeClientMessage::StdinWrite { data, eof, .. } => {
             use crate::exec::supervisor::LiveInput;
-            if !data.is_empty() {
-                scheduler.write_stdin(LiveInput::Data(data.into_bytes())).await?;
-            }
+            let written = if data.is_empty() {
+                Ok(())
+            } else {
+                scheduler.write_stdin(LiveInput::Data(data.into_bytes())).await
+            };
+            // The end of file goes through even when the text before it was
+            // refused (a full queue): the client has closed its input by
+            // then, and a program left waiting for an EOF nobody can send
+            // any more could only be stopped.
             if eof.unwrap_or(false) {
-                scheduler.write_stdin(LiveInput::Eof).await?;
+                let ended = scheduler.write_stdin(LiveInput::Eof).await;
+                written?;
+                return ended;
             }
-            Ok(())
+            written
         }
         RuntimeClientMessage::InputUpdate { text, .. } => {
             // New input is a new program run, like an edit: Auto Run picks
@@ -1032,7 +1053,7 @@ async fn handle_message_inner(
 async fn after_store_change(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     version: u64,
     catalog: Option<Vec<crate::protocol::ProjectFile>>,
     path: &str,
@@ -1268,6 +1289,57 @@ mod tests {
         drop(old);
     }
 
+    /// Deleting a workspace ended its sessions but not the runtime socket
+    /// attached to one: its run went on, writing into the directory being
+    /// removed and listening on a port handed back to the pool.
+    #[tokio::test]
+    async fn deleting_a_workspace_stops_its_run_and_tells_the_socket_why() {
+        let state = Arc::new(AppState::new(None));
+        let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        let mut session = Arc::try_unwrap(session).ok().expect("sole owner");
+        session.workspace_id = Some("ws-deleted".into());
+        let session = Arc::new(session);
+        state.sessions.register(Arc::clone(&session)).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let seen = Arc::clone(&log);
+        let runner: Runner = Arc::new(move |_, _, _, _, cancel: tokio_util::sync::CancellationToken, _| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push("run started");
+                cancel.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                seen.lock().unwrap().push("run ended");
+                None
+            }) as RunnerFuture
+        });
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), runner).await;
+        let mut client = connect(&url).await;
+        client.send(settings(true, 2_000)).await.unwrap();
+        until("the run starts", || log.lock().unwrap().len() == 1).await;
+
+        let ended = state.sessions.delete_workspace("ws-deleted").await.end_sessions().await;
+        assert_eq!(ended, std::slice::from_ref(&session.id));
+        assert_eq!(*log.lock().unwrap(), ["run started", "run ended"], "the run outlived its session");
+        assert!(!session.runtime_connected.load(Ordering::SeqCst));
+        loop {
+            match next_frame(&mut client).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the socket must be told its workspace is gone, got {other:?}"),
+            }
+        }
+        // One that authenticated just before is turned away the same way.
+        let mut late = connect(&url).await;
+        match next_frame(&mut late).await {
+            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE),
+            other => panic!("a late socket must be refused, got {other:?}"),
+        }
+    }
+
     /// A demo's run after its installs obeys the client's settings even
     /// when the install fails at once — here C, which has no package
     /// manager — before those settings have arrived.
@@ -1354,7 +1426,7 @@ mod tests {
             changes.send(edit(revision)).unwrap();
         }
         drop(changes);
-        let (outbox, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut events) = crate::domain::outbox::channel();
         forward_workspace_changes(receiver, "w".into(), state, session, outbox).await;
 
         match events.recv().await {
@@ -1388,8 +1460,8 @@ mod message_tests {
     struct Harness {
         session: Arc<Session>,
         scheduler: Arc<RunScheduler>,
-        outbox: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-        events: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+        outbox: crate::domain::scheduler::Outbox,
+        events: crate::domain::outbox::OutboxReceiver,
         collab: crate::domain::collab::Collab,
         deps: DepsControl,
         first: FirstSettings,
@@ -1408,7 +1480,7 @@ mod message_tests {
         session.workspace_id = Some(WORKSPACE.into());
         let session = Arc::new(session);
         session.refresh_files().await.expect("read the workspace");
-        let (outbox, events) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, events) = crate::domain::outbox::channel();
         let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture);
         let scheduler = RunScheduler::with_runner(Arc::clone(&session), outbox.clone(), runner);
         Harness {
@@ -1493,6 +1565,35 @@ mod message_tests {
             !events.iter().any(|e| matches!(e, ServerEvent::DocumentChanged { .. } | ServerEvent::DocumentSaved { .. })),
             "{events:?}"
         );
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    /// Ctrl+D with a draft, at a program whose input queue is full: the
+    /// text was refused and the EOF after it never sent, while the client
+    /// had closed its input — leaving a program nobody could end.
+    #[tokio::test]
+    async fn an_eof_after_refused_text_still_ends_the_input() {
+        use crate::exec::supervisor::LiveInput;
+        let mut h = harness().await;
+        // A program that runs on and never reads.
+        let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(std::future::pending()) as RunnerFuture);
+        h.scheduler = RunScheduler::with_runner(Arc::clone(&h.session), h.outbox.clone(), runner);
+        h.scheduler.run_interactive(h.session.version().await, Some(Language::Zig)).await;
+        let mut queued = 0;
+        while h.scheduler.write_stdin(LiveInput::Data(b"x\n".to_vec())).await.is_ok() {
+            queued += 1;
+            assert!(queued < 10_000, "the input queue never filled");
+        }
+        let draft = RuntimeClientMessage::StdinWrite {
+            session_id: "test-session".into(),
+            data: "draft\n".into(),
+            eof: Some(true),
+        };
+        let refused = h.send(draft).await.unwrap_err();
+        assert!(refused.contains("buffer is full"), "{refused}");
+        let after = h.scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.unwrap_err();
+        assert_eq!(after, "No program is waiting for input", "the EOF was not sent");
+        h.scheduler.close().await;
         tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 

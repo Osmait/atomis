@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
-import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE } from "@atomis/protocol";
+import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE } from "@atomis/protocol";
 import {
 	runtimeLimitRefusal,
 	HIDDEN_PAUSE_MS,
@@ -502,6 +502,25 @@ describe("useRuntimeSocket", () => {
 		expect(FakeWebSocket.instances).toHaveLength(1);
 		expect(fetch).not.toHaveBeenCalled();
 		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("reload"));
+	});
+
+	test("a socket whose workspace was deleted neither reconnects nor tries to recover the session", async () => {
+		vi.useFakeTimers();
+		const fetch = vi.fn();
+		vi.stubGlobal("fetch", fetch);
+		const setStatus = vi.fn();
+		const handleRuntimeEvent = vi.fn();
+		const recover = vi.fn().mockResolvedValue(undefined);
+		const { socket, options } = mount(recover, { setStatus, handleRuntimeEvent });
+		options.versionRef.current = 3;
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(WORKSPACE_DELETED_CLOSE_CODE));
+		expect(handleRuntimeEvent).toHaveBeenCalledWith({ type: "run.state", documentVersion: options.versionRef.current, state: "cancelled" });
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(recover).not.toHaveBeenCalled();
+		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("deleted"));
 	});
 
 	test("a replaced socket stays down through an idle pause and the wake after it", async () => {
