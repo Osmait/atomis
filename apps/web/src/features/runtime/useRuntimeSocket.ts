@@ -501,39 +501,45 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					let mirror: readonly ProjectFile[] = filesRef.current;
 					const start = refused.type === "file.rename" ? refused.newPath : refused.type === "file.create" ? refused.path : undefined;
 					if (start !== undefined) {
-						// The names the phantom went on to take: renames of it
-						// sent since are refused in their turn (their source
-						// never existed), so they are undone here, as one.
-						const chain = [start];
+						// The file the operation made, followed through what was
+						// sent since, in order: the renames it went on to take and
+						// the edits typed into it under each name are refused in
+						// their turn (it never existed), so they are undone here,
+						// as one. A delete of it ends it — and whatever takes one
+						// of its names afterwards is another file, which this undo
+						// must leave alone.
+						let current: string | undefined = start;
+						let latest: QueuedMessage | undefined;
 						for (const [version, pending] of [...unacknowledgedRef.current.entries()].toSorted(([a], [b]) => a - b)) {
-							if (pending.type !== "file.rename" || pending.path !== chain.at(-1) || pending.newPath === undefined) continue;
-							unacknowledgedRef.current.delete(version);
-							chain.push(pending.newPath);
+							if (current === undefined) break;
+							if (pending.path !== current) continue;
+							if (pending.type === "file.rename" && pending.newPath !== undefined) {
+								unacknowledgedRef.current.delete(version);
+								current = pending.newPath;
+							} else if (pending.type === "document.update") {
+								// The newest is the file's unsaved text, held as
+								// refused text and saved with the next edit.
+								unacknowledgedRef.current.delete(version);
+								latest = pending;
+							} else if (pending.type === "file.delete") {
+								// Refused in its turn, with its own catalog.
+								current = undefined;
+							}
 						}
-						const names = new Set(chain);
 						const restored = refused.type === "file.rename" ? refused.path : undefined;
-						// What the editor holds under the last of them, if it
-						// still holds it (it may have been deleted since).
-						const mine = restored === undefined ? undefined : filesRef.current.find(file => file.path === chain.at(-1));
+						// What the editor holds under the name it reached, if it
+						// still holds it.
+						const mine = current === undefined ? undefined : filesRef.current.find(file => file.path === current);
 						const keep = restored !== undefined && mine !== undefined;
-						// Held records follow the file back to the server's
-						// name, newest last; without a file they are nobody's.
-						for (const held of [localOnlyRef.current, conflictedRef.current])
-							for (const name of chain) {
-								const record = held.get(name);
+						// Held records follow the file back to the server's name;
+						// without a file they are nobody's.
+						if (current !== undefined)
+							for (const held of [localOnlyRef.current, conflictedRef.current]) {
+								const record = held.get(current);
 								if (record === undefined) continue;
-								held.delete(name);
+								held.delete(current);
 								if (keep) held.set(restored, { ...record, path: restored });
 							}
-						// Edits sent under those names are refused in their
-						// turn; the newest is the file's unsaved text, held as
-						// refused text and saved with the next edit.
-						let latest: QueuedMessage | undefined;
-						for (const [version, pending] of unacknowledgedRef.current) {
-							if (pending.type !== "document.update" || pending.path === undefined || !names.has(pending.path)) continue;
-							unacknowledgedRef.current.delete(version);
-							if (latest === undefined || version > (latest.version ?? 0)) latest = pending;
-						}
 						if (keep && latest !== undefined && !localOnlyRef.current.has(restored))
 							conflictedRef.current.set(restored, { ...latest, path: restored });
 						// A file created under the old name since is refused in
@@ -544,11 +550,11 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								if (pending.type === "file.create" && pending.path === restored)
 									unacknowledgedRef.current.delete(version);
 						const uri = restored === undefined ? undefined : event.files?.find(file => file.path === restored)?.uri;
-						// The restored file in place of the phantoms, and of any
-						// file created under its name since.
+						// The restored file in place of the phantom, and of any file
+						// created under its name since.
 						mirror = filesRef.current.flatMap(file => {
 							if (keep && file === mine) return [{ ...file, path: restored, ...(uri === undefined ? {} : { uri }) }];
-							return names.has(file.path) || (keep && file.path === restored) ? [] : [file];
+							return file === mine || (keep && file.path === restored) ? [] : [file];
 						});
 					}
 					if (event.files === undefined) return;

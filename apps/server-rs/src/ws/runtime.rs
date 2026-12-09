@@ -317,21 +317,8 @@ async fn serve_runtime(
         if message.session_id() != session.id {
             break false;
         }
-        let mutation_version = message.mutation_version();
-        let file_operation = message.is_file_operation();
-        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await {
-            let _ = outbox_tx.send(ServerEvent::ServerError {
-                recoverable: true,
-                message: error,
-                details: None,
-            });
-            if let Some(document_version) = mutation_version {
-                // A workspace's store was refreshed under the edit lock
-                // before the operation was tried: current enough to undo by.
-                let files = if file_operation { Some(session.current().await.files) } else { None };
-                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version, files });
-            }
-        }
+        // A failure is reported by `handle_message` itself.
+        let _ = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await;
     };
 
     scheduler.close().await;
@@ -728,6 +715,9 @@ async fn run_deps_command(
     }
 }
 
+/// Applies one client message. A failure is reported here — the error,
+/// and for a mutation its refusal with what to undo it by, both before the
+/// edit lock goes — and returned for the caller to know.
 async fn handle_message(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
@@ -759,17 +749,37 @@ async fn handle_message(
         _ => None,
     };
     let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
+    let file_operation = message.is_file_operation();
     if let Some(workspace) = session.workspace_id.as_deref() {
         if let Some((path, _, base)) = &shared {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
-                refuse_conflict(session, outbox, path, version, message.is_file_operation(), conflict).await;
+                refuse_conflict(session, outbox, path, version, file_operation, conflict).await;
                 return Ok(());
             }
         }
-        if lock.is_some() { session.sync_files().await?; }
     }
-    let file_operation = message.is_file_operation();
-    handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
+    let synced = match (&lock, session.workspace_id.is_some()) {
+        (Some(_), true) => session.sync_files().await,
+        _ => Ok(()),
+    };
+    let handled = match synced {
+        Ok(()) => handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = handled {
+        let _ = outbox.send(ServerEvent::ServerError { recoverable: true, message: error.clone(), details: None });
+        if let Some(document_version) = version {
+            // Still under the edit lock: the store was refreshed under it
+            // before the operation was tried, and no peer's change can be
+            // queued for this client between taking these files and
+            // sending them. Taken after the lock went, they could be older
+            // than a project.changed sent just before them, and the client
+            // would put files back to text a peer had already replaced.
+            let files = if file_operation { Some(session.current().await.files) } else { None };
+            let _ = outbox.send(ServerEvent::DocumentRefused { document_version, files });
+        }
+        return Err(error);
+    }
     if let Some(version) = version {
         if let (Some(workspace), Some((path, source, base))) = (session.workspace_id.as_deref(), shared) {
             let recorded = match source {
@@ -1680,6 +1690,32 @@ mod message_tests {
         let after = h.scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.unwrap_err();
         assert_eq!(after, "No program is waiting for input", "the EOF was not sent");
         h.scheduler.close().await;
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    /// A refused file operation's undo carries the files the server has.
+    /// Pre-fix they were taken after the edit lock was released, so a
+    /// peer's change could be queued for this client first — and the undo,
+    /// arriving after it with the older files, put them back.
+    #[tokio::test]
+    async fn a_failed_file_operation_is_refused_before_the_edit_lock_goes() {
+        let mut h = harness().await;
+        let rename = RuntimeClientMessage::FileRename {
+            session_id: "test-session".into(),
+            version: 2,
+            path: "missing.zig".into(),
+            new_path: "other.zig".into(),
+            base_revision: Some(0),
+        };
+        let lock = h.collab.edit_lock(WORKSPACE).await;
+        assert!(h.send(rename).await.is_err());
+        // The lock is free again: whatever comes next, a peer's change
+        // included, is queued after the refusal.
+        drop(lock.try_lock().expect("the lock is released"));
+        let events = h.drain();
+        let refused = events.iter().position(|e| matches!(e, ServerEvent::DocumentRefused { document_version: 2, files: Some(_) }));
+        let error = events.iter().position(|e| matches!(e, ServerEvent::ServerError { .. }));
+        assert!(error.is_some() && refused.is_some() && error < refused, "{events:?}");
         tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 
