@@ -357,10 +357,12 @@ pub async fn execute_program(
     );
     let plain_events = events.clone();
     // Shared by the stream callbacks and the quiet one, which releases what
-    // both hold back while an interactive program waits for input.
+    // both hold back once the program stops writing: a prompt waiting for
+    // input, but just as much `print("computing…")` before a long sleep, or
+    // a server's last startup line. Only interactive runs had it, and every
+    // other run showed its latest line late — or, for a server, never.
     let stdout_parser = std::sync::Mutex::new(stdout_parser);
     let stderr_parser = std::sync::Mutex::new(stderr_parser);
-    let interactive = matches!(config.stdin, supervisor::Stdin::Live(_));
     let (result, probe_error) = {
         let forwarder = &mut forwarder;
         let mut probe_reader = ProbeReader::new(Box::new(move |event| forwarder.forward(event)));
@@ -393,12 +395,10 @@ pub async fn execute_program(
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock_parser(stderr_ref).push(chunk))),
                     probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
-                    quiet: interactive.then(|| -> supervisor::QuietSink<'_> {
-                        Box::new(move || {
-                            lock_parser(stdout_ref).release();
-                            lock_parser(stderr_ref).release();
-                        })
-                    }),
+                    quiet: Some(Box::new(move || {
+                        lock_parser(stdout_ref).release();
+                        lock_parser(stderr_ref).release();
+                    })),
                 },
             },
             config.stdin,
@@ -625,5 +625,57 @@ mod aborted_message_tests {
         let message = aborted_message("", &whole).expect("a message");
         assert!(message.ends_with("Assertion failed at the end."), "{message}");
         assert_eq!(message.chars().count(), 1200);
+    }
+}
+
+#[cfg(test)]
+mod quiet_release_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `print("computing…")` before a long computation, or a server's last
+    /// startup line: the most recent line is held for a marker that may
+    /// follow, and only an interactive run used to let it go when the
+    /// program fell silent. It must show while the program still runs.
+    #[tokio::test]
+    async fn the_last_line_shows_while_a_non_interactive_program_still_runs() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let watcher = tokio::spawn(async move {
+            while let Some(event) = received.recv().await {
+                if let RunnerEvent::Output { chunk, .. } = event {
+                    if chunk.contains("computing") {
+                        return Some(started.elapsed());
+                    }
+                }
+            }
+            None
+        });
+        let outcome = execute_program(
+            &[],
+            &HashMap::new(),
+            &cancel,
+            &events,
+            ExecuteConfig {
+                command: "/bin/sh".to_string(),
+                sandbox: None,
+                args: vec!["-c".into(), "echo computing...; sleep 1".into()],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                timeout_ms: 10_000,
+                parse_stdout_markers: true,
+                stdin: supervisor::Stdin::Null,
+            },
+        )
+        .await;
+        let finished = started.elapsed();
+        drop(events);
+        assert_eq!(outcome.result.exit_code, Some(0));
+        let shown = watcher.await.expect("watcher").expect("the line must be shown at all");
+        assert!(
+            finished.saturating_sub(shown) >= Duration::from_millis(500),
+            "shown at {shown:?}, the program ended at {finished:?}"
+        );
     }
 }

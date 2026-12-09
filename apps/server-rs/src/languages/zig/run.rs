@@ -424,8 +424,9 @@ async fn run_executable(
     emit(RunnerEvent::State(RunState::Running));
     let mut forwarder = ProbeForwarder::new(&probes, events.clone());
     let marker_events = events.clone();
-    // Shared with the quiet callback, which releases the prompt an
-    // interactive program printed before it started waiting.
+    // Shared with the quiet callback, which releases what is held back once
+    // the program stops writing — a prompt before it waits for input, a
+    // line before a long computation (see `execute_program`).
     let stderr_parser = std::sync::Mutex::new(MarkerParser::new(
         Stream::Stderr,
         true,
@@ -447,7 +448,6 @@ async fn run_executable(
         let parser = &stderr_parser;
         let reader = &mut probe_reader;
         let stdin = session.stdin().await;
-        let interactive = matches!(stdin, supervisor::Stdin::Live(_));
         let execution = supervisor::run_with_stdin(
             &executables.program.to_string_lossy(),
             &[],
@@ -472,9 +472,7 @@ async fn run_executable(
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock(parser).push(chunk))),
                     probe: Some(Box::new(move |chunk: &[u8]| reader.push(chunk))),
-                    quiet: interactive.then(|| -> supervisor::QuietSink<'_> {
-                        Box::new(move || lock(parser).release())
-                    }),
+                    quiet: Some(Box::new(move || lock(parser).release())),
                 },
             },
             stdin,
