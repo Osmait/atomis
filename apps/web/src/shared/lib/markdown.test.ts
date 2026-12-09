@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { codeBlock, escapeMarkdown, inlineCode } from "./markdown.js";
+import { codeBlock, escapeMarkdown, inlineCode, plainText } from "./markdown.js";
 
 describe("escapeMarkdown", () => {
 	it("escapes what Markdown would read as markup", () => {
@@ -42,5 +42,16 @@ describe("codeBlock", () => {
 		expect(codeBlock("before\n```\nafter")).toBe(
 			"````\nbefore\n```\nafter\n````",
 		);
+	});
+});
+
+describe("plainText", () => {
+	it("escapes a single line inline", () => {
+		expect(plainText("expected <int>")).toBe("expected \\<int\\>");
+	});
+
+	it("puts several lines in a code block, unescaped", () => {
+		const message = "mismatched types\n    let x: i32 = s;\n                 ^ <int>";
+		expect(plainText(message)).toBe(`\`\`\`\n${message}\n\`\`\``);
 	});
 });

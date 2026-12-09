@@ -152,3 +152,20 @@ test("a switch that fails for another reason keeps the workspace to retry", asyn
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(loadActiveWorkspace()).toBe("my-work");
 });
+
+test("a stale failure never clears the workspace a newer switch opened", async()=>{
+  const {rendered, options}=mount();
+  let readBody: ((body: {error: string}) => void) | undefined;
+  const goneLater = {ok:false,status:404,json:()=>new Promise<{error: string}>((resolve)=>{readBody=resolve;})};
+  const created={sessionId:"new",language:"py",documentUri:"file:///new/main.py",initialSource:"",workspace:{id:"b",name:"B"}};
+  const fetch=vi.fn().mockResolvedValueOnce(goneLater).mockResolvedValueOnce({ok:true,json:()=>Promise.resolve(created)});
+  vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.switchToWorkspace("deleted");});
+  await vi.waitFor(()=>expect(fetch).toHaveBeenCalledTimes(1));
+  act(()=>{rendered.result.current.switchToWorkspace("b");});
+  await vi.waitFor(()=>expect(options.setSession).toHaveBeenCalledWith(created));
+  await act(async()=>{readBody?.({error:"Unknown workspace"}); await Promise.resolve();});
+  expect(loadActiveWorkspace()).toBe("b");
+  expect(options.onSwitchFailed).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

@@ -29,6 +29,12 @@ describe("resolveNavAction", () => {
 		expect(resolveNavAction(context({ key: " ", overlayOpen: true }))).toBeUndefined();
 	});
 
+	it("leaves an open menu its arrow keys", () => {
+		const down = context({ key: "ArrowDown", zone: "term" });
+		expect(resolveNavAction(down)).toBeDefined();
+		expect(resolveNavAction({ ...down, inMenu: true })).toBeUndefined();
+	});
+
 	it("starts the leader only from vim NORMAL inside Monaco", () => {
 		expect(resolveNavAction(context({ key: " " }))).toEqual({ kind: "leader-start" });
 		expect(

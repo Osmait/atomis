@@ -17,6 +17,8 @@ export interface NavKeyContext {
 	hasModifier: boolean;
 	inMonaco: boolean;
 	inTextInput: boolean;
+	/** Focus is in an open role="menu": its arrow keys walk the items. */
+	inMenu?: boolean;
 	overlayOpen: boolean;
 	leaderPending: boolean;
 	leaderChar: string;
@@ -46,7 +48,12 @@ export type NavAction =
 	| { kind: "noop" };
 
 export function resolveNavAction(context: NavKeyContext): NavAction | undefined {
-	if (context.hasModifier || context.inTextInput || context.overlayOpen)
+	if (
+		context.hasModifier ||
+		context.inTextInput ||
+		context.inMenu ||
+		context.overlayOpen
+	)
 		return undefined;
 	const { key, zone } = context;
 

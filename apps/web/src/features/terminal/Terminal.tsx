@@ -159,8 +159,12 @@ function onMenuKeyDown(event: React.KeyboardEvent<HTMLElement>): void {
 
 export function Terminal(props: TerminalProps): React.JSX.Element {
 	const [menuOpen, setMenuOpen] = useState(false);
-	useDismissable(menuOpen, ".term-menu-wrap", () => setMenuOpen(false));
 	const menuButtonRef = useRef<HTMLButtonElement>(null);
+	useDismissable(menuOpen, ".term-menu-wrap", (via) => {
+		setMenuOpen(false);
+		// Focus was on an item that is about to unmount: back to the ⋮.
+		if (via === "escape") menuButtonRef.current?.focus();
+	});
 	const menuRef = useRef<HTMLDivElement>(null);
 	// Opening the menu puts focus on its first item, so the arrow keys work
 	// from the start, as they do in any other menu.

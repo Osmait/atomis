@@ -209,6 +209,9 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 				let response = await requestSession(workspace, demo);
 				if (!response.ok && workspace) {
 					const failure = await sessionFailure(response);
+					// A newer open may have taken over while the body was
+					// read: the stored workspace is its now, not ours to clear.
+					if (operation !== operationRef.current) return;
 					// Any other failure keeps the stored workspace, to try
 					// again: the boot screen's Retry, or the switcher.
 					if (!failure.gone) throw new Error(failure.message);

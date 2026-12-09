@@ -139,6 +139,9 @@ export function useKeyboardNav(options: KeyboardNavOptions): KeyboardNav {
 				hasModifier: event.metaKey || event.ctrlKey || event.altKey,
 				inMonaco,
 				inTextInput,
+				// Capture phase runs first: without this the terminal zone's
+				// scroll keys ate the menu's ArrowUp/Down.
+				inMenu: Boolean(target?.closest?.('[role="menu"]')),
 				overlayOpen:
 					paletteOpenRef.current ||
 					Boolean(document.querySelector(".settings-modal, .confirm-dialog")),

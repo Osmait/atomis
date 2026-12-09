@@ -139,6 +139,24 @@ describe("Terminal", () => {
 		expect(document.activeElement).toBe(first);
 	});
 
+	it("returns focus to the ⋮ button when Escape closes the menu", () => {
+		renderTerminal();
+		const trigger = screen.getByLabelText("Terminal options");
+		fireEvent.click(trigger);
+		expect(screen.getByRole("menu")).toBeTruthy();
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(document.activeElement).toBe(trigger);
+	});
+
+	it("leaves focus alone when a click elsewhere closes the menu", () => {
+		renderTerminal();
+		fireEvent.click(screen.getByLabelText("Terminal options"));
+		fireEvent.pointerDown(document.body);
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(document.activeElement).not.toBe(screen.getByLabelText("Terminal options"));
+	});
+
 	it("offers the Input view in the menu and shows it", () => {
 		const handlers = renderTerminal();
 		fireEvent.click(screen.getByLabelText("Terminal options"));

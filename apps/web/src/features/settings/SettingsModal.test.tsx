@@ -70,6 +70,18 @@ describe("SettingsModal focus", () => {
 		editor.remove();
 	});
 
+	it("falls back when what had focus is gone by the time it closes", () => {
+		const palette = document.createElement("input");
+		document.body.append(palette);
+		palette.focus();
+		const focusFallback = vi.fn();
+
+		const { unmount } = renderModal({ focusFallback });
+		palette.remove();
+		unmount();
+		expect(focusFallback).toHaveBeenCalledOnce();
+	});
+
 	it("keeps Tab inside the dialog", () => {
 		renderModal();
 		const close = screen.getByTitle("Close");

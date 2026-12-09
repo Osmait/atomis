@@ -19,6 +19,7 @@ import {
 	codeBlock,
 	escapeMarkdown,
 	inlineCode,
+	plainText,
 } from "../../shared/lib/markdown.js";
 import type { TerminalEntry } from "../../shared/types.js";
 import { FAILING_STATUSES } from "../../shared/lib/runSummary.js";
@@ -218,9 +219,12 @@ export function useEditorDecorations(options: EditorDecorationOptions): void {
 						className: `error-lens-line error-lens-${primary.severity}`,
 						linesDecorationsClassName: `error-lens-glyph error-lens-glyph-${primary.severity}`,
 						// Compiler text is not Markdown: `<int>` would vanish as a
-						// tag and `![](…)` would fetch an image.
+						// tag and `![](…)` would fetch an image. A multi-line
+						// message (a caret diagram) goes in a code block.
 						hoverMessage: {
-							value: `**${escapeMarkdown(primary.owner)}** — ${escapeMarkdown(message)}`,
+							value: message.trimEnd().includes("\n")
+								? `**${escapeMarkdown(primary.owner)}**\n\n${plainText(message)}`
+								: `**${escapeMarkdown(primary.owner)}** — ${plainText(message)}`,
 						},
 						overviewRuler: {
 							color,

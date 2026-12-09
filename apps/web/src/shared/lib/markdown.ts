@@ -40,3 +40,13 @@ export function codeBlock(text: string): string {
 	const fence = "`".repeat(Math.max(3, longestBacktickRun(text) + 1));
 	return `${fence}\n${text}\n${fence}`;
 }
+
+/**
+ * Text that may span lines — a compiler message with a caret diagram. One
+ * line is escaped inline; several go in a code block, where nothing needs
+ * escaping: an indented line outside one is already a code block in
+ * Markdown, and there the escapes would show as literal backslashes.
+ */
+export function plainText(text: string): string {
+	return /\r?\n/.test(text.trimEnd()) ? codeBlock(text.trimEnd()) : escapeMarkdown(text);
+}

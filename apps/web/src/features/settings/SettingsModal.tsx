@@ -59,6 +59,11 @@ interface SettingsModalProps {
 	leader: LeaderKey;
 	onLeader: (leader: LeaderKey) => void;
 	onClose: () => void;
+	/**
+	 * Where focus goes on close when what had it on open is gone — opened
+	 * from the command palette, that input unmounted with the palette.
+	 */
+	focusFallback?: () => void;
 }
 
 /**
@@ -188,6 +193,7 @@ export function SettingsModal({
 	leader,
 	onLeader,
 	onClose,
+	focusFallback,
 }: SettingsModalProps): React.JSX.Element {
 	const [tab, setTab] = useState<TabId>("run");
 	const dialogRef = useRef<HTMLDivElement>(null);
@@ -199,6 +205,9 @@ export function SettingsModal({
 			: undefined,
 	);
 
+	const focusFallbackRef = useRef(focusFallback);
+	focusFallbackRef.current = focusFallback;
+
 	// Take focus on open and give it back on close: otherwise the editor
 	// keeps it behind the backdrop, and keystrokes (vim's above all) edit
 	// code nobody can see.
@@ -206,7 +215,11 @@ export function SettingsModal({
 		dialogRef.current
 			?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
 			?.focus();
-		return () => returnFocus?.focus();
+		return () => {
+			// Focusing a detached node does nothing, leaving focus on <body>.
+			if (returnFocus?.isConnected) returnFocus.focus();
+			else focusFallbackRef.current?.();
+		};
 	}, [returnFocus]);
 
 	const [capturing, setCapturing] = useState(false);

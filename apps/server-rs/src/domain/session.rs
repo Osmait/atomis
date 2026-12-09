@@ -600,9 +600,7 @@ impl SessionManager {
             Some(workspace_id) => {
                 let dir = crate::domain::workspace::workspace_dir(workspace_id)
                     .ok_or("Invalid workspace id")?;
-                let meta = crate::domain::workspace::read_meta(&dir)
-                    .await
-                    .ok_or("Unknown workspace")?;
+                let meta = crate::domain::workspace::open_meta(&dir).await?;
                 Some((dir, meta))
             }
             None => None,
