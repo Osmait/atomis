@@ -1,4 +1,10 @@
-import { useCallback, useRef, useState } from "react";
+import {
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+	type SetStateAction,
+} from "react";
 import type { Monaco } from "@monaco-editor/react";
 import type {
 	AppDiagnostic,
@@ -27,7 +33,11 @@ import {
 	updateInlineValue,
 	type InlineValue,
 } from "../../shared/lib/runtimeState.js";
-import { appendOutput } from "../../shared/lib/terminalFolds.js";
+import {
+	appendOutput,
+	appendOutputs,
+	OUTPUT_LIMIT,
+} from "../../shared/lib/terminalFolds.js";
 import { applyRemotePreferences } from "../../shared/stores/storage.js";
 import type { LogSourceLocation, ProjectFile, ProjectFilesReader, TerminalEntry } from "../../shared/types.js";
 
@@ -103,7 +113,44 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 	const [remoteEdit, setRemoteEdit] = useState<
 		{ path: string; source: string; revision: number } | undefined
 	>(undefined);
-	const [output, setOutput] = useState<TerminalEntry[]>([]);
+	const [output, setOutputState] = useState<TerminalEntry[]>([]);
+	// A program printing in a loop sends a message per chunk, and each one
+	// rendered the app. Output is queued as it arrives and appended once a
+	// frame; anything else that changes the output first takes the queue,
+	// so the order it arrived in stands.
+	const pendingOutputRef = useRef<TerminalEntry[]>([]);
+	const cancelOutputFrameRef = useRef<(() => void) | undefined>(undefined);
+	const flushOutput = useCallback((): void => {
+		cancelOutputFrameRef.current?.();
+		cancelOutputFrameRef.current = undefined;
+		const pending = pendingOutputRef.current;
+		if (!pending.length) return;
+		pendingOutputRef.current = [];
+		setOutputState((previous) => appendOutputs(previous, pending));
+	}, []);
+	const queueOutput = useCallback(
+		(entry: TerminalEntry): void => {
+			pendingOutputRef.current.push(entry);
+			// More than the terminal keeps: no reason to hold it any longer.
+			if (pendingOutputRef.current.length >= OUTPUT_LIMIT) flushOutput();
+			else cancelOutputFrameRef.current ??= nextFrame(flushOutput);
+		},
+		[flushOutput],
+	);
+	const setOutput = useCallback(
+		(next: SetStateAction<TerminalEntry[]>): void => {
+			flushOutput();
+			setOutputState(next);
+		},
+		[flushOutput],
+	);
+	useEffect(
+		() => () => {
+			cancelOutputFrameRef.current?.();
+			cancelOutputFrameRef.current = undefined;
+		},
+		[],
+	);
 	const [diagnostics, setDiagnostics] = useState<
 		Record<string, ProjectDiagnostic[]>
 	>({});
@@ -131,6 +178,12 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 
 	const handleRuntimeEvent = useCallback(
 		(event: RuntimeServerEvent): void => {
+			// Whatever else the run says lands after the output it sent
+			// first: a run that finished must not show "no output" for a
+			// frame. Probe values come with every iteration, as output does,
+			// and their order against it shows nowhere.
+			if (event.type !== "output" && event.type !== "probe_value")
+				flushOutput();
 			if (event.type === "document.saved") return;
 			// A refused file operation, undone: the files the server holds.
 			// Whatever version the editor has moved on to since, this is
@@ -245,16 +298,14 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				const sourceLocation = event.sourceLocation as
 					| LogSourceLocation
 					| undefined;
-				setOutput((previous) =>
-					appendOutput(previous, {
-						stream: event.stream,
-						category: event.category,
-						chunk: event.chunk,
-						receivedAt: performance.now(),
-						seq: ++outputSeqRef.current,
-						...(sourceLocation ? { sourceLocation } : {}),
-					}),
-				);
+				queueOutput({
+					stream: event.stream,
+					category: event.category,
+					chunk: event.chunk,
+					receivedAt: performance.now(),
+					seq: ++outputSeqRef.current,
+					...(sourceLocation ? { sourceLocation } : {}),
+				});
 			} else if (event.type === "diagnostics") {
 				const projectDiagnostics = event.diagnostics as ProjectDiagnostic[];
 				setDiagnostics((previous) => ({
@@ -334,6 +385,9 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 			logSourceDecorationsRef,
 			monacoRef,
 			pinnedLogLocationRef,
+			flushOutput,
+			queueOutput,
+			setOutput,
 			setProjectFiles,
 			setStatus,
 			versionRef,
@@ -379,7 +433,7 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 		outputSeqRef.current = 0;
 		setRunId(undefined);
 		setStdinRunId(undefined);
-	}, []);
+	}, [setOutput]);
 
 	/** Shows typed input in the output, where the program's reply follows:
 	 * a program reading a pipe does not echo it. */
@@ -393,7 +447,7 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				seq: ++outputSeqRef.current,
 			}),
 		);
-	}, []);
+	}, [setOutput]);
 
 	return {
 		reset,
@@ -436,4 +490,21 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 		setOpenFolds,
 		handleRuntimeEvent,
 	};
+}
+
+/**
+ * Runs `callback` at the next frame, or soon in a hidden tab, where frames
+ * stop: output must not pile up there. Returns how to call it off.
+ */
+function nextFrame(callback: () => void): () => void {
+	if (
+		typeof requestAnimationFrame === "function" &&
+		typeof document !== "undefined" &&
+		document.visibilityState !== "hidden"
+	) {
+		const frame = requestAnimationFrame(callback);
+		return () => cancelAnimationFrame(frame);
+	}
+	const timer = setTimeout(callback, 50);
+	return () => clearTimeout(timer);
 }

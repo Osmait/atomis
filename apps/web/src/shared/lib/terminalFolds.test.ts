@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	appendOutput,
+	appendOutputs,
 	groupOutput,
 	OUTPUT_LIMIT,
 	type TerminalEntry,
@@ -130,6 +131,23 @@ describe("groupOutput", () => {
 		expect(buffer).toHaveLength(OUTPUT_LIMIT);
 		expect(buffer[0]?.seq).toBeGreaterThan(2);
 		expect(firstFoldKey(buffer)).toBe(before);
+	});
+
+	it("appends a batch exactly as one entry at a time", () => {
+		const start = [line("inicio\n", { seq: 1 }), loopLine("a\n", 2, 2)];
+		const batch = [
+			loopLine("a\n", 3, 3),
+			line("between\n", { seq: 4 }),
+			...Array.from({ length: OUTPUT_LIMIT }, (_, index) =>
+				loopLine("b\n", index + 5, index + 5),
+			),
+		];
+		const oneByOne = batch.reduce<TerminalEntry[]>(
+			(buffer, next) => appendOutput(buffer, next),
+			start,
+		);
+		expect(appendOutputs(start, batch)).toEqual(oneByOne);
+		expect(oneByOne).toHaveLength(OUTPUT_LIMIT);
 	});
 
 	it("starts a new trace after a line from elsewhere", () => {

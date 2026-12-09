@@ -25,6 +25,99 @@ use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, Runn
 
 const COMPILE_TIMEOUT_MS: u64 = 60_000;
 
+/// The test build's objects, one `clang -c` per user source (renaming its
+/// `main`). Built after the program, inside the run, as they always were:
+/// they read `src/` together with the test sources the link reads, and no
+/// compiler outlives the run that holds the root. Side by side, though.
+enum ObjectsBuilt {
+    /// Every object, in the order of the sources.
+    Ready(Vec<String>),
+    /// The first source, in that order, that did not compile.
+    Failed(supervisor::ProcessResult),
+    Cancelled,
+}
+
+/// What the object compiles need.
+struct ObjectBuild {
+    compiler: String,
+    std: &'static str,
+    root: std::path::PathBuf,
+    sources: Vec<std::path::PathBuf>,
+    object_dir: std::path::PathBuf,
+    sandbox: Option<Arc<crate::exec::sandbox::SandboxPolicy>>,
+    cancel: CancellationToken,
+}
+
+/// At most this many compiles at once per run: a project may have 64
+/// files, and a run is not the machine's only work.
+fn object_jobs() -> usize {
+    std::thread::available_parallelism().map_or(2, std::num::NonZero::get).clamp(2, 8)
+}
+
+async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
+    use futures_util::StreamExt;
+    let _ = tokio::fs::create_dir_all(&build.object_dir).await;
+    // Futures of this one, not spawned tasks: every compile has ended
+    // (cancelled ones included, through the token) before this returns,
+    // and dropping it drops them with their process groups.
+    let compiles: Vec<_> = build.sources.iter().enumerate().map(|(index, source)| {
+        let object = build.object_dir.join(format!("{index}.o"));
+        let args = vec![
+            format!("-std={}", build.std),
+            "-g".into(),
+            "-O0".into(),
+            "-Dmain=__atomis_user_main".into(),
+            "-c".into(),
+            source.to_string_lossy().into_owned(),
+            "-o".into(),
+            object.to_string_lossy().into_owned(),
+        ];
+        let options = RunOptions {
+            cwd: build.root.clone(),
+            limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
+            cancel: build.cancel.clone(),
+            probe_fd: false,
+            env: Vec::new(),
+            sandbox: build.sandbox.clone(),
+            callbacks: StreamCallbacks::default(),
+        };
+        let compiler = build.compiler.clone();
+        let cancel = build.cancel.clone();
+        async move {
+            // A queued compile that comes up after the run was stopped is
+            // never started: the token only reaches a child once it runs.
+            if cancel.is_cancelled() {
+                return (object, supervisor::ProcessResult { cancelled: true, ..Default::default() });
+            }
+            let compile = supervisor::run(&compiler, &args, options).await;
+            (object, compile)
+        }
+    }).collect();
+    // Taken in source order as they finish. The first failure (or a stop)
+    // ends the build there: returning drops the stream, so compiles still
+    // running are killed with it and queued ones never start.
+    let mut built = futures_util::stream::iter(compiles).buffered(object_jobs());
+    let mut objects = Vec::with_capacity(build.sources.len());
+    while let Some((object, compile)) = built.next().await {
+        if compile.cancelled || build.cancel.is_cancelled() {
+            return ObjectsBuilt::Cancelled;
+        }
+        if compile.exit_code != Some(0) {
+            return ObjectsBuilt::Failed(compile);
+        }
+        objects.push(object.to_string_lossy().into_owned());
+    }
+    ObjectsBuilt::Ready(objects)
+}
+
+fn lang_flag(config: &CFamilyConfig) -> &'static str {
+    if config.language == Language::C {
+        "c"
+    } else {
+        "cpp"
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CFamilyConfig {
     pub language: Language,
@@ -471,11 +564,7 @@ pub async fn run(
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(config.language);
-    let lang_flag = if config.language == Language::C {
-        "c"
-    } else {
-        "cpp"
-    };
+    let lang_flag = lang_flag(&config);
     let outcome = instrument_files(
         session,
         snapshot,
@@ -695,29 +784,17 @@ async fn run_tests(
         return;
     }
     let _ = events.send(RunnerEvent::State(RunState::Testing));
-    let lang_flag = if config.language == Language::C {
-        "c"
-    } else {
-        "cpp"
-    };
+    let lang_flag = lang_flag(config);
     let test_main_path = session.root.join("generated").join(config.test_main_name);
     let _ = crate::exec::beneath::write(&session.root, &test_main_path, build_test_main(catalog, config), None).await;
     // The run's snapshot, not `session.current()`: an edit landing during
     // the Running phase must not swap the file list under a catalog whose
     // ids were already announced for the old one.
-    let user_sources: Vec<&ProjectFile> = snapshot
-        .files
-        .iter()
-        .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
-        .collect();
     let test_sources: Vec<&ProjectFile> = snapshot
         .files
         .iter()
         .filter(|f| config.is_test(&f.path))
         .collect();
-    let object_dir = session.root.join("target").join(format!("{lang_flag}-obj"));
-    let _ = tokio::fs::create_dir_all(&object_dir).await;
-    let mut objects: Vec<String> = Vec::new();
     let empty_summary = |duration: f64| RunnerEvent::TestSummary {
         passed: 0,
         failed: 0,
@@ -725,40 +802,25 @@ async fn run_tests(
         leaked: 0,
         duration_ms: duration,
     };
-    for (index, file) in user_sources.iter().enumerate() {
-        let object = object_dir.join(format!("{index}.o"));
-        let compile = supervisor::run(
-            config.compiler,
-            &[
-                format!("-std={}", config.std),
-                "-g".into(),
-                "-O0".into(),
-                "-Dmain=__atomis_user_main".into(),
-                "-c".into(),
-                session
-                    .root
-                    .join("src")
-                    .join(&file.path)
-                    .to_string_lossy()
-                    .into_owned(),
-                "-o".into(),
-                object.to_string_lossy().into_owned(),
-            ],
-            RunOptions {
-                cwd: session.root.clone(),
-                limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
-                cancel: cancel.clone(),
-                probe_fd: false,
-                env: Vec::new(),
-                sandbox: session.sandbox(settings),
-                callbacks: StreamCallbacks::default(),
-            },
-        )
-        .await;
-        if compile.cancelled || cancel.is_cancelled() {
-            return;
-        }
-        if compile.exit_code != Some(0) {
+    let built = compile_objects(ObjectBuild {
+        compiler: config.compiler.to_string(),
+        std: config.std,
+        root: session.root.clone(),
+        sources: snapshot
+            .files
+            .iter()
+            .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
+            .map(|f| session.root.join("src").join(&f.path))
+            .collect(),
+        object_dir: session.root.join("target").join(format!("{lang_flag}-obj")),
+        sandbox: session.sandbox(settings),
+        cancel: cancel.clone(),
+    })
+    .await;
+    let objects = match built {
+        ObjectsBuilt::Ready(objects) => objects,
+        ObjectsBuilt::Cancelled => return,
+        ObjectsBuilt::Failed(compile) => {
             let mut parsed = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
             // The test build compiles `src/` itself, not the instrumented copy.
             editor_columns(&mut parsed.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, false);
@@ -779,8 +841,7 @@ async fn run_tests(
             let _ = events.send(empty_summary(compile.duration_ms));
             return;
         }
-        objects.push(object.to_string_lossy().into_owned());
-    }
+    };
     let test_executable = session
         .root
         .join("target")
@@ -1082,8 +1143,147 @@ In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../i
 
 #[cfg(test)]
 mod tests {
-    use super::{compiler_stamp, pch_is_stale, runtime_pch_is_fresh, runtime_pch_stamp, CFamilyConfig, C_CONFIG, CPP_CONFIG};
+    use super::{
+        compile_objects, compiler_stamp, pch_is_stale, runtime_pch_is_fresh, runtime_pch_stamp, CFamilyConfig,
+        ObjectBuild, ObjectsBuilt, C_CONFIG, CPP_CONFIG,
+    };
     use std::path::Path;
+
+    /// A compiler that only finishes once every source has started: run
+    /// one after another, the first waits for the second until it gives
+    /// up. A source named `bad*` then fails, as a compile error would.
+    fn rendezvous_compiler(dir: &Path, sources: usize) -> String {
+        let script = dir.join("cc.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 src=$6; out=$8\n\
+                 touch \"$out.started\"\n\
+                 tries=0\n\
+                 while [ \"$(ls \"$(dirname \"$out\")\" | grep -c '\\.started$')\" -lt {sources} ]; do\n\
+                 \ttries=$((tries + 1)); [ $tries -gt 100 ] && {{ echo \"$src: waited alone\" >&2; exit 3; }}\n\
+                 \tsleep 0.05\n\
+                 done\n\
+                 case \"$(basename \"$src\")\" in bad*) echo \"$src: error: no\" >&2; exit 1;; esac\n\
+                 touch \"$out\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        script.to_string_lossy().into_owned()
+    }
+
+    fn object_build(root: &Path, compiler: String, sources: &[&str]) -> ObjectBuild {
+        ObjectBuild {
+            compiler,
+            std: "c17",
+            root: root.to_path_buf(),
+            sources: sources.iter().map(|name| root.join("src").join(name)).collect(),
+            object_dir: root.join("target/c-obj"),
+            sandbox: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_objects_compile_side_by_side_in_source_order() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let compiler = rendezvous_compiler(&fixture.0, 2);
+        match compile_objects(object_build(&fixture.0, compiler, &["a.c", "b.c"])).await {
+            ObjectsBuilt::Ready(objects) => {
+                let names: Vec<_> = objects
+                    .iter()
+                    .map(|object| Path::new(object).file_name().unwrap().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(names, ["0.o", "1.o"]);
+            }
+            ObjectsBuilt::Failed(compile) => panic!("compiled one at a time: {}", compile.stderr),
+            ObjectsBuilt::Cancelled => panic!("cancelled"),
+        }
+    }
+
+    /// A stopped run must not leave a compiler writing `target/c-obj/`
+    /// under the next run, which uses the same object names.
+    #[tokio::test]
+    async fn no_object_compile_outlives_a_stopped_build() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let script = fixture.0.join("cc.sh");
+        std::fs::write(&script, "#!/bin/sh\necho $$ > \"$8.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let build = object_build(&fixture.0, script.to_string_lossy().into_owned(), &["a.c", "b.c"]);
+        let cancel = build.cancel.clone();
+        let object_dir = build.object_dir.clone();
+        let pids = |dir: &Path| -> Vec<i32> {
+            (0..2)
+                .filter_map(|index| std::fs::read_to_string(dir.join(format!("{index}.o.pid"))).ok())
+                .filter_map(|pid| pid.trim().parse().ok())
+                .collect()
+        };
+        let stop = async {
+            for _ in 0..200 {
+                if pids(&object_dir).len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (built, ()) = tokio::join!(compile_objects(build), stop);
+        assert!(matches!(built, ObjectsBuilt::Cancelled));
+        let started = pids(&object_dir);
+        assert_eq!(started.len(), 2, "both compiles ran side by side");
+        for pid in started {
+            // Reaped by the time the build returned: the pid is gone.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "compiler {pid} outlived the build");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_or_a_stop_starts_no_further_compile() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        // Records every start; a source named bad* fails at once, the rest
+        // take a moment, so a queue longer than the job limit is still
+        // waiting when the first failure comes back.
+        let script = fixture.0.join("cc.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ntouch \"$8.started\"\ncase \"$(basename \"$6\")\" in bad*) exit 1;; esac\nsleep 0.3\ntouch \"$8\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let compiler = script.to_string_lossy().into_owned();
+        let mut names = vec!["bad.c".to_string()];
+        names.extend((0..24).map(|index| format!("ok{index}.c")));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let build = object_build(&fixture.0, compiler.clone(), &names);
+        let object_dir = build.object_dir.clone();
+        assert!(matches!(compile_objects(build).await, ObjectsBuilt::Failed(_)));
+        let started = |dir: &Path| std::fs::read_dir(dir).map_or(0, |entries| {
+            entries.filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".started"))).count()
+        });
+        assert!(started(&object_dir) <= super::object_jobs(), "{} compiles started after the first failed", started(&object_dir));
+        // Stopped before it began: nothing starts at all.
+        let build = object_build(&fixture.0.join("stopped"), compiler, &["a.c", "b.c"]);
+        build.cancel.cancel();
+        let object_dir = build.object_dir.clone();
+        assert!(matches!(compile_objects(build).await, ObjectsBuilt::Cancelled));
+        assert_eq!(started(&object_dir), 0);
+    }
+
+    #[tokio::test]
+    async fn the_first_source_that_fails_is_the_one_reported() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let compiler = rendezvous_compiler(&fixture.0, 2);
+        match compile_objects(object_build(&fixture.0, compiler, &["bad1.c", "bad2.c"])).await {
+            ObjectsBuilt::Failed(compile) => assert!(compile.stderr.contains("bad1.c: error"), "{}", compile.stderr),
+            _ => panic!("a source that does not compile fails the build"),
+        }
+    }
 
     struct PchFixture(std::path::PathBuf);
 

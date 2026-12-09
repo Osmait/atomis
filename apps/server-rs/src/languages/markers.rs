@@ -297,7 +297,12 @@ impl<'a> MarkerParser<'a> {
 
     pub fn push(&mut self, chunk: &str) {
         self.buffer.push_str(chunk);
-        while let Some(marker) = find_marker(&self.buffer) {
+        // Worked through by offset and drained once at the end: draining
+        // per marker moved the rest of the buffer each time, and a chunk of
+        // short instrumented lines carries hundreds of markers.
+        let buffer = std::mem::take(&mut self.buffer);
+        let mut consumed = 0;
+        while let Some(marker) = find_marker(&buffer[consumed..]) {
             let path = self.file_ids.get(&marker.file_id).cloned();
             let count_key = format!(
                 "{}:{}:{}",
@@ -312,11 +317,10 @@ impl<'a> MarkerParser<'a> {
                 line: marker.line,
                 column: marker.column,
                 execution_index,
-                loop_info: marker.loop_info.clone(),
+                loop_info: marker.loop_info,
             };
-            let before = self.buffer[..marker.start].to_string();
-            self.emit_text(&before, Some(&location));
-            self.buffer.drain(..marker.end);
+            self.emit_text(&buffer[consumed..consumed + marker.start], Some(&location));
+            consumed += marker.end;
         }
         // What stays buffered, and why: a marker annotates the text just
         // before it, and instrumented output writes the two adjacently, so
@@ -325,20 +329,22 @@ impl<'a> MarkerParser<'a> {
         // any half-arrived marker. Everything older streams out NOW: output
         // with no markers at all (a raw progress loop, a subprocess) used
         // to sit here until the process died, looking hung the whole way.
-        let marker_hold = match self.buffer.rfind(MARKER_START) {
+        let rest = &buffer[consumed..];
+        let marker_hold = match rest.rfind(MARKER_START) {
             Some(index)
-                if !self.buffer[index..].contains(MARKER_END)
-                    && self.buffer.len() - index <= MAX_PENDING_MARKER =>
+                if !rest[index..].contains(MARKER_END)
+                    && rest.len() - index <= MAX_PENDING_MARKER =>
             {
                 index
             }
-            _ => self.buffer.len(),
+            _ => rest.len(),
         };
-        let hold_from = line_holdback(&self.buffer).min(marker_hold);
+        let hold_from = line_holdback(rest).min(marker_hold);
         if hold_from > 0 {
-            let ready: String = self.buffer.drain(..hold_from).collect();
-            self.emit_text(&ready, None);
+            self.emit_text(&rest[..hold_from], None);
         }
+        self.buffer = buffer;
+        self.buffer.drain(..consumed + hold_from);
     }
 
     /// Emits what is held back for a marker that may still arrive — except
