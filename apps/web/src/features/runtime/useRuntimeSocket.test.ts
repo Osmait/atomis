@@ -367,6 +367,62 @@ describe("useRuntimeSocket", () => {
 		expect(catalog.files.find(file => file.path === "util.zig")?.source).toBe("mine, more");
 	});
 
+	test("a refused rename of a file deleted since brings back the server's file", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// a.zig renamed to b.zig (a folder on disk), edited, then deleted —
+		// all before the refusal arrives.
+		files.push({ path: "b.zig", uri: "u", source: "typed" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 3, path: "a.zig", newPath: "b.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "b.zig", source: "typed"});
+		});
+		files.pop();
+		act(() => rendered.result.current.sendRuntime({type: "file.delete", version: 5, path: "b.zig"}));
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "a.zig", uri: "u", source: "server a" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 4});
+			socket()?.receives({type: "document.refused", documentVersion: 5, files: server});
+		});
+		const undone = events.filter(event => event.type === "document.refused") as { files: { path: string }[] }[];
+		// Pre-fix the edit was held as a.zig's with no file to show it, and
+		// that hid the server's a.zig from this and every later catalog.
+		for (const undo of undone) expect(undo.files.map(file => file.path)).toEqual(["main.zig", "a.zig"]);
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string }[] };
+		expect(catalog.files.map(file => file.path)).toEqual(["main.zig", "a.zig"]);
+	});
+
+	test("renames built on a refused one are undone with it, to the server's name", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// a.zig → b.zig → c.zig, then typed in; b.zig is a folder on disk.
+		files.push({ path: "c.zig", uri: "u", source: "latest" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 3, path: "a.zig", newPath: "b.zig"});
+			rendered.result.current.sendRuntime({type: "file.rename", version: 4, path: "b.zig", newPath: "c.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "c.zig", source: "latest"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "a.zig", uri: "file:///a.zig", source: "older" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 4, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 5});
+		});
+		const undone = events.filter(event => event.type === "document.refused") as { files: { path: string; source: string }[] }[];
+		// One undo, for the whole chain: pre-fix the second put c.zig back
+		// as b.zig, a phantom beside the server's a.zig.
+		expect(undone).toHaveLength(1);
+		expect(undone[0]?.files.map(file => [file.path, file.source])).toEqual([["main.zig", "edited"], ["a.zig", "latest"]]);
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));

@@ -68,6 +68,11 @@ const QUEUEABLE = new Set([
 	"workspace.reset",
 ]);
 const QUEUE_LIMIT = 256;
+/** The paths a queued message is about: its file, and a rename's target. */
+function queuedPaths(item: QueuedMessage): string[] {
+	return [item.path, item.newPath].filter((path): path is string => path !== undefined);
+}
+
 /** Applied locally before the server answers, and undone if it refuses. */
 const FILE_OPERATIONS = new Set(["file.create", "file.rename", "file.delete"]);
 
@@ -408,17 +413,39 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					? { ...afterOpen.run, version: versionRef.current }
 					: afterOpen.run));
 		});
-		/** A catalog with the local text the server does not have kept in
-		 * it: unconfirmed, too large to send, or refused. */
-		const keepLocalWork = (files: ProjectFile[], mirror: readonly ProjectFile[] = filesRef.current): ProjectFile[] => {
+		/**
+		 * A catalog with the local text the server does not have kept in it:
+		 * unconfirmed, too large to send, or refused. A server file is only
+		 * left out when a local one replaces it or an operation still in
+		 * flight removes it (a delete, a rename away) — a record of unsaved
+		 * work about a file the editor no longer has must not hide the
+		 * server's. `strict`, for the catalog that undoes a refused file
+		 * operation: a local file the server does not have stays only if an
+		 * operation still in flight makes it (a create, a rename to it).
+		 */
+		const keepLocalWork = (files: ProjectFile[], mirror: readonly ProjectFile[] = filesRef.current, strict = false): ProjectFile[] => {
+			const pending = [...unacknowledgedRef.current.values()];
 			const dirty = new Set([
-				...unacknowledgedRef.current.values(),
+				...pending,
 				...localOnlyRef.current.values(),
 				...conflictedRef.current.values(),
-			].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
-			if (dirty.size === 0) return files;
-			const local = mirror.filter(file => dirty.has(file.path));
-			return [...files.filter(file => !dirty.has(file.path)), ...local];
+			].flatMap(item => queuedPaths(item)));
+			if (dirty.size === 0 && !strict) return files;
+			const leaving = new Set(pending.flatMap(item =>
+				(item.type === "file.delete" || item.type === "file.rename") && item.path !== undefined ? [item.path] : []));
+			const arriving = new Set(pending.flatMap(item =>
+				item.type === "file.create" && item.path !== undefined ? [item.path] : item.type === "file.rename" && item.newPath !== undefined ? [item.newPath] : []));
+			const local = new Map(mirror.map(file => [file.path, file]));
+			const server = new Set(files.map(file => file.path));
+			const merged = files.flatMap(file => {
+				if (!dirty.has(file.path)) return [file];
+				const mine = local.get(file.path);
+				if (mine !== undefined) return [mine];
+				return leaving.has(file.path) ? [] : [file];
+			});
+			for (const file of mirror)
+				if (!server.has(file.path) && (strict ? arriving.has(file.path) : dirty.has(file.path))) merged.push(file);
+			return merged;
 		};
 		socket.addEventListener("message", (message) => {
 			if (disposed || runtimeRef.current !== socket) return;
@@ -451,45 +478,51 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					// still there.
 					if (refused === undefined || !FILE_OPERATIONS.has(refused.type ?? "")) return;
 					let mirror: readonly ProjectFile[] = filesRef.current;
-					if (refused.type === "file.rename" && refused.path !== undefined && refused.newPath !== undefined) {
-						// A rename undone: the file goes back to its old name
-						// with its local text, and so does every record of
-						// unsaved work about it — what was held before the
-						// rename moved with it, and the edits sent under the
-						// new name are refused in their turn. The latest of
-						// those is held as refused text, saved with the next
-						// edit, as after a conflict.
-						const [from, to] = [refused.newPath, refused.path];
-						for (const held of [localOnlyRef.current, conflictedRef.current]) {
-							const record = held.get(from);
-							if (record === undefined) continue;
-							held.delete(from);
-							held.set(to, { ...record, path: to });
+					const start = refused.type === "file.rename" ? refused.newPath : refused.type === "file.create" ? refused.path : undefined;
+					if (start !== undefined) {
+						// The names the phantom went on to take: renames of it
+						// sent since are refused in their turn (their source
+						// never existed), so they are undone here, as one.
+						const chain = [start];
+						for (const [version, pending] of [...unacknowledgedRef.current.entries()].toSorted(([a], [b]) => a - b)) {
+							if (pending.type !== "file.rename" || pending.path !== chain.at(-1) || pending.newPath === undefined) continue;
+							unacknowledgedRef.current.delete(version);
+							chain.push(pending.newPath);
 						}
+						const names = new Set(chain);
+						const restored = refused.type === "file.rename" ? refused.path : undefined;
+						// What the editor holds under the last of them, if it
+						// still holds it (it may have been deleted since).
+						const mine = restored === undefined ? undefined : filesRef.current.find(file => file.path === chain.at(-1));
+						const keep = restored !== undefined && mine !== undefined;
+						// Held records follow the file back to the server's
+						// name, newest last; without a file they are nobody's.
+						for (const held of [localOnlyRef.current, conflictedRef.current])
+							for (const name of chain) {
+								const record = held.get(name);
+								if (record === undefined) continue;
+								held.delete(name);
+								if (keep) held.set(restored, { ...record, path: restored });
+							}
+						// Edits sent under those names are refused in their
+						// turn; the newest is the file's unsaved text, held as
+						// refused text and saved with the next edit.
 						let latest: QueuedMessage | undefined;
 						for (const [version, pending] of unacknowledgedRef.current) {
-							if (pending.type !== "document.update" || pending.path !== from) continue;
+							if (pending.type !== "document.update" || pending.path === undefined || !names.has(pending.path)) continue;
 							unacknowledgedRef.current.delete(version);
 							if (latest === undefined || version > (latest.version ?? 0)) latest = pending;
 						}
-						if (latest !== undefined && !localOnlyRef.current.has(to))
-							conflictedRef.current.set(to, { ...latest, path: to });
-						const uri = event.files?.find(file => file.path === to)?.uri;
-						mirror = filesRef.current.map(file => file.path === from
-							? { ...file, path: to, ...(uri === undefined ? {} : { uri }) }
-							: file);
-					} else if (refused.type === "file.create" && refused.path !== undefined) {
-						// A create undone: nothing held under the phantom's name
-						// is unsaved work — every edit of it is refused in turn.
-						const phantom = refused.path;
-						localOnlyRef.current.delete(phantom);
-						conflictedRef.current.delete(phantom);
-						for (const [version, pending] of unacknowledgedRef.current)
-							if (pending.type === "document.update" && pending.path === phantom)
-								unacknowledgedRef.current.delete(version);
+						if (keep && latest !== undefined && !localOnlyRef.current.has(restored))
+							conflictedRef.current.set(restored, { ...latest, path: restored });
+						const uri = restored === undefined ? undefined : event.files?.find(file => file.path === restored)?.uri;
+						mirror = filesRef.current.flatMap(file => {
+							if (!names.has(file.path)) return [file];
+							return keep && file === mine ? [{ ...file, path: restored, ...(uri === undefined ? {} : { uri }) }] : [];
+						});
 					}
 					if (event.files === undefined) return;
-					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files, mirror) });
+					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files, mirror, true) });
 					return;
 				}
 				// A catalog (a peer's change, or the one answering a replay)

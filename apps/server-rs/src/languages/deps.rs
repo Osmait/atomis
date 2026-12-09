@@ -62,6 +62,9 @@ const REMOVE_OFFLINE: &[(&str, &str)] = &[
     ("GONOPROXY", "atomis.invalid"),
     ("GOSUMDB", "off"),
     ("GOTOOLCHAIN", "local"),
+    // `uv remove` syncs the environment afterwards: a missing .venv or an
+    // uncached wheel would be downloaded.
+    ("UV_OFFLINE", "true"),
 ];
 
 /// The environment of an add (the one step meant to reach the network) or
@@ -331,6 +334,14 @@ fn zon_classify(text: &str) -> Vec<ZonByte> {
                     index += 1;
                 }
             }
+            // A multiline string line, `\\ …` to the end of the line: a
+            // brace in it is text.
+            b'\\' if bytes.get(index + 1) == Some(&b'\\') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    kinds[index] = ZonByte::Str;
+                    index += 1;
+                }
+            }
             _ => index += 1,
         }
     }
@@ -393,13 +404,41 @@ impl<'a> Zon<'a> {
         None
     }
 
-    /// `.field = "value"` at this level of `range`: the string's contents.
-    /// A field in a comment, or inside a nested struct, is not it.
-    fn string_field(&self, range: std::ops::Range<usize>, field: &str) -> Option<&'a str> {
-        let key = format!(".{field}");
+    /// The field name at `at` (a code `.`): `.name` or `.@"name"`, which
+    /// Zig reads as the same identifier. The decoded name and the index
+    /// just past it.
+    fn field_name(&self, at: usize) -> Option<(&'a str, usize)> {
+        if !self.is_code(at, b'.') {
+            return None;
+        }
+        let start = at + 1;
+        if self.bytes.get(start) == Some(&b'@') && self.bytes.get(start + 1) == Some(&b'"') {
+            let length = self.text[start + 2..].find('"')?;
+            return Some((&self.text[start + 2..start + 2 + length], start + 3 + length));
+        }
+        let length = self.bytes[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+            .count();
+        (length > 0).then(|| (&self.text[start..start + length], start + length))
+    }
+
+    /// After `=` at `at`, an anonymous struct `.{` — `.` and `{` being two
+    /// tokens, trivia may sit between them too: the index of its `{`.
+    fn struct_value(&self, at: usize) -> Option<usize> {
+        let value = self.expect(at, b"=")?;
+        let dot = self.expect(value, b".")?;
+        self.expect(dot, b"{").map(|brace| brace - 1)
+    }
+
+    /// The fields of the struct literal whose braces are `open`/`close`, at
+    /// its own level only: each one's decoded name, where its `.` is, and
+    /// where its name ends. A field of a nested struct is not one of them.
+    fn fields(&self, open: usize, close: usize) -> Vec<(&'a str, usize, usize)> {
+        let mut found = Vec::new();
         let mut depth = 0usize;
-        let mut at = range.start;
-        while at < range.end {
+        let mut at = open + 1;
+        while at < close {
             if self.kinds[at] != ZonByte::Code {
                 at += 1;
                 continue;
@@ -407,83 +446,72 @@ impl<'a> Zon<'a> {
             match self.bytes[at] {
                 b'{' => depth += 1,
                 b'}' => depth = depth.saturating_sub(1),
-                b'.' if depth == 0 && self.bytes[at..range.end].starts_with(key.as_bytes()) => {
-                    let after = at + key.len();
-                    let whole_name = !self
-                        .bytes
-                        .get(after)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
-                    if let Some(quote) = whole_name.then(|| self.expect(after, b"=")).flatten().map(|value| self.skip_trivia(value)) {
-                        if self.bytes.get(quote) == Some(&b'"') && self.kinds[quote] == ZonByte::Str {
-                            let close = self.text[quote + 1..].find('"').map(|length| quote + 1 + length)?;
-                            return Some(&self.text[quote + 1..close]);
+                b'.' if depth == 0 => {
+                    if let Some((name, end)) = self.field_name(at) {
+                        if self.expect(end, b"=").is_some() {
+                            found.push((name, at, end));
                         }
+                        at = end;
+                        continue;
                     }
                 }
                 _ => {}
             }
             at += 1;
         }
-        None
+        found
+    }
+
+    /// `.field = "value"` at the struct's own level: the string's contents.
+    /// A field in a comment, or inside a nested struct, is not it.
+    fn string_field(&self, open: usize, close: usize, field: &str) -> Option<&'a str> {
+        let (_, _, end) = self.fields(open, close).into_iter().find(|(name, _, _)| *name == field)?;
+        let quote = self.skip_trivia(self.expect(end, b"=")?);
+        if self.bytes.get(quote) != Some(&b'"') || self.kinds[quote] != ZonByte::Str {
+            return None;
+        }
+        let length = self.text[quote + 1..].find('"')?;
+        Some(&self.text[quote + 1..quote + 1 + length])
     }
 }
 
-/// The entries of the top-level `.dependencies = .{ … }`, found by
+/// The entries of the root struct's `.dependencies = .{ … }`, found by
 /// matching braces rather than by lines: an entry written on one line
 /// (`.foo = .{ .url = "u", .hash = "h" },`) is one entry, not the opening
-/// of a block that runs into the next one. Linear in the text: line
-/// boundaries are only looked for by the one removal that needs them.
+/// of a block that runs into the next one. Only the root's own field
+/// counts — a `.dependencies` nested in some other struct is not it.
+/// Linear in the text: line boundaries are only looked for by the one
+/// removal that needs them.
 fn zon_dependencies(zon: &Zon) -> Vec<ZonEntry> {
-    let (text, bytes) = (zon.text, zon.bytes);
-    let key = b".dependencies";
-    let Some(open) = (0..bytes.len().saturating_sub(key.len() - 1))
-        .filter(|&at| zon.kinds[at] == ZonByte::Code && bytes[at..].starts_with(key))
-        .filter(|&at| !bytes.get(at + key.len()).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_'))
-        .find_map(|at| {
-            let after = zon.expect(at + key.len(), b"=")?;
-            zon.expect(after, b".{").map(|brace| brace - 1)
+    let Some(root_open) = zon.expect(0, b".").and_then(|dot| zon.expect(dot, b"{")).map(|brace| brace - 1) else {
+        return Vec::new();
+    };
+    let Some(root_close) = zon.matching_brace(root_open) else {
+        return Vec::new();
+    };
+    let Some((open, close)) = zon
+        .fields(root_open, root_close)
+        .into_iter()
+        .filter(|(name, _, _)| *name == "dependencies")
+        .find_map(|(_, _, end)| {
+            let open = zon.struct_value(end)?;
+            Some((open, zon.matching_brace(open)?))
         })
     else {
         return Vec::new();
     };
-    let Some(close) = zon.matching_brace(open) else {
-        return Vec::new();
-    };
     let mut found = Vec::new();
-    let mut at = open + 1;
-    while at < close {
-        if !zon.is_code(at, b'.') {
-            at += 1;
-            continue;
-        }
-        // `.name` or `.@"name with symbols"`.
-        let name_start = at + 1;
-        let (name, name_end) = if bytes.get(name_start) == Some(&b'@') && bytes.get(name_start + 1) == Some(&b'"') {
-            let Some(length) = text[name_start + 2..].find('"') else { break };
-            (&text[name_start + 2..name_start + 2 + length], name_start + 3 + length)
-        } else {
-            let length = bytes[name_start..]
-                .iter()
-                .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-                .count();
-            (&text[name_start..name_start + length], name_start + length)
-        };
-        let value = zon.expect(name_end, b"=").and_then(|after| zon.expect(after, b".{"));
-        let (Some(value), false) = (value, name.is_empty()) else {
-            at = name_end.max(at + 1);
-            continue;
-        };
-        let body_open = value - 1;
+    for (name, start, end) in zon.fields(open, close) {
+        let Some(body_open) = zon.struct_value(end) else { continue };
         let Some(body_close) = zon.matching_brace(body_open) else { break };
         let next = zon.skip_trivia(body_close + 1);
         let separator = (next < close && zon.is_code(next, b',')).then_some(next);
         found.push(ZonEntry {
             name: name.to_string(),
-            start: at,
+            start,
             body: body_open + 1..body_close,
             separator,
         });
-        at = separator.map_or(body_close + 1, |comma| comma + 1);
     }
     found
 }
@@ -498,7 +526,7 @@ fn parse_build_zon(text: &str) -> Vec<Dependency> {
         .map(|entry| {
             // `.hash = "clap-0.12.0-oBaj…"` — the middle field is the version.
             let version = zon
-                .string_field(entry.body.clone(), "hash")
+                .string_field(entry.body.start - 1, entry.body.end, "hash")
                 .and_then(|hash| hash.split('-').nth(1))
                 .unwrap_or_default()
                 .to_string();
@@ -1067,6 +1095,49 @@ require (
     }
 
     #[test]
+    fn a_brace_in_a_multiline_string_is_text() {
+        let zon = ".{\n    .dependencies = .{\n        .foo = .{\n            .url = \"u\",\n            .note =\n                \\\\ a } in here\n                \\\\ and a { there\n            ,\n            .hash = \"foo-1.0.0-h\",\n        },\n        .bar = .{ .path = \"b\" },\n    },\n    .paths = .{\"src\"},\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", "1.0.0"), ("bar", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        // Pre-fix the `}` in the string closed .foo early: the removal left
+        // half of it behind.
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        assert_eq!(without, ".{\n    .dependencies = .{\n        .bar = .{ .path = \"b\" },\n    },\n    .paths = .{\"src\"},\n}\n");
+        assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn quoted_identifiers_are_the_same_fields() {
+        let zon = ".{\n    .@\"dependencies\" = .{\n        .foo = .{ .url = \"u\", .@\"hash\" = \"foo-2.1.0-h\" },\n    },\n}\n";
+        assert_eq!(zon_names(zon), [("foo".to_string(), "2.1.0".to_string())]);
+        assert!(zon_names(&manifest_without(Language::Zig, zon, "foo").expect("removed")).is_empty());
+    }
+
+    #[test]
+    fn only_the_root_dependencies_are_dependencies() {
+        let zon = ".{\n    .metadata = .{\n        .dependencies = .{\n            .decoy = .{ .path = \"d\" },\n        },\n    },\n    .dependencies = .{\n        .real = .{ .path = \"r\" },\n    },\n}\n";
+        // Pre-fix the nested block, coming first, was taken for the real one.
+        assert_eq!(zon_names(zon), [("real".to_string(), String::new())]);
+        assert!(manifest_without(Language::Zig, zon, "decoy").is_none());
+        let without = manifest_without(Language::Zig, zon, "real").expect("removed");
+        assert!(without.contains(".decoy = .{ .path = \"d\" },"), "{without}");
+        assert!(zon_names(&without).is_empty());
+    }
+
+    #[test]
+    fn the_dot_and_the_brace_of_an_initializer_are_two_tokens() {
+        let zon = ".{\n    .dependencies = . // packages\n    {\n        .foo = . { .path = \"f\" },\n        .bar = .\n        { .path = \"b\" },\n    },\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", ""), ("bar", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
     fn a_removal_is_pinned_offline_and_an_add_is_not() {
         let env = |support: &DepsSupport, installing: bool| -> std::collections::HashMap<String, String> {
             command_env(support, installing).into_iter().collect()
@@ -1083,6 +1154,9 @@ require (
         assert_eq!(go.get("GONOPROXY").map(String::as_str), Some("atomis.invalid"));
         assert_eq!(go.get("GOSUMDB").map(String::as_str), Some("off"));
         assert_eq!(go.get("GOTOOLCHAIN").map(String::as_str), Some("local"));
+        // `uv remove` syncs the environment, downloading what is missing.
+        assert_eq!(env(&PY, false).get("UV_OFFLINE").map(String::as_str), Some("true"));
+        assert!(!env(&PY, true).contains_key("UV_OFFLINE"));
         assert_eq!(env(&RUST, true).get("CARGO_NET_OFFLINE").map(String::as_str), Some("false"));
         assert_eq!(env(&GO, true).get("GOPROXY").map(String::as_str), Some("https://proxy.golang.org,direct"));
     }
