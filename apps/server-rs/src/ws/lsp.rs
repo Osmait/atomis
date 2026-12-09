@@ -739,6 +739,9 @@ impl LspProxy {
             return;
         }
         if let Some(pid) = state.child_pid {
+            // SAFETY: kill(2) touches no memory; the generation check above keeps
+            // a successor this proxy adopted out of reach (see the note in shutdown
+            // on the moment between reaping and clearing `child_pid`).
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }
@@ -1177,6 +1180,7 @@ mod proxy_tests {
             .await
             .expect("close() hung");
         until("the server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
+        // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
         editor.abort();
     }
@@ -1218,6 +1222,7 @@ mod proxy_tests {
         );
         // A restarted server is a new one: it gets the editor's initialize.
         let pid = proxy.state.lock().await.child_pid.expect("pid");
+        // SAFETY: kill(2) touches no memory; the pid is the test's own child.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }
@@ -1407,6 +1412,7 @@ mod proxy_tests {
         };
         // The test plays the restart itself.
         proxy.state.lock().await.restarts = 1;
+        // SAFETY: kill(2) touches no memory; the pid is the test's own child.
         unsafe {
             libc::kill(first_pid, libc::SIGKILL);
         }
@@ -1416,6 +1422,7 @@ mod proxy_tests {
         // The first server's reader, back from a slow send, acts late.
         proxy.kill_server(first).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
         assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0, "the restarted server was killed");
         // Its own reader's error does stop it.
         proxy.kill_server(first + 1).await;
@@ -1433,6 +1440,7 @@ mod proxy_tests {
             .await;
         let pid = proxy.state.lock().await.child_pid.expect("pid");
         until("the restart", async || proxy.state.lock().await.restarts == 1).await;
+        // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
         proxy.close().await;
     }
