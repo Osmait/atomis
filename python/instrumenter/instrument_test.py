@@ -70,6 +70,11 @@ class InstrumentTests(unittest.TestCase):
         self.assertIsNone(result["generated"])
         self.assertGreaterEqual(result["parseDiagnostics"][0]["line"], 1)
 
+    def test_parse_error_columns_count_utf16_like_the_editor(self):
+        # SyntaxError counts code points; Monaco counts the emoji twice.
+        result = instrument('s = "\U0001F600" + )\n', "file:///x/main.py", True, [], 1)
+        self.assertEqual(result["parseDiagnostics"][0]["column"], 12)
+
     def test_instrumented_source_passes_through(self):
         source = 'x = 1; _atomis_probe("a", 1, 1, "x", x)\n'
         result = instrument(source, "file:///main.py", True, [], 1)

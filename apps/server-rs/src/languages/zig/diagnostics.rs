@@ -43,25 +43,33 @@ fn generated_path_aliases(generated_path: &str) -> Vec<String> {
 }
 
 fn generated_project_path(path: &str, generated_path: &str) -> Option<String> {
+    project_path_and_origin(path, generated_path).map(|(path, _)| path)
+}
+
+/// The project path a compiler location names, and whether the compiler
+/// read the instrumented copy there (`generated/`) rather than the user's
+/// `src/` itself — the test build compiles `src/` through `test_root.zig`,
+/// and only a generated column carries the instrumenter's insertions.
+fn project_path_and_origin(path: &str, generated_path: &str) -> Option<(String, bool)> {
     let normalized = path.replace('\\', "/");
     let root = dirname(generated_path).replace('\\', "/");
     if let Some(rest) = normalized.strip_prefix(&format!("{root}/")) {
-        return Some(format!("src/{rest}"));
+        return Some((format!("src/{rest}"), true));
     }
     let source_root = format!("{}/src", dirname(&root));
     if let Some(rest) = normalized.strip_prefix(&format!("{source_root}/")) {
-        return Some(format!("src/{rest}"));
+        return Some((format!("src/{rest}"), false));
     }
     if normalized.starts_with("src/") && !normalized.contains("..") {
-        return Some(normalized);
+        return Some((normalized, false));
     }
     let marker = "generated/";
     if let Some(index) = normalized.rfind(marker) {
-        return Some(format!("src/{}", &normalized[index + marker.len()..]));
+        return Some((format!("src/{}", &normalized[index + marker.len()..]), true));
     }
     if generated_path_aliases(generated_path).contains(&normalized) {
         let file = normalized.split('/').next_back().unwrap_or("main.zig");
-        return Some(format!("src/{file}"));
+        return Some((format!("src/{file}"), true));
     }
     None
 }
@@ -70,6 +78,7 @@ struct Reference {
     path: String,
     line: u32,
     column: u32,
+    generated: bool,
 }
 
 fn generated_reference(line: &str, generated_path: &str) -> Option<Reference> {
@@ -77,11 +86,12 @@ fn generated_reference(line: &str, generated_path: &str) -> Option<Reference> {
         let path = capture.get(1)?.as_str();
         let line_text = capture.get(2)?.as_str();
         let column_text = capture.get(3)?.as_str();
-        if let Some(project_path) = generated_project_path(path, generated_path) {
+        if let Some((project_path, generated)) = project_path_and_origin(path, generated_path) {
             return Some(Reference {
                 path: project_path,
                 line: line_text.parse().ok()?,
                 column: column_text.parse().ok()?,
+                generated,
             });
         }
     }
@@ -116,6 +126,15 @@ fn compiler_severity(level: &str) -> Severity {
 }
 
 pub fn parse_compiler_diagnostics(stderr: &str, generated_path: &str) -> Vec<AppDiagnostic> {
+    parse_compiler_diagnostics_with_origin(stderr, generated_path)
+        .into_iter()
+        .map(|(diagnostic, _)| diagnostic)
+        .collect()
+}
+
+/// [`parse_compiler_diagnostics`], each with whether its position is in the
+/// instrumented copy (see [`project_path_and_origin`]).
+pub fn parse_compiler_diagnostics_with_origin(stderr: &str, generated_path: &str) -> Vec<(AppDiagnostic, bool)> {
     let mut diagnostics = Vec::new();
     let lines: Vec<&str> = stderr.split(['\n']).map(|l| l.trim_end_matches('\r')).collect();
     for (index, line) in lines.iter().enumerate() {
@@ -127,7 +146,8 @@ pub fn parse_compiler_diagnostics(stderr: &str, generated_path: &str) -> Vec<App
         let column_text = capture.get(3).map(|m| m.as_str()).unwrap_or_default();
         let level = capture.get(4).map(|m| m.as_str()).unwrap_or_default();
         let message = capture.get(5).map(|m| m.as_str()).unwrap_or_default();
-        let project_path = generated_project_path(path, generated_path);
+        let located = project_path_and_origin(path, generated_path);
+        let project_path = located.as_ref().map(|(path, _)| path.clone());
         let reference = if project_path.is_some() {
             None
         } else {
@@ -137,7 +157,12 @@ pub fn parse_compiler_diagnostics(stderr: &str, generated_path: &str) -> Vec<App
             .as_ref()
             .map(|r| r.path.clone())
             .or_else(|| project_path.clone());
-        diagnostics.push(AppDiagnostic {
+        let generated = reference
+            .as_ref()
+            .map(|r| r.generated)
+            .or_else(|| located.as_ref().map(|(_, generated)| *generated))
+            .unwrap_or(false);
+        diagnostics.push((AppDiagnostic {
             message: if project_path.is_some() {
                 message.to_string()
             } else {
@@ -157,9 +182,20 @@ pub fn parse_compiler_diagnostics(stderr: &str, generated_path: &str) -> Vec<App
             end_column: None,
             code: None,
             source: Some("zig".to_string()),
-        });
+        }, generated));
     }
-    dedupe(diagnostics)
+    let mut seen = std::collections::HashSet::new();
+    diagnostics.retain(|(d, _)| {
+        seen.insert(format!(
+            "{}:{}:{}:{:?}:{}",
+            d.path.as_deref().unwrap_or(""),
+            d.line,
+            d.column,
+            d.severity,
+            d.message
+        ))
+    });
+    diagnostics
 }
 
 pub fn dedupe(diagnostics: Vec<AppDiagnostic>) -> Vec<AppDiagnostic> {
@@ -269,4 +305,28 @@ pub fn match_runner_name<'a>(catalog: &'a [TestCase], runner_name: &str) -> Opti
         None => runner_name.split('.').next_back().unwrap_or(runner_name),
     };
     catalog.iter().find(|c| c.name == fallback_title)
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_test_build_error_in_src_is_not_a_generated_position() {
+        // The run build reads generated/; the test build compiles src/
+        // through test_root.zig. Both normalize to src/main.zig.
+        let stderr = "/s/generated/main.zig:3:5: error: use of undeclared identifier 'x'\n\
+                      /s/src/main.zig:9:2: error: expected ';' after statement\n\
+                      /usr/lib/zig/std/fmt.zig:10:3: error: too few arguments\n\
+                      referenced by:\n    main: /s/generated/main.zig:4:20\n";
+        let parsed = parse_compiler_diagnostics_with_origin(stderr, "/s/generated/main.zig");
+        let summary: Vec<_> = parsed
+            .iter()
+            .map(|(d, generated)| (d.path.as_deref().unwrap_or(""), d.line, *generated))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("src/main.zig", 3, true), ("src/main.zig", 9, false), ("src/main.zig", 4, true)]
+        );
+    }
 }

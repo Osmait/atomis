@@ -132,6 +132,13 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 	const handleRuntimeEvent = useCallback(
 		(event: RuntimeServerEvent): void => {
 			if (event.type === "document.saved") return;
+			// A refused file operation, undone: the files the server holds.
+			// Whatever version the editor has moved on to since, this is
+			// the answer to one it sent, so the version gate does not apply.
+			if (event.type === "document.refused") {
+				if (event.files) setProjectFiles(event.files);
+				return;
+			}
 			if (event.type === "project.changed") {
 				if (event.revision < (revisionRef.current ?? 0)) return;
 				revisionRef.current = event.revision;

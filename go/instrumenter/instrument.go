@@ -366,10 +366,14 @@ func (c *collector) walkChildren(node ast.Node) {
 // Instrument parses source and splices probe/log calls into the original
 // text, preserving byte order and the newline count.
 func Instrument(source string, uri string, autoInspect bool, manualIDs []string, fileID int) Output {
-	if strings.Contains(source, "__atomis_probe(") ||
-		strings.Contains(source, "__atomis_log") ||
-		strings.Contains(source, "__atomis_flush(") {
-		return Output{Generated: source, HasGenerated: true}
+	// Already instrumented: only the generated forms count, the way the
+	// other instrumenters match them. Any mention used to do — a comment
+	// naming `__atomis_log` turned the whole file's instrumentation off.
+	// The flush is generated right after main's opening brace.
+	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();"} {
+		if strings.Contains(source, form) {
+			return Output{Generated: source, HasGenerated: true}
+		}
 	}
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "input.go", source, parser.SkipObjectResolution)

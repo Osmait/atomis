@@ -157,7 +157,7 @@ pub struct Session {
     /// keeps an idle server from running for nothing.
     pub last_http_ms: std::sync::atomic::AtomicU64,
     /// Installed when the runtime socket attaches, before the first run.
-    pub pending_dependencies: std::sync::Mutex<Vec<String>>,
+    pub pending_dependencies: std::sync::Mutex<Vec<crate::protocol::DependencyName>>,
     /// Set by the scheduler for an interactive run: what the user types,
     /// taken by the program's spawn in place of the Input text.
     pub live_stdin: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::exec::supervisor::LiveInput>>>,
@@ -247,11 +247,35 @@ impl Session {
 
     /// Caller holds the workspace edit lock. Keep the per-connection version,
     /// but refresh the file catalog before validating a shared mutation/run.
+    ///
+    /// The entry is read before anything else, so a `src/` bigger than a
+    /// snapshot never loses it. One that cannot be read at all (removed,
+    /// made binary or unreadable behind the server's back) keeps the last
+    /// text the store had: failing here failed every edit and run, the
+    /// edit to the entry that would put it back included.
     pub async fn refresh_files(&self) -> Result<Snapshot, String> {
         if self.workspace_id.is_none() { return Ok(self.current().await); }
         let mut snapshot = self.snapshot.lock().await;
-        let files = crate::domain::workspace::read_sources(&self.root, &self.source_root).await
-            .into_iter().map(|(path, source)| self.project_file(&path, source)).collect();
+        let mut files: Vec<ProjectFile> =
+            crate::domain::workspace::read_sources(&self.root, &self.source_root, &self.entry_path)
+                .await
+                .files
+                .into_iter()
+                .map(|(path, source)| self.project_file(&path, source))
+                .collect();
+        if !files.iter().any(|file| file.path == self.entry_path) {
+            if let Some(entry) = snapshot.files.iter().find(|file| file.path == self.entry_path) {
+                // Room for it under both limits, or the next save of a file
+                // the same size is refused as "exceeds 8 MiB": the last files
+                // by path give way, as they would have in the read itself.
+                let mut bytes: usize = files.iter().map(|file| file.source.len()).sum();
+                while files.len() >= MAX_PROJECT_FILES || bytes + entry.source.len() > MAX_PROJECT_BYTES {
+                    let Some(dropped) = files.pop() else { break };
+                    bytes -= dropped.source.len();
+                }
+                files.push(entry.clone());
+            }
+        }
         let version = snapshot.version;
         self.commit(&mut snapshot, version, files)
     }
@@ -346,6 +370,31 @@ impl Session {
         Ok(snapshot.clone())
     }
 
+    /// Refuses a create or rename onto anything already on disk at `path`:
+    /// a file outside the catalog (binary, past the cap), a directory, or —
+    /// on a case-insensitive file system — another file spelled
+    /// differently, which the rename would silently replace. `moving` is a
+    /// rename's source: finding that very file is a case-only rename of it,
+    /// and allowed.
+    fn assert_vacant(&self, path: &str, moving: Option<&str>) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let target = self.source_root.join(path);
+        match std::fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("src/{path}: {error}")),
+            Ok(found) => {
+                let same = moving
+                    .and_then(|from| std::fs::symlink_metadata(self.source_root.join(from)).ok())
+                    .is_some_and(|source| source.dev() == found.dev() && source.ino() == found.ino());
+                if same {
+                    Ok(())
+                } else {
+                    Err(format!("Something already exists at src/{path}"))
+                }
+            }
+        }
+    }
+
     /// Through `beneath`: the program can swap any directory of its own
     /// workspace for a symlink, and the server must not follow it.
     async fn atomic_write(&self, path: &str, source: &str) -> Result<(), String> {
@@ -389,9 +438,10 @@ impl Session {
                 "A project can contain at most {MAX_PROJECT_FILES} files"
             ));
         }
-        if snapshot.files.iter().any(|f| f.path == path) {
-            return Err(format!("File already exists: {path}"));
+        if let Some(conflict) = path_conflict(&snapshot.files, path, None) {
+            return Err(conflict);
         }
+        self.assert_vacant(path, None)?;
         let mut files = snapshot.files.clone();
         files.push(self.project_file(path, source.to_string()));
         Self::assert_project_size(&files)?;
@@ -413,9 +463,10 @@ impl Session {
         let Some(current) = snapshot.files.iter().find(|f| f.path == path).cloned() else {
             return Err(format!("File does not exist: {path}"));
         };
-        if snapshot.files.iter().any(|f| f.path == new_path) {
-            return Err(format!("File already exists: {new_path}"));
+        if let Some(conflict) = path_conflict(&snapshot.files, new_path, Some(path)) {
+            return Err(conflict);
         }
+        self.assert_vacant(new_path, Some(path))?;
         beneath::rename(&self.root, &self.source_root.join(path), &self.source_root.join(new_path))
             .await
             .map_err(|e| e.to_string())?;
@@ -457,6 +508,35 @@ impl Session {
             .collect();
         self.commit(&mut snapshot, version, files)
     }
+}
+
+/// A path as a case-insensitive file system (macOS, Windows) compares it:
+/// `Main.py` and `main.py` are one file there, and a create or rename that
+/// only the case tells apart replaces the other.
+fn folded(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// Why no new or renamed file can take `path`, given the files the store
+/// holds: one of them already is it (in any case), lives under it as a
+/// folder, or is a file where `path` needs a folder. `renaming` is the file
+/// being renamed, which may take a case variant of its own name.
+fn path_conflict(files: &[ProjectFile], path: &str, renaming: Option<&str>) -> Option<String> {
+    let target = folded(path);
+    let as_folder = format!("{target}/");
+    for file in files {
+        let existing = folded(&file.path);
+        if existing == target && renaming != Some(file.path.as_str()) {
+            return Some(format!("File already exists: {}", file.path));
+        }
+        if existing.starts_with(&as_folder) {
+            return Some(format!("{path} is a folder"));
+        }
+        if target.starts_with(&format!("{existing}/")) {
+            return Some(format!("{} is a file, not a folder", file.path));
+        }
+    }
+    None
 }
 
 /// How many destroyed sessions are remembered per workspace for a
@@ -859,10 +939,29 @@ impl SessionManager {
         // example; minimal starts with just the chosen language's entry.
         // Language templates outside src/ are staged either way, so files
         // of any supported language can be created and run later.
-        let existing = match &workspace_meta {
-            Some(_) => crate::domain::workspace::read_sources(&root, &source_root).await,
-            None => Vec::new(),
+        let entry = packs::pack(language).entry_file;
+        let (existing, omitted_notice) = match &workspace_meta {
+            Some(_) => {
+                let read = crate::domain::workspace::read_sources(&root, &source_root, entry).await;
+                let notice = read.notice();
+                (read.files, notice)
+            }
+            None => (Vec::new(), None),
         };
+        // An entry that is there but could not be read (its permissions, or
+        // not UTF-8) is the user's file: the scaffold below would be renamed
+        // over it, whether the rest of src/ read as empty or not.
+        if workspace_meta.is_some()
+            && !existing.iter().any(|(path, _)| path == entry)
+            && std::fs::symlink_metadata(source_root.join(entry)).is_ok()
+        {
+            return Err(format!("{entry} exists but cannot be read"));
+        }
+        // Said once, where the status bar keeps it: the editor shows a
+        // part of src/, and edits and runs carry on.
+        if let Some(notice) = omitted_notice {
+            degraded.insert("workspace".to_string(), json!(notice));
+        }
         let mut sources: Vec<(String, String)> = Vec::new();
         let minimal = scaffold == crate::protocol::WorkspaceScaffold::Minimal;
         for pack in &included {
@@ -889,14 +988,9 @@ impl SessionManager {
             // so a workspace whose entry vanished from disk (an external
             // sync, a stray rm) would open fine and then reject every edit
             // for good. Restore the scaffold entry instead.
-            let entry = packs::pack(language).entry_file;
+            // (Only an entry that is really gone: one there but unreadable
+            // was refused above.)
             if !sources.iter().any(|(path, _)| path == entry) {
-                // Only an entry that is really gone: one that is there but
-                // could not be read (its permissions) is the user's file,
-                // and the scaffold would be renamed over it.
-                if std::fs::symlink_metadata(source_root.join(entry)).is_ok() {
-                    return Err(format!("{entry} exists but cannot be read"));
-                }
                 let source = packs::pack(language).default_source.to_string();
                 beneath::write(&root, &source_root.join(entry), &source, None)
                     .await
@@ -904,6 +998,11 @@ impl SessionManager {
                 sources.push((entry.to_string(), source));
             }
         } else {
+            // A workspace whose src/ read as empty may still hold files that
+            // are not sources (binary, unreadable): never written over.
+            if workspace_meta.is_some() {
+                sources.retain(|(path, _)| std::fs::symlink_metadata(source_root.join(path)).is_err());
+            }
             for (entry, source) in &sources {
                 beneath::write(&root, &source_root.join(entry), source, None)
                     .await
@@ -1055,6 +1154,32 @@ impl SessionManager {
             self.take_locked(&mut sessions, id)
         };
         Self::clean_up(id, session).await;
+    }
+
+    /// Ends every session of `workspace`, for deleting it: their compile
+    /// servers, instrumenter workers and runs write into its directory.
+    /// Returns their ids, for the caller to close their language servers.
+    pub async fn destroy_workspace(&self, workspace: &str) -> Vec<String> {
+        let taken: Vec<(String, Option<Arc<Session>>)> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .values()
+                .filter(|session| session.workspace_id.as_deref() == Some(workspace))
+                .map(|session| session.id.clone())
+                .collect();
+            ids.into_iter()
+                .map(|id| {
+                    let session = self.take_locked(&mut sessions, &id);
+                    (id, session)
+                })
+                .collect()
+        };
+        let mut ids = Vec::with_capacity(taken.len());
+        for (id, session) in taken {
+            Self::clean_up(&id, session).await;
+            ids.push(id);
+        }
+        ids
     }
 
     /// Destroys the session only if no socket attached since `generation`
@@ -1229,6 +1354,33 @@ mod reap_tests {
     use super::*;
 
     #[tokio::test]
+    async fn deleting_a_workspace_ends_its_sessions_and_only_those() {
+        let manager = SessionManager::new();
+        let root = std::env::temp_dir().join(format!("atomis-destroy-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |id: &str, workspace: Option<&str>| {
+            let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+            let mut session = Arc::try_unwrap(session).ok().expect("fresh session");
+            session.id = id.to_string();
+            session.workspace_id = workspace.map(str::to_string);
+            Arc::new(session)
+        };
+        for session in [make("a1", Some("ws-a")), make("a2", Some("ws-a")), make("b1", Some("ws-b")), make("s1", None)] {
+            manager.register(session).await;
+        }
+        let mut ended = manager.destroy_workspace("ws-a").await;
+        ended.sort();
+        assert_eq!(ended, ["a1", "a2"]);
+        let left: Vec<String> = {
+            let mut ids: Vec<String> = manager.sessions.lock().await.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(left, ["b1", "s1"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn a_session_with_a_language_server_is_never_reaped() {
         let manager = SessionManager::new();
         let root = std::env::temp_dir().join(format!("atomis-reap-{}", std::process::id()));
@@ -1296,6 +1448,129 @@ mod sweep_tests {
         let keep: std::collections::HashSet<String> = ["live".to_string()].into_iter().collect();
         assert_eq!(sweep_stale(&root, 100, &keep).await, 0);
         assert!(root.join("live").exists());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod big_workspace_tests {
+    use super::*;
+
+    /// A workspace-backed session over `root`, its store holding `files`.
+    pub(crate) fn workspace_session(root: &Path, files: &[(&str, &str)]) -> Session {
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.to_path_buf());
+        let mut session = Arc::try_unwrap(session).ok().expect("sole owner");
+        session.workspace_id = Some("0123456789abcdef0123456789abcdef".into());
+        let files: Vec<ProjectFile> = files.iter().map(|(path, source)| session.project_file(path, (*source).to_string())).collect();
+        session.snapshot.get_mut().files = files;
+        session
+    }
+
+    #[tokio::test]
+    async fn a_src_past_the_file_cap_still_edits_and_runs() {
+        let root = std::env::temp_dir().join(format!("atomis-big-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        for extra in 0..1000 {
+            tokio::fs::write(src.join(format!("a{extra:03}.zig")), b"x").await.unwrap();
+        }
+        tokio::fs::write(src.join("main.zig"), b"pub fn main() void {}").await.unwrap();
+        let session = workspace_session(&root, &[("main.zig", "pub fn main() void {}")]);
+
+        // Pre-fix: "Project entry point main.zig is missing", before every
+        // edit, run and file operation.
+        let snapshot = session.refresh_files().await.expect("refresh");
+        assert_eq!(snapshot.files.len(), MAX_PROJECT_FILES);
+        assert_eq!(snapshot.source, "pub fn main() void {}");
+        let version = snapshot.version + 1;
+        session.delete_file(version, "a000.zig").await.expect("delete");
+        assert!(!src.join("a000.zig").exists());
+
+        // An entry gone from disk keeps the store's text instead of failing
+        // every commit; the next save of it writes it back.
+        tokio::fs::remove_file(src.join("main.zig")).await.unwrap();
+        let snapshot = session.refresh_files().await.expect("refresh without the entry");
+        assert!(snapshot.files.iter().any(|file| file.path == "main.zig"));
+        assert!(snapshot.files.len() <= MAX_PROJECT_FILES);
+        session.update(version + 1, "main.zig", "pub fn main() void {}\n").await.expect("save");
+        assert!(src.join("main.zig").exists());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_kept_entry_fits_the_byte_limit_too() {
+        let root = std::env::temp_dir().join(format!("atomis-big-bytes-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        // src/ fills the 8 MiB on its own; the entry is gone from disk.
+        let chunk = "x".repeat(MAX_PROJECT_BYTES / 8);
+        for index in 0..8 {
+            tokio::fs::write(src.join(format!("data{index}.txt")), &chunk).await.unwrap();
+        }
+        let entry = "y".repeat(1024 * 1024 - 1);
+        let session = workspace_session(&root, &[("main.zig", &entry)]);
+        let snapshot = session.refresh_files().await.expect("refresh");
+        let bytes: usize = snapshot.files.iter().map(|file| file.source.len()).sum();
+        assert!(bytes <= MAX_PROJECT_BYTES, "{bytes}");
+        assert_eq!(snapshot.source, entry);
+        // Pre-fix: "Project source exceeds 8388608 bytes" for a save of the
+        // same size, from a snapshot that was already over.
+        let saved = format!("{}z", &entry[1..]);
+        session.update(snapshot.version + 1, "main.zig", &saved).await.expect("same-size save");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod file_conflict_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn creates_and_renames_never_land_on_another_file() {
+        let root = std::env::temp_dir().join(format!("atomis-conflict-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(src.join("lib")).await.unwrap();
+        for (path, source) in [("main.zig", "main"), ("lib/a.zig", "a"), ("util.zig", "util")] {
+            tokio::fs::write(src.join(path), source).await.unwrap();
+        }
+        // Not a source (binary), so never in the store: still a file.
+        tokio::fs::write(src.join("blob.bin"), [0xff, 0x00]).await.unwrap();
+        let session = super::big_workspace_tests::workspace_session(
+            &root,
+            &[("main.zig", "main"), ("lib/a.zig", "a"), ("util.zig", "util")],
+        );
+        let mut version = 1;
+        let mut next = || {
+            version += 1;
+            version
+        };
+
+        // A folder of the project, and a path through a file: pre-fix the
+        // write failed with EISDIR / ENOTDIR only after the client applied it.
+        let error = session.create_file(next(), "lib", "").await.unwrap_err();
+        assert!(error.contains("is a folder"), "{error}");
+        let error = session.create_file(next(), "main.zig/x.zig", "").await.unwrap_err();
+        assert!(error.contains("is a file"), "{error}");
+        // A case variant is the same file on macOS: refused everywhere, so a
+        // project behaves the same on every machine.
+        let error = session.create_file(next(), "MAIN.zig", "").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        let error = session.rename_file(next(), "util.zig", "Main.zig").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(src.join("main.zig")).unwrap(), "main");
+        // Whatever is on disk outside the store is not overwritten either.
+        let error = session.create_file(next(), "blob.bin", "text").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        let error = session.rename_file(next(), "util.zig", "blob.bin").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(src.join("blob.bin")).unwrap(), [0xff, 0x00]);
+
+        // A file may change the case of its own name.
+        let snapshot = session.rename_file(next(), "util.zig", "Util.zig").await.expect("case-only rename");
+        assert!(snapshot.files.iter().any(|file| file.path == "Util.zig"));
+        assert_eq!(std::fs::read_to_string(src.join("Util.zig")).unwrap(), "util");
+        // And an ordinary create still works.
+        session.create_file(next(), "lib/b.zig", "b").await.expect("create");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }

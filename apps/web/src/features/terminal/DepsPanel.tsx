@@ -90,7 +90,10 @@ export function DepsPanel(props: DepsPanelProps): React.JSX.Element {
 				{props.dependencies.map((dependency) => (
 					<div className="deps-row" key={dependency.name}>
 						<span className="deps-name">{dependency.name}</span>
-						<span className="deps-version">{dependency.version}</span>
+						<span className="deps-version">
+							{dependency.version}
+							{dependency.indirect && <span className="deps-indirect" title="Not imported by the code yet, or needed only by another module"> indirect</span>}
+						</span>
 						<button
 							aria-label={`Remove ${dependency.name}`}
 							disabled={busy}

@@ -378,10 +378,12 @@ pub async fn execute_program(
     );
     let plain_events = events.clone();
     // Shared by the stream callbacks and the quiet one, which releases what
-    // both hold back while an interactive program waits for input.
+    // both hold back once the program stops writing: a prompt waiting for
+    // input, but just as much `print("computing…")` before a long sleep, or
+    // a server's last startup line. Only interactive runs had it, and every
+    // other run showed its latest line late — or, for a server, never.
     let stdout_parser = std::sync::Mutex::new(stdout_parser);
     let stderr_parser = std::sync::Mutex::new(stderr_parser);
-    let interactive = matches!(config.stdin, supervisor::Stdin::Live(_));
     let (result, probe_error) = {
         let probe_reader = probe_reader(&mut forwarder, events);
         let stdout_ref = &stdout_parser;
@@ -414,12 +416,10 @@ pub async fn execute_program(
                     stderr: Some(Box::new(move |chunk: &str| lock_parser(stderr_ref).push(chunk))),
                     probe: Some(Box::new(move |chunk: &[u8]| lock_reader(reader_ref).push(chunk))),
                     probe_capped: Some(Box::new(move || lock_reader(reader_ref).truncate())),
-                    quiet: interactive.then(|| -> supervisor::QuietSink<'_> {
-                        Box::new(move || {
-                            lock_parser(stdout_ref).release();
-                            lock_parser(stderr_ref).release();
-                        })
-                    }),
+                    quiet: Some(Box::new(move || {
+                        lock_parser(stdout_ref).release();
+                        lock_parser(stderr_ref).release();
+                    })),
                 },
             },
             config.stdin,
@@ -527,6 +527,346 @@ pub fn aborted_message(per_test: &str, whole_run: &str) -> Option<String> {
         return None;
     }
     Some(tail_chars(whole_run, 1200))
+}
+
+/// The files of the project, as a crash report or compiler names them:
+/// under the session root (absolute, possibly as a `file://` URL) or
+/// relative to it, in `generated/` (the instrumented copy) or `src/`.
+/// Anything else — the toolchain's own `…/go/src/runtime/sema.go`, rustc's
+/// `library/alloc/src/raw_vec/mod.rs`, a header in `/usr/include` — is not
+/// the project, however much of its path looks like it.
+pub struct ProjectPaths<'a> {
+    /// The root as given and as the filesystem resolves it (node reports
+    /// real paths).
+    roots: Vec<String>,
+    files: &'a [crate::protocol::ProjectFile],
+}
+
+impl<'a> ProjectPaths<'a> {
+    pub fn new(root: &std::path::Path, files: &'a [crate::protocol::ProjectFile]) -> Self {
+        let mut roots = vec![root.to_string_lossy().trim_end_matches('/').to_string()];
+        if let Ok(real) = std::fs::canonicalize(root) {
+            let real = real.to_string_lossy().trim_end_matches('/').to_string();
+            if !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
+        ProjectPaths { roots, files }
+    }
+
+    /// `src/<path>` of the project file `path` names, if it names one.
+    pub fn file(&self, path: &str) -> Option<String> {
+        let normalized = path.replace('\\', "/");
+        // A file URL spells `José` and `My Projects` percent-encoded.
+        let decoded = normalized.strip_prefix("file://").map(|url| percent_decode(url).unwrap_or_else(|| url.to_string()));
+        let normalized = decoded.as_deref().unwrap_or(&normalized);
+        let relative = if normalized.starts_with('/') {
+            self.roots
+                .iter()
+                .find_map(|root| normalized.strip_prefix(root.as_str())?.strip_prefix('/'))?
+        } else {
+            normalized.strip_prefix("./").unwrap_or(normalized)
+        };
+        let rest = relative
+            .strip_prefix("generated/")
+            .or_else(|| relative.strip_prefix("src/"))?;
+        self.files.iter().any(|file| file.path == rest).then(|| format!("src/{rest}"))
+    }
+}
+
+/// `%XX` escapes decoded; `None` when they do not make UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// A path as node's `pathToFileURL` writes it.
+fn percent_encode(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() && !b"\"#<>?`{}%\\^|[]".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Where a crash report points into the project: the earliest place in
+/// `text` that spells one of the project's files (one of `extensions`, a
+/// regex-free `|` list such as `"ts|js"`) under the session root — plain,
+/// or as a percent-encoded file URL — or relative as `generated/…` /
+/// `src/…`, followed by `:line[:column]`. The first match anywhere used to
+/// win, and a Go deadlock's first frame is in the runtime; reading only up
+/// to whitespace lost every location under a root like `My Projects`.
+pub fn crash_location(
+    text: &str,
+    root: &std::path::Path,
+    files: &[crate::protocol::ProjectFile],
+    extensions: &str,
+) -> Option<(String, u32, Option<u32>)> {
+    let project = ProjectPaths::new(root, files);
+    let extensions: Vec<&str> = extensions.split('|').collect();
+    let mut best: Option<(usize, usize, String, u32, Option<u32>)> = None;
+    for file in files {
+        let has_extension = file
+            .path
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extensions.contains(&extension));
+        if !has_extension {
+            continue;
+        }
+        let mut spellings: Vec<String> = Vec::new();
+        for directory in ["generated", "src"] {
+            for root in &project.roots {
+                spellings.push(format!("{root}/{directory}/{}", file.path));
+                spellings.push(percent_encode(&format!("{root}/{directory}/{}", file.path)));
+            }
+            spellings.push(format!("{directory}/{}", file.path));
+            spellings.push(format!("./{directory}/{}", file.path));
+        }
+        for spelling in &spellings {
+            for (position, _) in text.match_indices(spelling.as_str()) {
+                let before = &text[..position];
+                // Not the tail of some other path (`/other/src/main.go`).
+                let starts_a_path = before.ends_with("file://")
+                    || before.chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || "/._-~%".contains(c)));
+                if !starts_a_path {
+                    continue;
+                }
+                let Some((line, column)) = line_and_column(&text[position + spelling.len()..]) else {
+                    continue;
+                };
+                let better = best.as_ref().is_none_or(|(at, length, ..)| {
+                    position < *at || (position == *at && spelling.len() > *length)
+                });
+                if better {
+                    best = Some((position, spelling.len(), format!("src/{}", file.path), line, column));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, path, line, column)| (path, line, column))
+}
+
+/// `:line[:column]` at the start of `rest`.
+fn line_and_column(rest: &str) -> Option<(u32, Option<u32>)> {
+    let digits = |text: &str| -> Option<(u32, usize)> {
+        let length = text.bytes().take_while(u8::is_ascii_digit).count();
+        Some((text[..length].parse().ok()?, length))
+    };
+    let after = rest.strip_prefix(':')?;
+    let (line, length) = digits(after)?;
+    let column = after[length..].strip_prefix(':').and_then(digits).map(|(column, _)| column);
+    Some((line, column))
+}
+
+/// How a compiler counts columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnUnit {
+    /// UTF-8 bytes: go, clang, zig.
+    Bytes,
+    /// Unicode scalar values: rustc.
+    CodePoints,
+}
+
+/// Which characters of `generated` are the characters of `source`, for a
+/// line the instrumenter only inserted into: `map[g]` is the index in
+/// `source` of the first source character at or after generated index `g`.
+///
+/// The longest common subsequence, and among those the one in the fewest
+/// runs: a plain LCS is free to take the `f` of `fmt` from a probe id
+/// spliced in before it (`"28df…"`), which moves a column by one. The
+/// user's text stays in whole pieces and the insertions fall between them.
+/// `None` when the line is too long to align cheaply.
+fn align_inserted(generated: &[char], source: &[char]) -> Option<Vec<usize>> {
+    let (g_len, s_len) = (generated.len(), source.len());
+    let width = s_len + 1;
+    if (g_len + 1).saturating_mul(width) > 1_000_000 {
+        return None;
+    }
+    // A match is worth more than any number of runs can cost.
+    let match_value = s_len as i64 + 2;
+    // best[c][g * width + s]: the best score of generated[g..] against
+    // source[s..], `c` = 1 when the pair just before was matched (so a
+    // match here continues its run rather than starting one).
+    let mut best = [vec![0i64; (g_len + 1) * width], vec![0i64; (g_len + 1) * width]];
+    let at = |g: usize, s: usize| g * width + s;
+    for g in (0..g_len).rev() {
+        for s in (0..s_len).rev() {
+            let skip = best[0][at(g + 1, s)].max(best[0][at(g, s + 1)]);
+            for continuing in 0..2 {
+                let take = (generated[g] == source[s]).then(|| {
+                    match_value - if continuing == 1 { 0 } else { 1 } + best[1][at(g + 1, s + 1)]
+                });
+                best[continuing][at(g, s)] = take.map_or(skip, |take| take.max(skip));
+            }
+        }
+    }
+    let mut map = vec![s_len; g_len + 1];
+    let (mut g, mut s, mut continuing) = (0, 0, 0);
+    while g < g_len && s < s_len {
+        let here = best[continuing][at(g, s)];
+        let take = (generated[g] == source[s])
+            .then(|| match_value - if continuing == 1 { 0 } else { 1 } + best[1][at(g + 1, s + 1)]);
+        if take == Some(here) {
+            map[g] = s;
+            g += 1;
+            s += 1;
+            continuing = 1;
+        } else if best[0][at(g + 1, s)] == here {
+            map[g] = s;
+            g += 1;
+            continuing = 0;
+        } else {
+            s += 1;
+            continuing = 0;
+        }
+    }
+    Some(map)
+}
+
+/// [`align_inserted`], affordable for any line: one too long to align whole
+/// is aligned on what differs, between the text both lines start and end
+/// with. Clamping the generated column instead put a squiggle after a long
+/// line's probe insertion well past its identifier.
+fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
+    if let Some(map) = align_inserted(generated, source) {
+        return map;
+    }
+    let (g_len, s_len) = (generated.len(), source.len());
+    let prefix = generated.iter().zip(source).take_while(|(g, s)| g == s).count();
+    let suffix = generated[prefix..]
+        .iter()
+        .rev()
+        .zip(source[prefix..].iter().rev())
+        .take_while(|(g, s)| g == s)
+        .count();
+    let middle = align_inserted(&generated[prefix..g_len - suffix], &source[prefix..s_len - suffix]);
+    (0..=g_len)
+        .map(|g| {
+            if g < prefix {
+                g
+            } else if g >= g_len - suffix {
+                s_len - (g_len - g)
+            } else {
+                prefix + middle.as_ref().map_or(0, |map| map[g - prefix])
+            }
+        })
+        .collect()
+}
+
+/// The instrumented copy of a project file, read only to line its columns
+/// up with the source. Program code (a test run) can write the workspace,
+/// so the read stays under the root, follows no link, refuses anything but
+/// a regular file without blocking on it, and stops at a source's size.
+fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let path = root.join("generated").join(rest);
+    crate::exec::beneath::check(root, &path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(LIMIT).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Rewrites compiler columns into the editor's, so a squiggle lands on its
+/// token and dedupes against the language server's own entry: Monaco and
+/// the language servers count UTF-16 code units of the line the user
+/// wrote, while go, clang and zig count bytes — `"año 日本", x` put `x` five
+/// columns off — and count them in the instrumented copy, where probe
+/// calls spliced into the line pushed a column 31 to 124.
+///
+/// `generated`: whether the compiler read `generated/` (else the user's
+/// `src/` itself, as the C family's test build does).
+pub fn editor_columns(
+    diagnostics: &mut [AppDiagnostic],
+    root: &std::path::Path,
+    files: &[crate::protocol::ProjectFile],
+    unit: ColumnUnit,
+    generated: bool,
+) {
+    let mut compiled_sources: HashMap<String, Option<String>> = HashMap::new();
+    for diagnostic in diagnostics.iter_mut() {
+        let Some(rest) = diagnostic.path.as_deref().and_then(|path| path.strip_prefix("src/")) else {
+            continue;
+        };
+        let Some(file) = files.iter().find(|file| file.path == rest) else {
+            continue;
+        };
+        let compiled = if generated {
+            compiled_sources
+                .entry(rest.to_string())
+                .or_insert_with(|| read_generated_copy(root, rest))
+                .as_deref()
+        } else {
+            None
+        };
+        let convert = |line: u32, column: u32| -> u32 {
+            let Some(index) = (line as usize).checked_sub(1) else { return column };
+            let Some(source_line) = file.source.split('\n').nth(index) else { return column };
+            let source_line = source_line.trim_end_matches('\r');
+            let compiled_line = compiled
+                .and_then(|text| text.split('\n').nth(index))
+                .map_or(source_line, |line| line.trim_end_matches('\r'));
+            let compiled_chars: Vec<char> = compiled_line.chars().collect();
+            // The column as a character index in the compiled line, and
+            // how far past its end it points (an `expected ';'` at the end).
+            let wanted = column.saturating_sub(1) as usize;
+            let (index, past_end) = match unit {
+                ColumnUnit::CodePoints => (wanted.min(compiled_chars.len()), wanted.saturating_sub(compiled_chars.len())),
+                ColumnUnit::Bytes => {
+                    let mut bytes = 0;
+                    let mut chars = 0;
+                    while chars < compiled_chars.len() && bytes + compiled_chars[chars].len_utf8() <= wanted {
+                        bytes += compiled_chars[chars].len_utf8();
+                        chars += 1;
+                    }
+                    let inside = chars < compiled_chars.len();
+                    (chars, if inside { 0 } else { wanted - bytes })
+                }
+            };
+            let source_chars: Vec<char> = source_line.chars().collect();
+            let source_index = if compiled_line == source_line {
+                index
+            } else {
+                align_line(&compiled_chars, &source_chars)[index]
+            };
+            let utf16: usize = source_chars[..source_index.min(source_chars.len())]
+                .iter()
+                .map(|c| c.len_utf16())
+                .sum();
+            (utf16 + past_end + 1) as u32
+        };
+        let line = diagnostic.line;
+        diagnostic.column = convert(line, diagnostic.column);
+        if let Some(end_column) = diagnostic.end_column {
+            diagnostic.end_column = Some(convert(diagnostic.end_line.unwrap_or(line), end_column));
+        }
+    }
 }
 
 pub fn dedupe_diagnostics(diagnostics: Vec<AppDiagnostic>) -> Vec<AppDiagnostic> {
@@ -800,5 +1140,274 @@ mod probe_cap_tests {
         assert_eq!(ran.last["y"], ("39998".to_string(), 20_000));
         assert!(ran.probes < 1_000, "{} records", ran.probes);
         assert!(ran.notices.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod quiet_release_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `print("computing…")` before a long computation, or a server's last
+    /// startup line: the most recent line is held for a marker that may
+    /// follow, and only an interactive run used to let it go when the
+    /// program fell silent. It must show while the program still runs.
+    #[tokio::test]
+    async fn the_last_line_shows_while_a_non_interactive_program_still_runs() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let watcher = tokio::spawn(async move {
+            while let Some(event) = received.recv().await {
+                if let RunnerEvent::Output { chunk, .. } = event {
+                    if chunk.contains("computing") {
+                        return Some(started.elapsed());
+                    }
+                }
+            }
+            None
+        });
+        let outcome = execute_program(
+            &[],
+            &HashMap::new(),
+            &cancel,
+            &events,
+            ExecuteConfig {
+                command: "/bin/sh".to_string(),
+                sandbox: None,
+                args: vec!["-c".into(), "echo computing...; sleep 1".into()],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                timeout_ms: 10_000,
+                parse_stdout_markers: true,
+                stdin: supervisor::Stdin::Null,
+            },
+        )
+        .await;
+        let finished = started.elapsed();
+        drop(events);
+        assert_eq!(outcome.result.exit_code, Some(0));
+        let shown = watcher.await.expect("watcher").expect("the line must be shown at all");
+        assert!(
+            finished.saturating_sub(shown) >= Duration::from_millis(500),
+            "shown at {shown:?}, the program ended at {finished:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod crash_location_tests {
+    use super::*;
+    use crate::protocol::ProjectFile;
+    use std::path::Path;
+
+    fn files(paths: &[&str]) -> Vec<ProjectFile> {
+        paths
+            .iter()
+            .map(|path| ProjectFile { path: path.to_string(), uri: String::new(), source: String::new() })
+            .collect()
+    }
+
+    const ROOT: &str = "/data/sessions/abc";
+
+    #[test]
+    fn a_go_deadlock_points_at_the_user_frame_not_the_runtime() {
+        let stderr = "fatal error: all goroutines are asleep - deadlock!\n\n\
+            goroutine 1 [semacquire]:\nsync.runtime_Semacquire(0xc000012345?)\n\
+            \t/usr/lib/go/src/runtime/sema.go:114 +0x45\nsync.(*WaitGroup).Wait(0xc0000)\n\
+            \t/usr/lib/go/src/sync/waitgroup.go:118 +0x48\nmain.main()\n\
+            \t/data/sessions/abc/generated/main.go:12 +0x9d\nexit status 2\n";
+        assert_eq!(
+            crash_location(stderr, Path::new(ROOT), &files(&["main.go"]), "go"),
+            Some(("src/main.go".to_string(), 12, None))
+        );
+        let rand = "panic: invalid argument to Intn\n\ngoroutine 1 [running]:\nmath/rand.(*Rand).Intn(...)\n\
+            \t/usr/lib/go/src/math/rand/rand.go:180\nmain.main()\n\t/data/sessions/abc/generated/util/pick.go:7 +0x1d\n";
+        assert_eq!(
+            crash_location(rand, Path::new(ROOT), &files(&["main.go", "util/pick.go"]), "go"),
+            Some(("src/util/pick.go".to_string(), 7, None))
+        );
+    }
+
+    #[test]
+    fn a_std_panic_in_rust_is_not_a_project_file() {
+        let stderr = "thread 'main' panicked at library/alloc/src/raw_vec/mod.rs:28:5:\ncapacity overflow\n";
+        assert_eq!(crash_location(stderr, Path::new(ROOT), &files(&["main.rs"]), "rs"), None);
+        let own = "thread 'main' panicked at generated/main.rs:3:5:\nboom\n";
+        assert_eq!(
+            crash_location(own, Path::new(ROOT), &files(&["main.rs"]), "rs"),
+            Some(("src/main.rs".to_string(), 3, Some(5)))
+        );
+    }
+
+    #[test]
+    fn node_and_c_report_absolute_paths_under_the_root() {
+        let node = "file:///data/sessions/abc/generated/main.ts:4\n    throw new Error('x');\n\
+            Error: x\n    at f (file:///data/sessions/abc/generated/lib/a.ts:4:11)\n";
+        assert_eq!(
+            crash_location(node, Path::new(ROOT), &files(&["main.ts", "lib/a.ts"]), "ts|js|mjs|cjs"),
+            Some(("src/main.ts".to_string(), 4, None))
+        );
+        let c = "atomis-session: /data/sessions/abc/generated/main.c:5: main: Assertion `x' failed.\n";
+        assert_eq!(
+            crash_location(c, Path::new(ROOT), &files(&["main.c"]), "c|cpp|cc|h|hpp"),
+            Some(("src/main.c".to_string(), 5, None))
+        );
+        // Not the project: another tree that merely has a `src/`.
+        let other = "/usr/src/debug/glibc/assert.c:101: oops\n";
+        assert_eq!(crash_location(other, Path::new(ROOT), &files(&["assert.c"]), "c"), None);
+    }
+
+    #[test]
+    fn roots_and_files_with_spaces_or_accents_still_locate() {
+        let root = Path::new("/home/José/My Projects/abc");
+        let go = "panic: boom\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/José/My Projects/abc/generated/main.go:9 +0x1d\n";
+        assert_eq!(
+            crash_location(go, root, &files(&["main.go"]), "go"),
+            Some(("src/main.go".to_string(), 9, None))
+        );
+        // node writes file URLs, percent-encoded.
+        let node = "Error: x\n    at f (file:///home/Jos%C3%A9/My%20Projects/abc/generated/my%20lib.ts:4:11)\n";
+        assert_eq!(
+            crash_location(node, root, &files(&["main.ts", "my lib.ts"]), "ts"),
+            Some(("src/my lib.ts".to_string(), 4, Some(11)))
+        );
+        let project = ProjectPaths::new(root, &[]);
+        let listed = files(&["main.ts"]);
+        let project_with = ProjectPaths { files: &listed, ..project };
+        assert_eq!(
+            project_with.file("file:///home/Jos%C3%A9/My%20Projects/abc/generated/main.ts").as_deref(),
+            Some("src/main.ts")
+        );
+        // A plain path keeps its `%`.
+        assert_eq!(project_with.file("/home/José/My Projects/abc/src/main.ts").as_deref(), Some("src/main.ts"));
+    }
+}
+
+#[cfg(test)]
+mod editor_column_tests {
+    use super::*;
+    use crate::protocol::ProjectFile;
+
+    fn diagnostic(line: u32, column: u32) -> AppDiagnostic {
+        AppDiagnostic {
+            message: String::new(),
+            path: Some("src/main.go".into()),
+            severity: Severity::Error,
+            line,
+            column,
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: None,
+        }
+    }
+
+    fn project(source: &str, generated: Option<&str>) -> (std::path::PathBuf, Vec<ProjectFile>) {
+        let root = std::env::temp_dir().join(format!("atomis-columns-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        if let Some(generated) = generated {
+            std::fs::write(root.join("generated/main.go"), generated).unwrap();
+        }
+        let files = vec![ProjectFile { path: "main.go".into(), uri: String::new(), source: source.into() }];
+        (root, files)
+    }
+
+    #[test]
+    fn byte_columns_become_utf16_columns() {
+        // go: `undefined: undefinedVar` at byte column 29; Monaco's is 24.
+        let source = "package main\n\nfunc main() {\n\tfmt.Println(\"año 日本\", undefinedVar)\n}\n";
+        let (root, files) = project(source, None);
+        let mut diagnostics = vec![diagnostic(4, 29)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, false);
+        assert_eq!(diagnostics[0].column, 24);
+        // rustc counts code points: only an astral character differs.
+        let mut astral = vec![diagnostic(4, 1)];
+        let (root2, files2) = project("a\nb\nc\nlet s = \"😀\"; nope\n", None);
+        astral[0].column = 14;
+        editor_columns(&mut astral, &root2, &files2, ColumnUnit::CodePoints, false);
+        assert_eq!(astral[0].column, 15);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn a_generated_copy_the_program_replaced_is_never_followed_or_waited_on() {
+        let source = "package main\n\nfunc main() {\n\tx := undefinedVar\n}\n";
+        let (root, files) = project(source, None);
+        let generated = root.join("generated");
+        std::fs::create_dir_all(&generated).unwrap();
+        // A FIFO in its place would block a plain read forever.
+        let fifo = std::ffi::CString::new(generated.join("main.go").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (root_for_thread, files_for_thread) = (root.clone(), files.clone());
+        std::thread::spawn(move || {
+            let mut diagnostics = vec![diagnostic(4, 7)];
+            editor_columns(&mut diagnostics, &root_for_thread, &files_for_thread, ColumnUnit::Bytes, true);
+            let _ = done_tx.send(diagnostics[0].column);
+        });
+        let column = done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("blocked on a FIFO");
+        assert_eq!(column, 7);
+        // A link out of the workspace is not followed.
+        std::fs::remove_file(generated.join("main.go")).unwrap();
+        let outside = std::env::temp_dir().join(format!("atomis-outside-{}.go", std::process::id()));
+        std::fs::write(&outside, "package main\n\nfunc main() {\n\tpadding_padding_padding; x := undefinedVar\n}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, generated.join("main.go")).unwrap();
+        assert!(read_generated_copy(&root, "main.go").is_none());
+        let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn columns_in_the_instrumented_copy_map_back_to_the_source() {
+        // Verbatim golive-instrument output, and go build's two errors on it
+        // (`./main.go:6:124`, `./main.go:7:29`: bytes of the generated line).
+        let source = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; fmt.Println(x); y := undefinedVar\n\tfmt.Println(\"año 日本\", undefinedVar)\n}\n";
+        let generated = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; __atomis_probe(\"28df883d9db99ba499b6f22d0f9ad28e\", 6, 2, \"x\", x); fmt.Println(x); __atomis_log(1, 1, 6, 10); y := undefinedVar; __atomis_probe(\"562a98d7dee6f517aa13570769714db9\", 6, 26, \"y\", y)\n\tfmt.Println(\"año 日本\", undefinedVar); __atomis_log(1, 1, 7, 2)\n}\n";
+        let (root, files) = project(source, Some(generated));
+        let mut diagnostics = vec![diagnostic(6, 124), diagnostic(7, 29)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!((diagnostics[0].column, diagnostics[1].column), (31, 24));
+        // `fmt` follows a probe whose id has an `f` in it: still `fmt`.
+        let generated_line = generated.split('\n').nth(5).unwrap();
+        let mut call = vec![diagnostic(6, generated_line.find("fmt.").unwrap() as u32 + 1)];
+        editor_columns(&mut call, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(call[0].column, source.split('\n').nth(5).unwrap().find("fmt.").unwrap() as u32 + 1);
+        // A column past the end of the line keeps its distance from it.
+        let end = generated.split('\n').nth(5).unwrap().len() as u32 + 1;
+        let mut at_end = vec![diagnostic(6, end)];
+        editor_columns(&mut at_end, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(at_end[0].column, source.split('\n').nth(5).unwrap().len() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_flush_put_at_the_top_of_main_shifts_no_line_or_column() {
+        // The instrumenter puts the flush right after main's brace, on the
+        // same line: an error after it on that line still lands on its
+        // source column, and the lines below keep their numbers.
+        let source = "package main\n\nfunc main() { x := nope; _ = x }\n\nfunc f() { y := alsoNope }\n";
+        let generated = "package main\n\nfunc main() { defer __atomis_flush(); x := nope; __atomis_probe(\"id\", 3, 15, \"x\", x); _ = x }\n\nfunc f() { y := alsoNope; __atomis_probe(\"id\", 5, 12, \"y\", y) }\n";
+        let (root, files) = project(source, Some(generated));
+        let at = |text: &str, line: usize, needle: &str| text.split('\n').nth(line).unwrap().find(needle).unwrap() as u32 + 1;
+        let mut diagnostics = vec![diagnostic(3, at(generated, 2, "nope")), diagnostic(5, at(generated, 4, "alsoNope"))];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, at(source, 2, "nope"));
+        assert_eq!(diagnostics[1].column, at(source, 4, "alsoNope"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_line_too_long_to_align_whole_still_maps_its_columns() {
+        let padding = "a".repeat(1200);
+        let source = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; fmt.Println(x, nope)\n}}\n");
+        let generated = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; __atomis_probe(\"id\", 3, 2, \"x\", x); fmt.Println(x, nope); __atomis_log(1, 1, 3, 20)\n}}\n");
+        let (root, files) = project(&source, Some(&generated));
+        let generated_line = generated.split('\n').nth(2).unwrap();
+        let mut diagnostics = vec![diagnostic(3, generated_line.find("nope").unwrap() as u32 + 1)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, source.split('\n').nth(2).unwrap().find("nope").unwrap() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

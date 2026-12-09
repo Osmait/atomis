@@ -255,4 +255,28 @@ func TestMainFlushesWhatProbesStillHold(t *testing.T) {
 	if strings.Contains(other.Generated, "__atomis_flush") {
 		t.Fatal("a main outside package main flushes")
 	}
+	// A main that has no probe keeps only the flush, and must pass through
+	// too: the flush alone marks a file as generated.
+	bare := Instrument("package main\n\nfunc main() {}\n", "file:///main.go", true, nil, 1)
+	if bare.Generated != "package main\n\nfunc main() { defer __atomis_flush();}\n" {
+		t.Fatalf("bare main:\n%s", bare.Generated)
+	}
+	if Instrument(bare.Generated, "file:///main.go", true, nil, 1).Generated != bare.Generated {
+		t.Fatal("a flushed main is flushed again")
+	}
+}
+
+func TestAMentionInACommentDoesNotTurnInstrumentationOff(t *testing.T) {
+	source := "package main\n\nimport \"fmt\"\n\n// prints go through __atomis_log and __atomis_probe(...)\nfunc main() {\n\tx := 1\n\tfmt.Println(x)\n}\n"
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	if !strings.Contains(result.Generated, "; __atomis_probe(") || len(result.Probes) != 1 {
+		t.Fatalf("expected instrumentation:\n%s", result.Generated)
+	}
+	if !strings.Contains(result.Generated, "fmt.Println(x); __atomis_log(1, 1, 8, 2)") {
+		t.Fatalf("expected a print marker:\n%s", result.Generated)
+	}
+	again := Instrument(result.Generated, "file:///main.go", true, nil, 1)
+	if again.Generated != result.Generated {
+		t.Fatal("instrumented output must pass through unchanged")
+	}
 }

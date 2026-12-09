@@ -32,3 +32,18 @@ test("the inline-values truncation notice is cleared when the next run starts", 
   act(()=>result.current.handleRuntimeEvent({type:"run.state",documentVersion:1,runId:"r",state:"instrumenting"}));
   expect(result.current.diagnostics.probes).toEqual([]);
 });
+
+test("a refused file operation's catalog applies whatever version the editor is at", () => {
+  const setProjectFiles=vi.fn();
+  const options={versionRef:{current:9},filesRef:{current:[]},setProjectFiles,
+    monacoRef:{current:undefined},entryRef:{current:"main.py"},pinnedLogLocationRef:{current:undefined},
+    logSourceDecorationsRef:{current:undefined},setStatus:vi.fn()};
+  const {result}=renderHook(()=>useRuntimeEvents(options));
+  const files=[{path:"main.py",uri:"file:///main.py",source:"server"}];
+  // Refused at version 3; the user has typed on to 9 since.
+  act(()=>result.current.handleRuntimeEvent({type:"document.refused",documentVersion:3,files}));
+  // A plain refusal (an edit's) carries nothing to apply.
+  act(()=>result.current.handleRuntimeEvent({type:"document.refused",documentVersion:4}));
+  expect(setProjectFiles).toHaveBeenCalledTimes(1);
+  expect(setProjectFiles).toHaveBeenCalledWith(files);
+});
