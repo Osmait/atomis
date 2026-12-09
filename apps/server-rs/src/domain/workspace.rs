@@ -86,7 +86,11 @@ pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, String> {
     if let Some(meta) = read_meta(dir).await {
         return Ok(meta);
     }
-    match tokio::fs::try_exists(dir).await {
+    // No directory, or a directory with no metadata at all (a delete that
+    // stopped halfway): gone, and the client may forget it. A metadata file
+    // that is there but cannot be read or parsed right now is retryable —
+    // answering "gone" would make the client drop a workspace that exists.
+    match tokio::fs::try_exists(dir.join(META_FILE)).await {
         Ok(false) => Err("Unknown workspace".into()),
         _ => Err("Workspace metadata unreadable".into()),
     }
@@ -287,13 +291,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_missing_directory_is_an_unknown_workspace() {
+    async fn only_a_missing_workspace_is_an_unknown_workspace() {
         let dir = std::env::temp_dir().join(format!("atomis-open-{}", crate::util::random_hex(8)));
         assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
 
-        // There, but its meta cannot be read: retryable, never "gone".
+        // A directory with no metadata at all is what a half-finished
+        // delete leaves: gone too.
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        assert_eq!(open_meta(&dir).await.unwrap_err(), "Workspace metadata unreadable");
+        assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
+        // Metadata there but unreadable: retryable, never "gone".
         tokio::fs::write(dir.join(META_FILE), b"{ torn").await.unwrap();
         assert_eq!(open_meta(&dir).await.unwrap_err(), "Workspace metadata unreadable");
 
