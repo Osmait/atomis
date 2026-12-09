@@ -428,7 +428,13 @@ impl Session {
         if !snapshot.files.iter().any(|f| f.path == path) {
             return Err(format!("File does not exist: {path}"));
         }
-        let _ = beneath::remove_file(&self.root, &self.source_root.join(path)).await;
+        // A file already gone counts as deleted; a removal refused (a
+        // directory swapped for a link out of the workspace) is not, and
+        // the snapshot must not say otherwise.
+        match beneath::remove_file(&self.root, &self.source_root.join(path)).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+            _ => {}
+        }
         let files: Vec<ProjectFile> = snapshot
             .files
             .iter()
@@ -737,6 +743,12 @@ impl SessionManager {
             // for good. Restore the scaffold entry instead.
             let entry = packs::pack(language).entry_file;
             if !sources.iter().any(|(path, _)| path == entry) {
+                // Only an entry that is really gone: one that is there but
+                // could not be read (its permissions) is the user's file,
+                // and the scaffold would be renamed over it.
+                if std::fs::symlink_metadata(source_root.join(entry)).is_ok() {
+                    return Err(format!("{entry} exists but cannot be read"));
+                }
                 let source = packs::pack(language).default_source.to_string();
                 beneath::write(&root, &source_root.join(entry), &source, None)
                     .await
