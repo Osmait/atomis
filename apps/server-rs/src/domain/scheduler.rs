@@ -40,13 +40,127 @@ static RUN_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyL
     ))
 });
 
+/// One run at a time per project directory, across every session in it.
+///
+/// Every session of a persistent workspace has the workspace as its root,
+/// and a run is not self-contained there: it clears `generated/` and
+/// rebuilds into `target/`, `.zig-cache`, `zig-out`, the C PCH and Go's
+/// `importcfg`. A scheduler only waits for its own superseded run, so two
+/// tabs on one workspace with Auto Run used to build at once, one run's
+/// reset deleting the sources the other had just instrumented.
+///
+/// A run holds its root from before its reset to the end of its program:
+/// an interpreted program reads `generated/` for as long as it runs (Node
+/// loads its entry after the runner reports Running, Python imports
+/// lazily), so no earlier point is safe to let go at. A server or an
+/// interactive program may run for an hour or wait on a person, so one of
+/// those yields the root to any run that waits for it — the newest run in
+/// a root wins, as it already does within one session — and its tab is
+/// told why it stopped.
+struct RootLock {
+    run: Arc<Mutex<()>>,
+    state: std::sync::Mutex<RootState>,
+}
+
+#[derive(Default)]
+struct RootState {
+    /// Runs waiting for the root.
+    waiting: usize,
+    /// Stops the run holding the root, when that one runs until stopped.
+    yield_holder: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl RootLock {
+    fn state(&self) -> std::sync::MutexGuard<'_, RootState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits for the root, asking a long-running holder to yield it.
+    /// `None` when `cancel` fires first — or had already fired: a run
+    /// stopped before its task first ran must not stop another tab's
+    /// server for a root it will never use.
+    async fn acquire(self: &Arc<Self>, cancel: &CancellationToken) -> Option<RootHold> {
+        struct Waiting<'a>(&'a RootLock);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.state().waiting -= 1;
+            }
+        }
+        let waiting = {
+            let mut state = self.state();
+            if cancel.is_cancelled() {
+                return None;
+            }
+            state.waiting += 1;
+            if let Some(yield_holder) = state.yield_holder.take() {
+                yield_holder();
+            }
+            Waiting(self)
+        };
+        let guard = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            guard = Arc::clone(&self.run).lock_owned() => guard,
+        };
+        drop(waiting);
+        Some(RootHold { lock: Arc::clone(self), _guard: guard })
+    }
+}
+
+struct RootHold {
+    lock: Arc<RootLock>,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RootHold {
+    /// For a run that lasts until stopped: `stop` ends it as soon as
+    /// another run waits for the root — at once, if one already does.
+    fn yield_when_wanted(&self, stop: Box<dyn Fn() + Send + Sync>) {
+        let mut state = self.lock.state();
+        if state.waiting > 0 {
+            drop(state);
+            stop();
+        } else {
+            state.yield_holder = Some(stop);
+        }
+    }
+}
+
+impl Drop for RootHold {
+    fn drop(&mut self) {
+        self.lock.state().yield_holder = None;
+    }
+}
+
+/// Weak, so an entry lives only while a run holds or waits for it: the
+/// unique root of every scratch session would otherwise stay here forever.
+static ROOT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<RootLock>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn root_lock(root: &std::path::Path) -> Arc<RootLock> {
+    let mut locks = ROOT_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(lock) = locks.get(root).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(RootLock {
+        run: Arc::new(Mutex::new(())),
+        state: std::sync::Mutex::new(RootState::default()),
+    });
+    locks.insert(root.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// What actually executes a run. Injected so the scheduler's gating —
 /// supersession, cancellation, panic recovery — is testable without a
 /// toolchain on the machine.
-type RunnerFuture = std::pin::Pin<
+pub(crate) type RunnerFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<runtime::RunnerOutcome>> + Send>,
 >;
-type Runner = Arc<
+pub(crate) type Runner = Arc<
     dyn Fn(
             Language,
             Arc<Session>,
@@ -129,7 +243,7 @@ impl RunScheduler {
         )
     }
 
-    fn with_runner(session: Arc<Session>, outbox: Outbox, runner: Runner) -> Arc<Self> {
+    pub(crate) fn with_runner(session: Arc<Session>, outbox: Outbox, runner: Runner) -> Arc<Self> {
         let language = session.language;
         Arc::new(RunScheduler {
             stops: std::sync::atomic::AtomicU64::new(0),
@@ -321,7 +435,9 @@ impl RunScheduler {
         // — its processes dying, its runner short of its next check — and it
         // shares generated/ with this one: started alongside it, this run had
         // its freshly written sources deleted by the old run's reset.
-        let previous = self.inner.lock().await.finished.take();
+        // Cloned, not taken: a close() meanwhile must still find the run
+        // it has to wait for.
+        let previous = self.inner.lock().await.finished.clone();
         if let Some(previous) = previous {
             if tokio::time::timeout(SUPERSEDED_GRACE, previous.cancelled())
                 .await
@@ -372,6 +488,9 @@ impl RunScheduler {
         let session = Arc::clone(&self.session);
         let mut settings = session.settings.lock().await.clone();
         settings.interactive = interactive;
+        // A server runs until stopped and an interactive program waits on a
+        // person: either yields its root to a run that wants it.
+        let long_running = interactive || settings.serve;
         if settings.serve {
             self.watch_idle_server(run_id.clone(), version, token.clone(), finished.clone());
         }
@@ -422,9 +541,14 @@ impl RunScheduler {
             // stays inside the measured run; a run superseded while queued
             // leaves the queue without ever starting.
             let queued = crate::metrics::METRICS.run_queued();
+            // The root first: a run waiting for another session's build
+            // must not sit on one of the global slots meanwhile. Either
+            // wait ends at Stop or a superseding edit.
+            let root = root_lock(&session.root);
             let slot = async {
+                let root = root.acquire(&token).await?;
                 tokio::select! {
-                    slot = RUN_SLOTS.acquire() => slot.ok(),
+                    slot = RUN_SLOTS.acquire() => slot.ok().map(|slot| (root, slot)),
                     () = token.cancelled() => None,
                 }
             }
@@ -433,8 +557,21 @@ impl RunScheduler {
             drop(queued);
             let in_flight = slot.as_ref().map(|_| crate::metrics::METRICS.run_started());
             let outcome = match slot {
-                Some(_slot) => {
-                    (scheduler.runner)(
+                Some((root, _slot)) => {
+                    if long_running {
+                        let scheduler = Arc::downgrade(&scheduler);
+                        let run_id = run_id.clone();
+                        root.yield_when_wanted(Box::new(move || {
+                            let scheduler = scheduler.clone();
+                            let run_id = run_id.clone();
+                            tokio::spawn(async move {
+                                if let Some(scheduler) = scheduler.upgrade() {
+                                    scheduler.yield_root(&run_id, version).await;
+                                }
+                            });
+                        }));
+                    }
+                    let outcome = (scheduler.runner)(
                         target,
                         Arc::clone(&session),
                         snapshot.clone(),
@@ -443,7 +580,9 @@ impl RunScheduler {
                         events_tx.clone(),
                     )
                     .instrument(tracing::info_span!("runner"))
-                    .await
+                    .await;
+                    drop(root);
+                    outcome
                 }
                 None => None,
             };
@@ -524,6 +663,33 @@ impl RunScheduler {
         });
     }
 
+    /// Stops a long-running run because another run in its root wants the
+    /// root, and tells its tab why: nothing else would, since a cancelled
+    /// run says nothing when it ends.
+    async fn yield_root(&self, run_id: &str, version: u64) {
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.active_run.as_deref() != Some(run_id) {
+                return;
+            }
+            if let Some(token) = inner.cancel.take() {
+                token.cancel();
+            }
+            inner.active_run = None;
+            inner.live_input = None;
+        }
+        self.send(ServerEvent::RunStateEvent {
+            document_version: version,
+            run_id: None,
+            state: RunState::Cancelled,
+        });
+        self.send(ServerEvent::ServerError {
+            recoverable: true,
+            message: "Stopped: another tab on this workspace started a run — Run starts it again".to_string(),
+            details: None,
+        });
+    }
+
     async fn cancel_internal(&self) {
         let mut inner = self.inner.lock().await;
         Self::cancel_locked(&mut inner);
@@ -544,9 +710,19 @@ impl RunScheduler {
         self.stop().await;
     }
 
+    /// Stops everything and waits for the last run to wind down, so the
+    /// next connection to the session never starts beside it — a server
+    /// slow to take its SIGTERM would still hold the port its replacement
+    /// binds. Bounded like the wait for a superseded run.
     pub async fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         self.stop().await;
+        let finished = self.inner.lock().await.finished.clone();
+        if let Some(finished) = finished {
+            if tokio::time::timeout(SUPERSEDED_GRACE, finished.cancelled()).await.is_err() {
+                tracing::warn!("a run outlived its socket's grace; closing anyway");
+            }
+        }
     }
 
     /// A new Stop generation, bumped under the lock a debounced run leaves
@@ -656,14 +832,23 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A root of its own: runs in one root wait for each other, and tests
+    /// sharing one would wait on each other's runners.
     fn test_session(settings: SessionSettings) -> Arc<Session> {
-        test_session_in(settings, std::path::PathBuf::from("/tmp/atomis-sched-test"))
+        test_session_in(
+            settings,
+            std::env::temp_dir().join(format!("atomis-sched-test-{}", crate::util::random_hex(8))),
+        )
     }
 
     pub(crate) fn test_session_in(settings: SessionSettings, root: std::path::PathBuf) -> Arc<Session> {
+        test_session_for(Language::Zig, settings, root)
+    }
+
+    pub(crate) fn test_session_for(language: Language, settings: SessionSettings, root: std::path::PathBuf) -> Arc<Session> {
         let mut support = HashMap::new();
         support.insert(
-            Language::Zig,
+            language,
             LanguageSupport {
                 present: true,
                 run: true,
@@ -673,7 +858,7 @@ pub(crate) mod tests {
         Arc::new(Session {
             id: "test-session".into(),
             token: "t".into(),
-            language: Language::Zig,
+            language,
             entry_path: "main.zig".into(),
             root: root.clone(),
             source_root: root.join("src"),
@@ -693,6 +878,7 @@ pub(crate) mod tests {
             probes: Mutex::new(Vec::new()),
             support,
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
+            runtime_seat: crate::domain::session::RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: 0,
@@ -1018,6 +1204,214 @@ pub(crate) mod tests {
         scheduler.run(1, Some(Language::Zig)).await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing starts once closed");
+    }
+
+    fn shared_root() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("atomis-shared-root-{}", crate::util::random_hex(8)))
+    }
+
+    /// Runs `hold` until cancelled, logging when it starts and ends; with
+    /// `server`, it reports its program running first, as a runner does.
+    fn holding_runner(log: Arc<std::sync::Mutex<Vec<String>>>, name: &'static str, server: bool) -> Runner {
+        Arc::new(move |_, _, _, _, cancel: CancellationToken, events: UnboundedSender<RunnerEvent>| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("{name} started"));
+                if server {
+                    let _ = events.send(RunnerEvent::State(RunState::Running));
+                }
+                cancel.cancelled().await;
+                log.lock().unwrap().push(format!("{name} ended"));
+                None
+            }) as RunnerFuture
+        })
+    }
+
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !condition() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Two tabs on one workspace: each session has its own scheduler, so
+    /// only the root can keep one run's reset of generated/ from deleting
+    /// what the other has just instrumented.
+    #[tokio::test]
+    async fn sessions_sharing_a_root_never_run_at_once() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root.clone()),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "first", false),
+        );
+        let second = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx,
+            holding_runner(Arc::clone(&log), "second", false),
+        );
+        first.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        second.run(1, Some(Language::Zig)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(*log.lock().unwrap(), ["first started"], "the second waits for the root");
+
+        first.cancel().await;
+        until("the second run starts", || log.lock().unwrap().len() == 3).await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended", "second started"]);
+        second.cancel().await;
+    }
+
+    /// Stop must not wait out another session's run, and a run stopped while
+    /// it waited never starts after it.
+    #[tokio::test]
+    async fn a_run_waiting_for_the_root_stops_at_once() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root.clone()),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "first", false),
+        );
+        let second = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx,
+            holding_runner(Arc::clone(&log), "second", false),
+        );
+        first.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        second.run(1, Some(Language::Zig)).await;
+        let waiting = second.inner.lock().await.finished.clone().unwrap();
+        second.cancel().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting.cancelled())
+            .await
+            .expect("the waiting run ends while the root is still taken");
+
+        first.cancel().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended"]);
+    }
+
+    /// A server's program reads the root for as long as it runs (Node loads
+    /// its entry after Running is reported), so it holds the root to the
+    /// end — and, since that may be an hour, yields it to a run in another
+    /// session that wants it, telling its own tab why it stopped. A session
+    /// with a root of its own neither waits nor stops anything.
+    #[tokio::test]
+    async fn a_server_holds_its_root_until_another_run_wants_it() {
+        let root = shared_root();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = RunScheduler::with_runner(
+            test_session_in(SessionSettings { serve: true, ..SessionSettings::default() }, root.clone()),
+            server_tx,
+            holding_runner(Arc::clone(&log), "server", true),
+        );
+        let neighbour = RunScheduler::with_runner(
+            test_session_in(SessionSettings::default(), root),
+            tx.clone(),
+            holding_runner(Arc::clone(&log), "neighbour", false),
+        );
+        let scratch = RunScheduler::with_runner(
+            test_session(SessionSettings::default()),
+            tx,
+            holding_runner(Arc::clone(&log), "scratch", false),
+        );
+        server.run(1, Some(Language::Zig)).await;
+        until("the server starts", || log.lock().unwrap().len() == 1).await;
+        scratch.run(1, Some(Language::Zig)).await;
+        until("the scratch run starts beside it", || log.lock().unwrap().len() == 2).await;
+        while server_rx.try_recv().is_ok() {}
+
+        neighbour.run(1, Some(Language::Zig)).await;
+        until("the neighbour runs", || log.lock().unwrap().len() == 4).await;
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["server started", "scratch started", "server ended", "neighbour started"],
+            "the neighbour never runs beside the server"
+        );
+        let (mut cancelled, mut told) = (false, false);
+        while let Ok(event) = server_rx.try_recv() {
+            match event {
+                ServerEvent::RunStateEvent { state: RunState::Cancelled, .. } => cancelled = true,
+                ServerEvent::ServerError { message, .. } => told = message.contains("another tab"),
+                _ => {}
+            }
+        }
+        assert!(cancelled && told, "the server's tab hears that it stopped, and why");
+        for scheduler in [&neighbour, &scratch] {
+            scheduler.cancel().await;
+        }
+    }
+
+    /// A run stopped before its task first polled never needs the root, so
+    /// it must not stop the server holding it.
+    #[tokio::test]
+    async fn a_run_already_cancelled_does_not_stop_the_server_holding_the_root() {
+        let root = root_lock(&shared_root());
+        let server = root.acquire(&CancellationToken::new()).await.expect("a free root");
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        server.yield_when_wanted(Box::new(move || flag.store(true, Ordering::SeqCst)));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(root.acquire(&cancelled).await.is_none());
+        assert!(!stopped.load(Ordering::SeqCst), "the server keeps running");
+
+        // A live request still has it yield.
+        let live = CancellationToken::new();
+        let waiter = {
+            let root = Arc::clone(&root);
+            tokio::spawn(async move { root.acquire(&live).await.is_some() })
+        };
+        until("the server is asked to stop", || stopped.load(Ordering::SeqCst)).await;
+        drop(server);
+        assert!(waiter.await.unwrap());
+    }
+
+    /// close() while a debounced run waits for the run it superseded: the
+    /// superseded run is still going, and close must wait for it, or the
+    /// session goes to the next connection with it still running.
+    #[tokio::test]
+    async fn close_waits_for_a_run_superseded_by_a_waiting_start() {
+        let settings = SessionSettings {
+            debounce_ms: 30,
+            ..SessionSettings::default()
+        };
+        let session = test_session(settings);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner: Runner = {
+            let log = Arc::clone(&log);
+            Arc::new(move |_, _, _, _, cancel: CancellationToken, _| {
+                let log = Arc::clone(&log);
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        log.lock().unwrap().push("first started");
+                        cancel.cancelled().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        log.lock().unwrap().push("first ended");
+                    }
+                    None
+                }) as RunnerFuture
+            })
+        };
+        let scheduler = RunScheduler::with_runner(session, tx, runner);
+        scheduler.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        scheduler.document_updated(None).await;
+        // The debounce has fired and its start waits for the first run.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        scheduler.close().await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended"]);
     }
 
     #[tokio::test]

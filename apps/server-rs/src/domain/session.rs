@@ -131,6 +131,8 @@ pub struct Session {
     pub probes: Mutex<Vec<ProbeDescriptor>>,
     pub support: HashMap<Language, LanguageSupport>,
     pub runtime_connected: AtomicBool,
+    /// Which runtime socket holds the session: the newest one to attach.
+    pub runtime_seat: RuntimeSeat,
     /// Bumped every time a runtime socket attaches. A disconnect schedules
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
@@ -561,6 +563,52 @@ impl Drop for PortReservation<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.port);
+    }
+}
+
+/// Who holds a session's runtime socket. The newest connection wins: a
+/// tablet that lost its network asleep leaves a half-open socket behind —
+/// no FIN, no RST, the server's read never returns — and refusing the
+/// socket it opens on waking would lock it out of its own session until
+/// TCP gave up on the old one, many minutes later.
+#[derive(Default)]
+pub struct RuntimeSeat {
+    /// The connection holding the seat, or the one waiting to take it.
+    holder: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Held by a connection from taking the seat until it has torn down,
+    /// so the next one never runs alongside the last one's teardown.
+    lease: Arc<Mutex<()>>,
+}
+
+/// A connection's hold on the seat; dropping it lets the next one in.
+pub struct RuntimeLease {
+    /// Cancelled when a newer connection takes the seat.
+    pub replaced: tokio_util::sync::CancellationToken,
+    _lease: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RuntimeSeat {
+    /// Takes the seat from whoever holds it: tells that connection it was
+    /// replaced, then waits until it has let go. `None` when a newer
+    /// connection took over while this one was still waiting.
+    pub async fn take(&self) -> Option<RuntimeLease> {
+        let replaced = tokio_util::sync::CancellationToken::new();
+        let previous = self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(replaced.clone());
+        if let Some(previous) = previous {
+            previous.cancel();
+        }
+        let lease = tokio::select! {
+            lease = Arc::clone(&self.lease).lock_owned() => lease,
+            () = replaced.cancelled() => return None,
+        };
+        if replaced.is_cancelled() {
+            return None;
+        }
+        Some(RuntimeLease { replaced, _lease: lease })
     }
 }
 
@@ -1008,6 +1056,7 @@ impl SessionManager {
             probes: Mutex::new(Vec::new()),
             support,
             runtime_connected: AtomicBool::new(false),
+            runtime_seat: RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: now_ms(),
@@ -1126,6 +1175,11 @@ impl SessionManager {
         };
         Self::clean_up(id, session).await;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register(&self, session: Arc<Session>) {
+        self.sessions.lock().await.insert(session.id.clone(), session);
     }
 
     /// Whether this very session is still the one registered under its id.

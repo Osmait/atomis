@@ -10,6 +10,7 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
+    RUNTIME_REPLACED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
 use crate::domain::session::{Session, SessionSettings, Snapshot};
@@ -31,39 +32,67 @@ fn run_disabled_message(language: Language) -> String {
 /// blip can pick it back up instead of losing the workspace.
 const RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
-    if session
-        .runtime_connected
-        .swap(true, Ordering::SeqCst)
-    {
-        let mut socket = socket;
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: 1008,
-                reason: "A runtime connection already exists for this session".into(),
-            })))
-            .await;
-        return;
-    }
+/// How a dead peer is told from a quiet one. A browser answers a Ping
+/// without the page doing anything, so a socket that hears nothing for two
+/// pings' worth has lost its peer: a network that vanished under a sleeping
+/// tablet sends no FIN, and without this the read would wait for TCP to
+/// give up, many minutes later.
+#[derive(Clone, Copy)]
+pub struct Heartbeat {
+    pub ping_every: std::time::Duration,
+    pub silent_for: std::time::Duration,
+}
 
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Heartbeat {
+            ping_every: std::time::Duration::from_secs(30),
+            silent_for: std::time::Duration::from_secs(75),
+        }
+    }
+}
+
+pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
+    serve_runtime(state, session, socket, Heartbeat::default(), RunScheduler::new).await;
+}
+
+async fn close_with(socket: WebSocket, code: u16, reason: &str) {
+    let mut socket = socket;
+    let _ = socket
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+/// `new_scheduler` is the seam a test runs without a toolchain through.
+async fn serve_runtime(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    socket: WebSocket,
+    heartbeat: Heartbeat,
+    new_scheduler: impl FnOnce(Arc<Session>, crate::domain::scheduler::Outbox) -> Arc<RunScheduler>,
+) {
+    // Counted before waiting for the seat: a teardown scheduled by the
+    // connection being replaced must already find the session picked up.
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // The newest connection wins; the one it replaces tears down first.
+    let Some(lease) = session.runtime_seat.take().await else {
+        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        return;
+    };
     // Authenticated just before a teardown removed it: attaching to a
     // session that is no longer registered would run against a deleted
     // directory. Close so the client recreates it.
     if !state.sessions.is_registered(&session).await {
-        session.runtime_connected.store(false, Ordering::SeqCst);
-        let mut socket = socket;
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: 4404,
-                reason: "Session expired".into(),
-            })))
-            .await;
+        close_with(socket, 4404, "Session expired").await;
         return;
     }
+    session.runtime_connected.store(true, Ordering::SeqCst);
 
     let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
-    let scheduler = RunScheduler::new(Arc::clone(&session), outbox_tx.clone());
+    let scheduler = new_scheduler(Arc::clone(&session), outbox_tx.clone());
     state
         .lsp_registry
         .register_session(&session.id)
@@ -73,9 +102,32 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         use futures_util::StreamExt;
         socket.split()
     };
-    let writer = tokio::spawn(async move {
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<axum::extract::ws::CloseFrame>();
+    let mut writer = tokio::spawn(async move {
         use futures_util::SinkExt;
-        while let Some(event) = outbox_rx.recv().await {
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat.ping_every,
+            heartbeat.ping_every,
+        );
+        loop {
+            let event = tokio::select! {
+                frame = &mut close_rx => {
+                    if let Ok(frame) = frame {
+                        let _ = sink.send(Message::Close(Some(frame))).await;
+                    }
+                    break;
+                }
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                event = outbox_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             // The last leg of a run in an ATOMIS_TRACE timeline: from the
             // result being ready to it being on the socket.
             let span = match &event {
@@ -219,17 +271,17 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
 
-    // Initial run (or the degraded notice) exactly like the Node server.
-    if !pending_dependencies.is_empty() {
-        // Installed below, once the dependency gate exists; the run follows.
-    } else if session
-        .support
-        .get(&session.language)
-        .is_some_and(|s| s.run)
-    {
-        let version = session.current().await.version;
-        scheduler.run(version, Some(session.language)).await;
-    } else {
+    // The first run waits for the client's settings, which every client
+    // sends first: run here, before reading anything, and it ran with a
+    // fresh session's defaults — Auto Run on, a 2 s timeout, no network —
+    // whatever the person had chosen, on every open, reload and reattach.
+    // A demo with packages to install runs after them instead.
+    let can_run = session.support.get(&session.language).is_some_and(|s| s.run);
+    let mut first_settings = FirstSettings {
+        run: pending_dependencies.is_empty() && can_run,
+        arrived: tokio_util::sync::CancellationToken::new(),
+    };
+    if pending_dependencies.is_empty() && !can_run {
         let message = if session.language == Language::Rust {
             "Rust 1.75+ is unavailable; Run is disabled. Run pnpm run doctor."
         } else {
@@ -250,20 +302,25 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         cancel: tokio_util::sync::CancellationToken::new(),
     };
     if !pending_dependencies.is_empty() {
-        install_then_run(&session, &scheduler, &outbox_tx, &deps, pending_dependencies);
+        install_then_run(&session, &scheduler, &outbox_tx, &deps, &first_settings.arrived, pending_dependencies);
     }
 
     use futures_util::StreamExt;
-    while let Some(message) = stream.next().await {
-        let Ok(message) = message else { break };
+    let replaced = loop {
+        let next = tokio::select! {
+            () = lease.replaced.cancelled() => break true,
+            // Any frame counts, the Pong to our Ping included.
+            next = tokio::time::timeout(heartbeat.silent_for, stream.next()) => next,
+        };
+        let Ok(Some(Ok(message))) = next else { break false };
         let text = match message {
             Message::Text(text) => text.to_string(),
-            Message::Binary(_) => break,
-            Message::Close(_) => break,
+            Message::Binary(_) => break false,
+            Message::Close(_) => break false,
             _ => continue,
         };
         if text.len() > MAX_RUNTIME_MESSAGE_BYTES {
-            break;
+            break false;
         }
         crate::page_cache::touch();
         let parsed: Result<RuntimeClientMessage, _> = serde_json::from_str(&text);
@@ -292,11 +349,11 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
             continue;
         }
         if message.session_id() != session.id {
-            break;
+            break false;
         }
         let mutation_version = message.mutation_version();
         let file_operation = message.is_file_operation();
-        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, message).await {
+        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
                 message: error,
@@ -309,10 +366,12 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
                 let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version, files });
             }
         }
-    }
+    };
 
     scheduler.close().await;
     deps.cancel.cancel();
+    // Likewise an install: the gate is free once its processes are gone.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), deps.gate.lock()).await;
     if let Some(workspace) = workspace.as_deref() {
         state.collab.leave(workspace, &session.id).await;
     }
@@ -320,8 +379,23 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         forwarder.abort();
     }
     preferences.abort();
+    if replaced {
+        // Told, so it does not reconnect and take the session back. A peer
+        // that is really gone never reads it; the wait is bounded.
+        let _ = close_tx.send(axum::extract::ws::CloseFrame {
+            code: RUNTIME_REPLACED_CLOSE_CODE,
+            reason: "Replaced by a newer connection to this session".into(),
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
+    }
     writer.abort();
     session.runtime_connected.store(false, Ordering::SeqCst);
+    // The seat goes to the connection that replaced this one, which owns
+    // the session from here: no teardown to schedule.
+    drop(lease);
+    if replaced {
+        return;
+    }
 
     // A scratch session's directory is deleted with it, so a dropped
     // connection used to cost the user their files — and a tablet drops one
@@ -347,6 +421,15 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         drop(session_for_destroy);
         state_for_destroy.lsp_registry.close_session(&session_id).await;
     });
+}
+
+/// What a connection's first settings.update decides.
+struct FirstSettings {
+    /// Whether they start the connection's first run.
+    run: bool,
+    /// Cancelled once they are applied: a demo's run after its installs
+    /// waits for this, not for whatever the session held before.
+    arrived: tokio_util::sync::CancellationToken,
 }
 
 /// One dependency operation at a time from this socket, cancelled when it
@@ -402,6 +485,7 @@ fn install_then_run(
     scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
+    settings_arrived: &tokio_util::sync::CancellationToken,
     names: Vec<crate::protocol::DependencyName>,
 ) {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
@@ -411,6 +495,7 @@ fn install_then_run(
     let scheduler = Arc::clone(scheduler);
     let outbox = outbox.clone();
     let cancel = deps.cancel.child_token();
+    let settings_arrived = settings_arrived.clone();
     tokio::spawn(async move {
         let _guard = guard;
         let Some(_workspace) = wait_for_workspace(&session, &outbox, &cancel).await else {
@@ -433,7 +518,14 @@ fn install_then_run(
         if cancel.is_cancelled() {
             return;
         }
-        if session.support.get(&session.language).is_some_and(|support| support.run) {
+        // Usually long since arrived — but an install that fails at once
+        // (no package manager) must not read a fresh session's defaults.
+        tokio::select! {
+            () = settings_arrived.cancelled() => {}
+            () = cancel.cancelled() => return,
+        }
+        let auto_run = session.settings.lock().await.auto_run;
+        if auto_run && session.support.get(&session.language).is_some_and(|support| support.run) {
             let version = session.current().await.version;
             scheduler.run(version, Some(session.language)).await;
         }
@@ -664,6 +756,7 @@ async fn handle_message(
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     collab: &crate::domain::collab::Collab,
     deps: &DepsControl,
+    first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     let mutation = match &message {
@@ -700,7 +793,7 @@ async fn handle_message(
         }
         if lock.is_some() { session.refresh_files().await?; }
     }
-    handle_message_inner(session, scheduler, outbox, deps, message).await?;
+    handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
     if let Some((version, path, source, base)) = mutation {
         if let Some(workspace) = session.workspace_id.as_deref() {
             let revision = match source {
@@ -717,6 +810,7 @@ async fn handle_message(
 async fn handle_message_inner(
     session: &Arc<Session>, scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
+    first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     match message {
@@ -847,9 +941,23 @@ async fn handle_message_inner(
                 };
                 switched
             };
-            // Into server mode, the program restarts as one; out of it, the
-            // running server stops — the same path an edit takes.
-            if switched {
+            first_settings.arrived.cancel();
+            if std::mem::take(&mut first_settings.run) {
+                // The connection's first settings start its first run, with
+                // them — or, with Auto Run off, no run at all.
+                let version = session.current().await.version;
+                if auto_run {
+                    scheduler.run(version, Some(session.language)).await;
+                } else {
+                    let _ = outbox.send(ServerEvent::RunStateEvent {
+                        document_version: version,
+                        run_id: None,
+                        state: RunState::Idle,
+                    });
+                }
+            } else if switched {
+                // Into server mode, the program restarts as one; out of it,
+                // the running server stops — the same path an edit takes.
                 scheduler.document_updated(None).await;
             }
             Ok(())
@@ -887,5 +995,269 @@ async fn after_store_change(
             run_id: None,
             state: RunState::Idle,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::scheduler::{Runner, RunnerFuture};
+    use crate::domain::session::SessionSettings;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn idle_runner() -> Runner {
+        Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture)
+    }
+
+    async fn registered_session() -> (Arc<AppState>, Arc<Session>) {
+        let state = Arc::new(AppState::new(None));
+        let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        state.sessions.register(Arc::clone(&session)).await;
+        (state, session)
+    }
+
+    /// A real server for one session, on a port of its own.
+    async fn serve(state: Arc<AppState>, session: Arc<Session>, heartbeat: Heartbeat, runner: Runner) -> String {
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+                let (state, session, runner) = (Arc::clone(&state), Arc::clone(&session), Arc::clone(&runner));
+                async move {
+                    upgrade.on_upgrade(move |socket| {
+                        serve_runtime(state, session, socket, heartbeat, move |session, outbox| {
+                            RunScheduler::with_runner(session, outbox, runner)
+                        })
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("ws://{address}/ws")
+    }
+
+    async fn connect(url: &str) -> Client {
+        tokio_tungstenite::connect_async(url).await.expect("runtime socket").0
+    }
+
+    /// The next frame that is not a ping, or `None` once the socket ends.
+    async fn next_frame(client: &mut Client) -> Option<Frame> {
+        loop {
+            match tokio::time::timeout(WAIT, client.next()).await.expect("a frame in time") {
+                Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
+                Some(Ok(frame)) => return Some(frame),
+                _ => return None,
+            }
+        }
+    }
+
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !condition() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A tablet that lost its network asleep left a socket the server
+    /// still believes in; the one it opens on waking must get the session,
+    /// not a refusal it retries forever.
+    #[tokio::test]
+    async fn a_new_connection_takes_the_session_from_the_one_it_replaces() {
+        let (state, session) = registered_session().await;
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), idle_runner()).await;
+        let mut old = connect(&url).await;
+        until("the first socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+
+        let mut new = connect(&url).await;
+        loop {
+            match next_frame(&mut old).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the replaced socket must be told why it closed, got {other:?}"),
+            }
+        }
+
+        // The new one is served...
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new socket must be served, got {other:?}"),
+            }
+        }
+        // ...and the old one's teardown left the session attached to it.
+        assert!(session.runtime_connected.load(Ordering::SeqCst));
+        assert!(!state.sessions.destroy_if_idle(&session.id, 1).await);
+        assert!(state.sessions.is_registered(&session).await);
+    }
+
+    fn settings(auto_run: bool, timeout_ms: u64) -> Frame {
+        Frame::text(
+            serde_json::json!({
+                "type": "settings.update",
+                "sessionId": "test-session",
+                "autoRun": auto_run,
+                "autoInspect": true,
+                "debounceMs": 400,
+                "timeoutMs": timeout_ms,
+                "manualProbeIds": [],
+            })
+            .to_string(),
+        )
+    }
+
+    /// The timeout of every run the runner was asked for.
+    fn recording_runner() -> (Runner, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&runs);
+        let runner: Runner = Arc::new(move |_, _, _, settings: SessionSettings, _, _| {
+            seen.lock().unwrap().push(settings.timeout_ms);
+            Box::pin(async { None }) as RunnerFuture
+        });
+        (runner, runs)
+    }
+
+    /// The first run used to start before the client's settings were read:
+    /// Auto Run off still ran on every open and reattach, and a 10 s
+    /// timeout was 2 s for that run.
+    #[tokio::test]
+    async fn the_first_run_waits_for_the_clients_settings_and_obeys_them() {
+        let (state, session) = registered_session().await;
+        let (runner, runs) = recording_runner();
+        let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+
+        let mut client = connect(&url).await;
+        until("the socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(runs.lock().unwrap().is_empty(), "nothing runs before the settings");
+        client.send(settings(true, 10_000)).await.unwrap();
+        until("the first run starts", || !runs.lock().unwrap().is_empty()).await;
+        assert_eq!(*runs.lock().unwrap(), [10_000], "with the client's timeout");
+        // Later settings are settings, not another first run.
+        client.send(settings(true, 5_000)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(runs.lock().unwrap().len(), 1);
+        drop(client);
+
+        // Reattached with Auto Run off: told it is idle, and nothing runs.
+        until("the first socket is gone", || !session.runtime_connected.load(Ordering::SeqCst)).await;
+        let mut client = connect(&url).await;
+        client.send(settings(false, 10_000)).await.unwrap();
+        loop {
+            match next_frame(&mut client).await {
+                Some(Frame::Text(text)) if text.contains("\"run.state\"") && text.contains("\"idle\"") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("expected an idle run state, got {other:?}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(runs.lock().unwrap().len(), 1, "Auto Run off runs nothing on reattach");
+    }
+
+    /// The replaced connection's run must have ended before the new one is
+    /// served: a server slow to take its SIGTERM still holds the port.
+    #[tokio::test]
+    async fn the_replaced_connections_run_ends_before_the_new_one_is_served() {
+        let (state, session) = registered_session().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let seen = Arc::clone(&log);
+        let runner: Runner = Arc::new(move |_, _, _, _, cancel: tokio_util::sync::CancellationToken, _| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push("run started");
+                cancel.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                seen.lock().unwrap().push("run ended");
+                None
+            }) as RunnerFuture
+        });
+        let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+        let mut old = connect(&url).await;
+        old.send(settings(true, 2_000)).await.unwrap();
+        until("the run starts", || log.lock().unwrap().len() == 1).await;
+
+        let mut new = connect(&url).await;
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new socket must be served, got {other:?}"),
+            }
+        }
+        log.lock().unwrap().push("new served");
+        assert_eq!(*log.lock().unwrap(), ["run started", "run ended", "new served"]);
+        drop(old);
+    }
+
+    /// A demo's run after its installs obeys the client's settings even
+    /// when the install fails at once — here C, which has no package
+    /// manager — before those settings have arrived.
+    #[tokio::test]
+    async fn the_run_after_a_demos_installs_waits_for_the_clients_settings() {
+        for auto_run in [false, true] {
+            let state = Arc::new(AppState::new(None));
+            let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+            let session = crate::domain::scheduler::tests::test_session_for(Language::C, SessionSettings::default(), root);
+            *session.pending_dependencies.lock().unwrap() = vec![crate::protocol::DependencyName::try_from("left-pad".to_string()).unwrap()];
+            state.sessions.register(Arc::clone(&session)).await;
+            let (runner, runs) = recording_runner();
+            let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+
+            let mut client = connect(&url).await;
+            loop {
+                match next_frame(&mut client).await {
+                    Some(Frame::Text(text)) if text.contains("no package manager") => break,
+                    Some(Frame::Text(_)) => continue,
+                    other => panic!("expected the failed install, got {other:?}"),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(runs.lock().unwrap().is_empty(), "nothing runs before the settings");
+            client.send(settings(auto_run, 10_000)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let expected: &[u64] = if auto_run { &[10_000] } else { &[] };
+            assert_eq!(*runs.lock().unwrap(), expected, "auto_run {auto_run}");
+        }
+    }
+
+    /// A peer that stops answering pings is gone, whatever TCP thinks; one
+    /// that answers stays however quiet its page is.
+    #[tokio::test]
+    async fn a_peer_that_stops_answering_pings_is_let_go() {
+        let heartbeat = Heartbeat {
+            ping_every: std::time::Duration::from_millis(50),
+            silent_for: std::time::Duration::from_millis(250),
+        };
+        let (state, session) = registered_session().await;
+        let url = serve(state, Arc::clone(&session), heartbeat, idle_runner()).await;
+
+        // Read, so pings are answered, but never send anything.
+        let mut quiet = connect(&url).await;
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = quiet.next().await {} });
+        until("the socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(session.runtime_connected.load(Ordering::SeqCst), "a peer answering pings stays");
+        reader.abort();
+
+        // Never read: no pong ever comes back, as from a vanished network.
+        until("the aborted reader's socket is gone", || !session.runtime_connected.load(Ordering::SeqCst)).await;
+        let _vanished = connect(&url).await;
+        until("the silent socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        until("the silent socket is let go", || !session.runtime_connected.load(Ordering::SeqCst)).await;
     }
 }

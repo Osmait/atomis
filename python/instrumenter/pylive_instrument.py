@@ -124,9 +124,37 @@ class Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def _visit_loop(self, node, variable):
+        # Only the body runs with the loop's variable bound: the `else`
+        # runs after (for an empty `for`, the variable never existed), and
+        # the condition/iterable before.
+        for field, value in ast.iter_fields(node):
+            if field == "body":
+                continue
+            self._visit_field(value)
         self.loops.append((node.lineno, node.col_offset + 1, variable))
-        self.generic_visit(node)
+        self._visit_field(node.body)
         self.loops.pop()
+
+    def _visit_field(self, value):
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, ast.AST):
+                    self.visit(item)
+        elif isinstance(value, ast.AST):
+            self.visit(value)
+
+    def _visit_scope(self, node):
+        # A nested function, class or lambda has its own locals: a marker in
+        # there naming the loop variable reads a variable of that scope (an
+        # UnboundLocalError if it is assigned there later) or none at all.
+        saved, self.loops = self.loops, []
+        self.generic_visit(node)
+        self.loops = saved
+
+    visit_Lambda = _visit_scope
+    visit_ClassDef = _visit_scope
+    visit_FunctionDef = _visit_scope
+    visit_AsyncFunctionDef = _visit_scope
 
     def visit_For(self, node):
         variable = ""
@@ -148,15 +176,42 @@ class Collector(ast.NodeVisitor):
     visit_AsyncFor = visit_For
 
     def visit_While(self, node):
-        variable = next(
-            (
-                child.id
-                for child in ast.walk(node.test)
-                if isinstance(child, ast.Name)
-            ),
-            "",
-        )
+        # The leftmost operand down to a plain name, like the other
+        # instrumenters: `self` in `while self.running` or `len` in
+        # `while len(queue)` is not what the loop is about.
+        test = node.test
+        while True:
+            if isinstance(test, ast.UnaryOp):
+                test = test.operand
+            elif isinstance(test, ast.Compare):
+                test = test.left
+            elif isinstance(test, ast.BinOp):
+                test = test.left
+            elif isinstance(test, ast.BoolOp):
+                test = test.values[0]
+            elif isinstance(test, (ast.Attribute, ast.Subscript)):
+                test = test.value
+            else:
+                break
+        variable = test.id if isinstance(test, ast.Name) and test.id not in ("self", "cls") else ""
         self._visit_loop(node, variable)
+
+    @staticmethod
+    def _print_fd(call):
+        """Where a print writes: 1, 2 for `file=sys.stderr`, or None for a
+        file of the program's own, which must not get markers. A literal
+        `file=None` is print's default: stdout."""
+        target = next((keyword.value for keyword in call.keywords if keyword.arg == "file"), None)
+        if target is None or (isinstance(target, ast.Constant) and target.value is None):
+            return 1
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "sys"
+            and target.attr in ("stdout", "stderr")
+        ):
+            return 1 if target.attr == "stdout" else 2
+        return None
 
     def visit_Expr(self, node):
         call = node.value
@@ -164,7 +219,9 @@ class Collector(ast.NodeVisitor):
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
             and call.func.id == "print"
+            and self._print_fd(call) is not None
         ):
+            fd = self._print_fd(call)
             end_line = node.end_lineno or node.lineno
             end_col = node.end_col_offset or 0
             enclosing = self.loops[-1] if self.loops else None
@@ -174,8 +231,9 @@ class Collector(ast.NodeVisitor):
                     (
                         end_line,
                         end_col,
-                        '; _atomis_log_loop(1, %d, %d, %d, %d, %d, "%s", %s)'
+                        '; _atomis_log_loop(%d, %d, %d, %d, %d, %d, "%s", %s)'
                         % (
+                            fd,
                             self.file_id,
                             node.lineno,
                             node.col_offset + 1,
@@ -191,8 +249,8 @@ class Collector(ast.NodeVisitor):
                     (
                         end_line,
                         end_col,
-                        "; _atomis_log(1, %d, %d, %d)"
-                        % (self.file_id, node.lineno, node.col_offset + 1),
+                        "; _atomis_log(%d, %d, %d, %d)"
+                        % (fd, self.file_id, node.lineno, node.col_offset + 1),
                     )
                 )
         self.generic_visit(node)

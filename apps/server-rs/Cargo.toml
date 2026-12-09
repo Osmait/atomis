@@ -37,3 +37,5 @@ strip = true
 [dev-dependencies]
 ts-rs = { version = "12.0.1", features = ["serde-json-impl"] }
 tower = { version = "0.5", features = ["util"] }
+# A real client for the runtime socket's tests; axum already builds it.
+tokio-tungstenite = "0.29"
