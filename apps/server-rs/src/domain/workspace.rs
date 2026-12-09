@@ -128,11 +128,12 @@ pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, WorkspaceError> {
 pub async fn write_meta(dir: &Path, meta: &WorkspaceMeta) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     // Write then rename, like preferences: a concurrent `list()` reads the
-    // meta at all, and the workspace vanishes from the picker). Through
-    // `beneath`, because a program run in this workspace could have planted
-    // a link at any fixed name here.
+    // meta at all, and the workspace vanishes from the picker). Synced: a
+    // crash must not leave it empty, which reads as unreadable until it is
+    // repaired by hand. Through `beneath`, because a program run in this
+    // workspace could have planted a link at any fixed name here.
     let path = dir.join(META_FILE);
-    crate::exec::beneath::write(dir, &path, raw, None)
+    crate::exec::beneath::write_synced(dir, &path, raw)
         .await
         .map_err(|e| format!("write {}: {e}", path.display()))
 }
@@ -243,6 +244,13 @@ impl Sources {
     }
 }
 
+/// A `beneath::write` temporary a crash left before its rename: never a
+/// file of the project, whatever it holds.
+fn is_write_leftover(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with(".atomis-") && name.ends_with(".tmp"))
+}
+
 /// Visible sources of a workspace, as the session snapshot wants them.
 /// Anything unreadable as UTF-8 is skipped (binary assets are mirrored by
 /// the runners, not edited in the browser).
@@ -290,6 +298,9 @@ async fn read_sources_scanning(root: &Path, source_root: &Path, entry: &str, max
             }
             if kind.is_dir() {
                 pending.push(path);
+                continue;
+            }
+            if is_write_leftover(&dir_entry.file_name()) {
                 continue;
             }
             let Some(relative) = path
@@ -535,6 +546,20 @@ mod tests {
         assert_eq!(sources.omitted, 0);
         assert!(sources.notice().is_some_and(|notice| notice.contains("only part")));
         assert!(read_sources(&root, &src, "main.py").await.notice().is_none());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A save interrupted by a crash leaves its temporary beside the file;
+    /// pre-fix it came back as a file of the project.
+    #[tokio::test]
+    async fn a_write_left_half_done_is_not_a_project_file() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        tokio::fs::write(src.join("main.zig"), b"real").await.unwrap();
+        tokio::fs::write(src.join(".atomis-4242-0123abcd.tmp"), b"real, half").await.unwrap();
+        let paths: Vec<String> = read_sources(&root, &src, "main.zig").await.files.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, ["main.zig"]);
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 

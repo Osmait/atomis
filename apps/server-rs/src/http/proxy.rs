@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -75,21 +75,26 @@ fn forwardable(name: &HeaderName) -> bool {
 }
 
 /// `/api/sessions/{id}/http`: the program's root.
-pub(crate) async fn http_proxy_root(
-    state: State<Arc<AppState>>,
-    Path(id): Path<String>,
-    request: Request,
-) -> Response {
-    forward(state, id, String::new(), request).await
+pub(crate) async fn http_proxy_root(state: State<Arc<AppState>>, request: Request) -> Response {
+    forward(state, request).await
 }
 
 /// `/api/sessions/{id}/http/{*path}`.
-pub(crate) async fn http_proxy(
-    state: State<Arc<AppState>>,
-    Path((id, path)): Path<(String, String)>,
-    request: Request,
-) -> Response {
-    forward(state, id, path, request).await
+pub(crate) async fn http_proxy(state: State<Arc<AppState>>, request: Request) -> Response {
+    forward(state, request).await
+}
+
+/// The session id and the program's path, as the request spelled them.
+/// Not through `Path`, which percent-decodes: `my%20file.txt` then is no
+/// URI at all, `%2F` becomes a separator and `%3F` the start of a query —
+/// the program must get the path the client sent.
+fn raw_target(uri_path: &str) -> Option<(&str, &str)> {
+    let rest = uri_path.strip_prefix("/api/sessions/")?;
+    let (id, rest) = rest.split_once('/')?;
+    match rest.strip_prefix("http")? {
+        "" => Some((id, "")),
+        tail => Some((id, tail.strip_prefix('/')?)),
+    }
 }
 
 /// Atomis's own answer, marked so the page can tell it from the
@@ -103,7 +108,10 @@ fn refuse(status: StatusCode, error: &str) -> Response {
         .into_response()
 }
 
-async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, request: Request) -> Response {
+async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let Some((id, path)) = raw_target(request.uri().path()).map(|(id, path)| (id.to_string(), path.to_string())) else {
+        return refuse(StatusCode::BAD_REQUEST, "Invalid path");
+    };
     let headers = request.headers();
     let safe = matches!(*request.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let origin = if safe { origin_ok_read(&state, headers) } else { origin_ok(&state, headers) };
@@ -503,7 +511,7 @@ mod forward_tests {
 
         let size = MAX_PROXY_BODY_BYTES + 1;
         let declared = post("upload", Body::from(vec![b'x'; size]), Some(size));
-        let response = forward(State(Arc::clone(&state)), SESSION.into(), "upload".into(), declared).await;
+        let response = forward(State(Arc::clone(&state)), declared).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(reached.load(Ordering::SeqCst), 0, "refused before anything was sent");
 
@@ -511,13 +519,38 @@ mod forward_tests {
         let chunk = vec![b'x'; 1024 * 1024];
         let chunks = (0..9).map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
         let streamed = post("upload", Body::from_stream(futures_util::stream::iter(chunks)), None);
-        let response = forward(State(Arc::clone(&state)), SESSION.into(), "upload".into(), streamed).await;
+        let response = forward(State(Arc::clone(&state)), streamed).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // Up to the cap, all of it arrives.
         let fits = post("upload", Body::from(vec![b'x'; MAX_PROXY_BODY_BYTES]), Some(MAX_PROXY_BODY_BYTES));
-        let response = forward(State(Arc::clone(&state)), SESSION.into(), "upload".into(), fits).await;
+        let response = forward(State(Arc::clone(&state)), fits).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(text(response).await, format!("{MAX_PROXY_BODY_BYTES} /upload"));
+    }
+
+    /// Pre-fix the tail went through `Path`, which decodes it: a space made
+    /// the target no URI at all (400), and `%2F` / `%3F` changed what the
+    /// program was asked for.
+    #[tokio::test]
+    async fn the_program_gets_the_path_as_it_was_sent() {
+        use tower::ServiceExt;
+        let state = state_with_program(program(Arc::new(AtomicUsize::new(0))).await).await;
+        let app = axum::Router::new()
+            .route("/api/sessions/{id}/http/{*path}", axum::routing::any(http_proxy))
+            .with_state(state);
+        for path in ["files/my%20file.txt", "a%2Fb", "what%3F", "caf%C3%A9", "bytes%FF"] {
+            let response = app.clone().oneshot(post(path, Body::empty(), None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(text(response).await, format!("0 /{path}"));
+        }
+    }
+
+    #[test]
+    fn the_target_is_read_from_the_raw_path() {
+        assert_eq!(raw_target("/api/sessions/abc/http"), Some(("abc", "")));
+        assert_eq!(raw_target("/api/sessions/abc/http/"), Some(("abc", "")));
+        assert_eq!(raw_target("/api/sessions/abc/http/a%2Fb/c"), Some(("abc", "a%2Fb/c")));
+        assert_eq!(raw_target("/api/sessions/abc/httpx"), None);
     }
 }

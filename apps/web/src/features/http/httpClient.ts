@@ -29,6 +29,13 @@ export interface HttpExchange {
 /** Shown in full up to this much; the rest is counted, not rendered. */
 const BODY_PREVIEW_CHARS = 200_000;
 
+/**
+ * How long an exchange may take, answer and body. Longer than the proxy's
+ * own 30 s, so a program that never answers gets the proxy's message; this
+ * one is for a body that never ends, like a server-sent event stream.
+ */
+export const HTTP_TIMEOUT_MS = 60_000;
+
 export const EMPTY_DRAFT: HttpDraft = { method: "GET", path: "/", headers: "", body: "" };
 
 /** `"/items"` from what was typed: `items`, `/items`, a full URL's path. */
@@ -94,6 +101,7 @@ export async function sendHttp(
 	draft: HttpDraft,
 	id: number,
 	fetcher: (url: string, init: RequestInit) => Promise<Response> = fetch,
+	timeoutMs = HTTP_TIMEOUT_MS,
 ): Promise<HttpExchange> {
 	const started = performance.now();
 	const at = Date.now();
@@ -119,13 +127,24 @@ export async function sendHttp(
 			error: "Paths with . or .. segments are resolved by the browser before they are sent, so they cannot reach the program. Remove them from the path.",
 		};
 	}
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	// Raced as well as passed on: a body read that ignores the signal must
+	// still give up.
+	const timedOut = new Promise<never>((_resolve, reject) => {
+		controller.signal.addEventListener("abort", () => reject(new Error("timed out")), { once: true });
+	});
 	try {
-		const response = await fetcher(`${prefix}${request.path}`, {
-			method: draft.method,
-			headers,
-			...(hasBody ? { body: draft.body } : {}),
-		});
-		const text = await response.text();
+		const response = await Promise.race([
+			fetcher(`${prefix}${request.path}`, {
+				method: draft.method,
+				headers,
+				signal: controller.signal,
+				...(hasBody ? { body: draft.body } : {}),
+			}),
+			timedOut,
+		]);
+		const text = await Promise.race([response.text(), timedOut]);
 		const ms = Math.round(performance.now() - started);
 		const responseHeaders = [...response.headers.entries()];
 		if (response.headers.get("x-atomis-proxy-error")) {
@@ -158,7 +177,13 @@ export async function sendHttp(
 			headers: [],
 			body: "",
 			bytes: 0,
-			error: failure instanceof Error ? failure.message : String(failure),
+			error: controller.signal.aborted
+				? `No complete answer within ${Math.round(timeoutMs / 1000)} s. A response that never ends, like a stream of server-sent events, cannot be shown here.`
+				: failure instanceof Error
+					? failure.message
+					: String(failure),
 		};
+	} finally {
+		clearTimeout(timer);
 	}
 }

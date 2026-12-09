@@ -160,7 +160,7 @@ pub struct Session {
     pub pending_dependencies: std::sync::Mutex<Vec<crate::protocol::DependencyName>>,
     /// Set by the scheduler for an interactive run: what the user types,
     /// taken by the program's spawn in place of the Input text.
-    pub live_stdin: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::exec::supervisor::LiveInput>>>,
+    pub live_stdin: Mutex<Option<tokio::sync::mpsc::Receiver<crate::exec::supervisor::LiveInput>>>,
 }
 
 impl Session {
@@ -292,21 +292,31 @@ impl Session {
         let staging = self.root.join(format!(".src-stage-{}", random_hex(8)));
         let backup = self.root.join(format!(".src-backup-{}", random_hex(8)));
         let at = |what: String| move |error: std::io::Error| format!("{what}: {error}");
-        tokio::fs::create_dir_all(&staging).await.map_err(at(format!("create {}", staging.display())))?;
-        for file in sources {
-            let destination = staging.join(&file.path);
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(at(format!("create {}", parent.display())))?;
+        let swapped = async {
+            tokio::fs::create_dir_all(&staging).await.map_err(at(format!("create {}", staging.display())))?;
+            for file in sources {
+                let destination = staging.join(&file.path);
+                if let Some(parent) = destination.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(at(format!("create {}", parent.display())))?;
+                }
+                tokio::fs::write(&destination, &file.source).await.map_err(at(format!("write {}", destination.display())))?;
             }
-            tokio::fs::write(&destination, &file.source).await.map_err(at(format!("write {}", destination.display())))?;
+            tokio::fs::rename(&self.source_root, &backup)
+                .await
+                .map_err(at(format!("rename {} -> {}", self.source_root.display(), backup.display())))?;
+            if let Err(error) = tokio::fs::rename(&staging, &self.source_root).await {
+                let _ = tokio::fs::rename(&backup, &self.source_root).await;
+                return Err(format!("rename {} -> {}: {error}", staging.display(), self.source_root.display()));
+            }
+            Ok(())
         }
-        tokio::fs::rename(&self.source_root, &backup)
-            .await
-            .map_err(at(format!("rename {} -> {}", self.source_root.display(), backup.display())))?;
-        if let Err(error) = tokio::fs::rename(&staging, &self.source_root).await {
-            let _ = tokio::fs::rename(&backup, &self.source_root).await;
-            return Err(format!("rename {} -> {}: {error}", staging.display(), self.source_root.display()));
+        .await;
+        // A staging tree that never became src/ is nobody's: gone with the
+        // failure rather than left beside the workspace for good.
+        if swapped.is_err() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
         }
+        swapped?;
         let files = sources.iter().map(|file| self.project_file(&file.path, file.source.clone())).collect();
         let result = self.commit(&mut snapshot, version, files);
         // The previous source tree remains recoverable on disk. In a scratch
@@ -1581,6 +1591,24 @@ mod file_conflict_tests {
 #[cfg(test)]
 mod store_error_tests {
     use super::*;
+
+    /// Pre-fix every failed reset left its `.src-stage-*` behind for good.
+    #[tokio::test]
+    async fn a_failed_reset_leaves_no_staging_tree() {
+        let root = std::env::temp_dir().join(format!("atomis-store-stage-{}", random_hex(8)));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        // No src/ to move aside: the swap fails after staging was written.
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let sources = [crate::protocol::SourceFile { path: "main.zig".into(), source: "x".into() }];
+        assert!(session.replace_files(2, &sources).await.is_err());
+        let mut left = Vec::new();
+        let mut entries = tokio::fs::read_dir(&root).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            left.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert!(left.iter().all(|name| !name.starts_with(".src-stage-")), "{left:?}");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
 
     /// Pre-fix the client read "Is a directory (os error 21)" and had to
     /// guess which file it was about.
