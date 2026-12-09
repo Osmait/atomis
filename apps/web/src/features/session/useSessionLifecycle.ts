@@ -12,6 +12,7 @@ import {
 	saveActiveWorkspace,
 } from "../../shared/stores/workspaces.js";
 import type { LspClient } from "../editor/lsp/LspClient.js";
+import { WorkspaceGoneError } from "../runtime/useRuntimeSocket.js";
 import type { ProjectFile, ProjectFilesReader } from "../../shared/types.js";
 import type { Settings } from "../../shared/stores/settings.js";
 
@@ -74,14 +75,26 @@ const GONE_WORKSPACE_ERRORS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * What the server says, with a 503, to a session asked for while its
+ * workspace is being deleted (workspace.rs `WorkspaceError::Deleting`):
+ * gone or not is known once the deletion is done, so ask again.
+ */
+const DELETING_WORKSPACE_ERROR = "This workspace is being deleted";
+/** How long an open waits out a workspace's deletion, asking each second:
+ * stopping each of its sessions may take up to 15 s. */
+const DELETION_RETRIES = 45;
+const DELETION_RETRY_MS = 1000;
+
+/**
  * Reads a failed session request: whether the workspace it named is gone
- * for good, and a message to show. Only "gone" may forget a stored
- * workspace — a restart, a full disk or a dropped connection must not send
+ * for good, whether it is being deleted (ask again), and a message to
+ * show. Only "gone" may forget a stored workspace — a restart, a full disk,
+ * a dropped connection or a deletion that may yet fail must not send
  * someone to a scratch session and lose track of their work.
  */
 export async function sessionFailure(
 	response: Response,
-): Promise<{ gone: boolean; message: string }> {
+): Promise<{ gone: boolean; deleting: boolean; message: string }> {
 	let error: string | undefined;
 	try {
 		const body = (await response.json()) as { error?: string };
@@ -91,8 +104,35 @@ export async function sessionFailure(
 	}
 	return {
 		gone: response.status === 404 || (error !== undefined && GONE_WORKSPACE_ERRORS.has(error)),
+		deleting: response.status === 503 && error === DELETING_WORKSPACE_ERROR,
 		message: `Session creation failed (${response.status})${error ? `: ${error}` : ""}`,
 	};
+}
+
+/**
+ * A session request's answer, asked again while its workspace is being
+ * deleted: gone once that is done, or still there if it failed. Taken for
+ * "gone" at once, a boot would drop the workspace for scratch and lose it
+ * even when it survives. With the failure read, unless it succeeded;
+ * undefined if `current` says a newer open took over meanwhile.
+ */
+async function askThroughDeletion(
+	ask: () => Promise<Response>,
+	response: Response,
+	current: () => boolean,
+	waiting: () => void,
+	attempt = 0,
+): Promise<{ response: Response; failure?: Awaited<ReturnType<typeof sessionFailure>> } | undefined> {
+	if (response.ok) return { response };
+	const failure = await sessionFailure(response);
+	if (!failure.deleting || attempt >= DELETION_RETRIES) return { response, failure };
+	if (!current()) return undefined;
+	waiting();
+	await new Promise<void>((resolve) => {
+		setTimeout(resolve, DELETION_RETRY_MS);
+	});
+	if (!current()) return undefined;
+	return askThroughDeletion(ask, await ask(), current, waiting, attempt + 1);
 }
 
 /** protocol.rs MAX_SESSION_DEPENDENCIES: more and the request is refused. */
@@ -229,19 +269,27 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 			try {
 				let response = await requestSession(workspace, demo);
 				if (!response.ok && workspace) {
-					const failure = await sessionFailure(response);
+					const answer = await askThroughDeletion(
+						() => requestSession(workspace, demo),
+						response,
+						() => operation === operationRef.current,
+						() => setStatus("This workspace is being deleted — waiting to see how it ends…"),
+					);
 					// A newer open may have taken over while the body was
 					// read: the stored workspace is its now, not ours to clear.
-					if (operation !== operationRef.current) return;
-					// Any other failure keeps the stored workspace, to try
-					// again: the boot screen's Retry, or the switcher.
-					if (!failure.gone) throw new Error(failure.message);
-					saveActiveWorkspace(undefined);
-					// A switch reports it; the boot falls back to a scratch
-					// session rather than failing over a workspace deleted
-					// elsewhere.
-					if (isSwitch) throw new Error(failure.message);
-					response = await requestSession(undefined);
+					if (answer === undefined || operation !== operationRef.current) return;
+					response = answer.response;
+					if (answer.failure !== undefined) {
+						// Any other failure keeps the stored workspace, to try
+						// again: the boot screen's Retry, or the switcher.
+						if (!answer.failure.gone) throw new Error(answer.failure.message);
+						saveActiveWorkspace(undefined);
+						// A switch reports it; the boot falls back to a scratch
+						// session rather than failing over a workspace deleted
+						// elsewhere.
+						if (isSwitch) throw new Error(answer.failure.message);
+						response = await requestSession(undefined);
+					}
 				}
 				if (!response.ok) throw new Error((await sessionFailure(response)).message);
 				const created = (await response.json()) as CreateSessionResponse;
@@ -264,6 +312,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 			requestSession,
 			sessionRef,
 			setStartupError,
+			setStatus,
 			setSwitching,
 		],
 	);
@@ -306,7 +355,17 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 							: { files, ...(input ? { input } : {}), ...(dependencies.length ? { dependencies } : {}) }),
 					} satisfies CreateSessionRequest),
 				});
-				if (!response.ok) throw new Error(`Session recovery failed (${response.status})`);
+				if (!response.ok) {
+					// The workspace is gone: deleted, from here or elsewhere —
+					// what a socket closed for its deletion waits to learn, and
+					// a tab that slept through it learns here too. Unless the
+					// session has changed since: then it is not this tab's.
+					if (workspace && (await sessionFailure(response)).gone) {
+						if (sessionRef.current !== previous || operation !== operationRef.current) return;
+						throw new WorkspaceGoneError();
+					}
+					throw new Error(`Session recovery failed (${response.status})`);
+				}
 				let created = (await response.json()) as CreateSessionResponse;
 				if (workspace && dirty.length > 0) created = withLocalFiles(created, filesRef.current, dirty);
 				// A user switching workspace during the request owns the newer session.
