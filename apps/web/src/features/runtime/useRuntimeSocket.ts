@@ -163,6 +163,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	 * took a version (the server never saw it), kept apart so the version
 	 * sequence stays exactly what was sent. */
 	const localOnlyRef = useRef(new Map<string, QueuedMessage>());
+	/** Per path, the latest edit the server refused (a conflict): never
+	 * sent again, but its text stays in the editor until the user edits
+	 * the file again, so a peer catalog must not replace it either. */
+	const conflictedRef = useRef(new Map<string, QueuedMessage>());
 	const recoveringRef = useRef(false);
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
@@ -197,6 +201,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
 		localOnlyRef.current.clear();
+		conflictedRef.current.clear();
 	}, [session]);
 
 	const sendRuntime = useCallback(
@@ -219,8 +224,19 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			}
 			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined) {
 				unacknowledgedRef.current.set(typed.version, typed);
-				// A newer edit of the file supersedes its oversized one.
-				if (typed.type === "document.update" && typed.path !== undefined) localOnlyRef.current.delete(typed.path);
+				// A newer edit of the file supersedes its oversized or
+				// refused one; a rename or a delete carries them along.
+				if (typed.path !== undefined) {
+					for (const held of [localOnlyRef.current, conflictedRef.current]) {
+						const record = held.get(typed.path);
+						if (record === undefined) continue;
+						if (typed.type === "document.update" || typed.type === "file.delete") held.delete(typed.path);
+						else if (typed.type === "file.rename" && typed.newPath !== undefined) {
+							held.delete(typed.path);
+							held.set(typed.newPath, { ...record, path: typed.newPath });
+						}
+					}
+				}
 			}
 			const socket = runtimeRef.current;
 			if (socket?.readyState === WebSocket.OPEN) {
@@ -412,15 +428,25 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				// will never be saved, and held here it would make every
 				// later recovery treat the session as dirty.
 				if (event.type === "document.refused") {
+					const refused = unacknowledgedRef.current.get(event.documentVersion);
 					unacknowledgedRef.current.delete(event.documentVersion);
+					if (refused?.type === "document.update" && refused.path !== undefined)
+						conflictedRef.current.set(refused.path, refused);
 					return;
 				}
-				if (event.type === "project.changed" && unacknowledgedRef.current.size + localOnlyRef.current.size > 0) {
-					// A peer catalog must not throw away our unconfirmed local work.
-					const dirty = new Set([...unacknowledgedRef.current.values(), ...localOnlyRef.current.values()].flatMap(item =>
-						[item.path, item.newPath].filter((path): path is string => path !== undefined)));
-					const local = filesRef.current.filter(file => dirty.has(file.path));
-					event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
+				// A catalog (a peer's change, or the one answering a replay)
+				// must not throw away local text the server does not have:
+				// unconfirmed, too large to send, or refused.
+				if (event.type === "project.changed" || event.type === "project.files") {
+					const dirty = new Set([
+						...unacknowledgedRef.current.values(),
+						...localOnlyRef.current.values(),
+						...conflictedRef.current.values(),
+					].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
+					if (dirty.size > 0) {
+						const local = filesRef.current.filter(file => dirty.has(file.path));
+						event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
+					}
 				}
 				handleRuntimeEvent(event);
 			} catch (error) {
@@ -603,6 +629,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
 		localOnlyRef.current.clear();
+		conflictedRef.current.clear();
 		if (retryTimerRef.current !== undefined) {
 			clearTimeout(retryTimerRef.current);
 			retryTimerRef.current = undefined;

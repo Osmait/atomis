@@ -280,6 +280,32 @@ describe("useRuntimeSocket", () => {
 		expect(recover).toHaveBeenLastCalledWith([]);
 	});
 
+	test("a catalog never replaces text the server does not have", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		(options.filesRef.current as { path: string; source: string }[]).push(
+			{ path: "big.zig", source: "local big" }, { path: "clash.zig", source: "local clash" });
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "helper.zig", source: huge}));
+		// Renamed: the record of the oversized text follows the file.
+		act(() => rendered.result.current.sendRuntime({type: "file.rename", version: 6, path: "helper.zig", newPath: "big.zig"}));
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 6}));
+		// Refused: never sent again, but still not the server's text.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 7, path: "clash.zig", source: "local clash"}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 7}));
+		act(() => socket()?.receives({type: "project.files", documentVersion: 7, files: [
+			{ path: "big.zig", uri: "u", source: "" },
+			{ path: "clash.zig", uri: "u", source: "theirs" },
+			{ path: "new.zig", uri: "u", source: "added" },
+		]}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string; source: string }[] };
+		expect(Object.fromEntries(catalog.files.map(file => [file.path, file.source]))).toEqual({
+			// main.zig: the open pushed it, and nothing confirmed it yet.
+			"main.zig": "edited", "big.zig": "local big", "clash.zig": "local clash", "new.zig": "added",
+		});
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));

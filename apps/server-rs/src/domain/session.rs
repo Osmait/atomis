@@ -445,14 +445,15 @@ impl Session {
     }
 }
 
-/// How many destroyed workspace sessions are remembered for a replacement
-/// to continue.
-const MAX_RETIRED: usize = 256;
+/// How many destroyed sessions are remembered per workspace for a
+/// replacement to continue. Per workspace, so sessions of other workspaces
+/// never push out the proof one of its own tabs still needs: evicting it
+/// takes this many sessions of the same workspace retiring after it.
+const MAX_RETIRED_PER_WORKSPACE: usize = 32;
 
 struct Retired {
     id: String,
     token: String,
-    workspace: String,
     /// The replacement that claimed it last.
     successor: Option<String>,
 }
@@ -461,7 +462,7 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Workspace sessions destroyed lately. A replacement proves it
     /// continues one with the old token.
-    retired: std::sync::Mutex<std::collections::VecDeque<Retired>>,
+    retired: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Retired>>>,
     pub root: PathBuf,
     toolchain: tokio::sync::OnceCell<HashMap<String, String>>,
 }
@@ -545,7 +546,7 @@ impl SessionManager {
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
-            retired: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            retired: std::sync::Mutex::new(HashMap::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
         }
@@ -907,13 +908,13 @@ impl SessionManager {
             if let Some(session) = &session {
                 if let Some(workspace) = &session.workspace_id {
                     let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if retired.len() >= MAX_RETIRED {
+                    let retired = retired.entry(workspace.clone()).or_default();
+                    if retired.len() >= MAX_RETIRED_PER_WORKSPACE {
                         retired.pop_front();
                     }
                     retired.push_back(Retired {
                         id: session.id.clone(),
                         token: session.token.clone(),
-                        workspace: workspace.clone(),
                         successor: None,
                     });
                 }
@@ -942,10 +943,8 @@ impl SessionManager {
         successor: &str,
     ) -> Option<String> {
         let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = retired.iter_mut().find(|entry| {
-            entry.id == credentials.session_id
-                && entry.workspace == workspace
-                && timing_safe_eq(&entry.token, &credentials.auth_token)
+        let entry = retired.get_mut(workspace)?.iter_mut().find(|entry| {
+            entry.id == credentials.session_id && timing_safe_eq(&entry.token, &credentials.auth_token)
         })?;
         let from = entry.successor.replace(successor.to_string()).unwrap_or_else(|| entry.id.clone());
         Some(from)
@@ -1036,10 +1035,9 @@ mod continuation_tests {
     #[test]
     fn a_continuation_needs_the_token_and_survives_a_retry() {
         let manager = SessionManager::new();
-        manager.retired.lock().unwrap().push_back(Retired {
+        manager.retired.lock().unwrap().entry("w".into()).or_default().push_back(Retired {
             id: "a".into(),
             token: "secret".into(),
-            workspace: "w".into(),
             successor: None,
         });
         let wrong = crate::protocol::SessionCredentials { session_id: "a".into(), auth_token: "guess".into() };
