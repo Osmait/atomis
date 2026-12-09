@@ -271,17 +271,14 @@ async fn serve_runtime(
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
 
-    // Initial run (or the degraded notice) exactly like the Node server.
-    if !pending_dependencies.is_empty() {
-        // Installed below, once the dependency gate exists; the run follows.
-    } else if session
-        .support
-        .get(&session.language)
-        .is_some_and(|s| s.run)
-    {
-        let version = session.current().await.version;
-        scheduler.run(version, Some(session.language)).await;
-    } else {
+    // The first run waits for the client's settings, which every client
+    // sends first: run here, before reading anything, and it ran with a
+    // fresh session's defaults — Auto Run on, a 2 s timeout, no network —
+    // whatever the person had chosen, on every open, reload and reattach.
+    // A demo with packages to install runs after them instead.
+    let can_run = session.support.get(&session.language).is_some_and(|s| s.run);
+    let mut initial_run = pending_dependencies.is_empty() && can_run;
+    if pending_dependencies.is_empty() && !can_run {
         let message = if session.language == Language::Rust {
             "Rust 1.75+ is unavailable; Run is disabled. Run pnpm run doctor."
         } else {
@@ -352,7 +349,7 @@ async fn serve_runtime(
             break false;
         }
         let mutation_version = message.mutation_version();
-        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, message).await {
+        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut initial_run, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
                 message: error,
@@ -496,7 +493,9 @@ fn install_then_run(
         if cancel.is_cancelled() {
             return;
         }
-        if session.support.get(&session.language).is_some_and(|support| support.run) {
+        // The client's settings arrived long before an install finished.
+        let auto_run = session.settings.lock().await.auto_run;
+        if auto_run && session.support.get(&session.language).is_some_and(|support| support.run) {
             let version = session.current().await.version;
             scheduler.run(version, Some(session.language)).await;
         }
@@ -716,6 +715,7 @@ async fn handle_message(
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     collab: &crate::domain::collab::Collab,
     deps: &DepsControl,
+    initial_run: &mut bool,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     let mutation = match &message {
@@ -747,7 +747,7 @@ async fn handle_message(
         }
         if lock.is_some() { session.refresh_files().await?; }
     }
-    handle_message_inner(session, scheduler, outbox, deps, message).await?;
+    handle_message_inner(session, scheduler, outbox, deps, initial_run, message).await?;
     if let Some((version, path, source, base)) = mutation {
         if let Some(workspace) = session.workspace_id.as_deref() {
             let revision = match source {
@@ -764,6 +764,7 @@ async fn handle_message(
 async fn handle_message_inner(
     session: &Arc<Session>, scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
+    initial_run: &mut bool,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     match message {
@@ -894,9 +895,22 @@ async fn handle_message_inner(
                 };
                 switched
             };
-            // Into server mode, the program restarts as one; out of it, the
-            // running server stops — the same path an edit takes.
-            if switched {
+            if std::mem::take(initial_run) {
+                // The connection's first settings start its first run, with
+                // them — or, with Auto Run off, no run at all.
+                let version = session.current().await.version;
+                if auto_run {
+                    scheduler.run(version, Some(session.language)).await;
+                } else {
+                    let _ = outbox.send(ServerEvent::RunStateEvent {
+                        document_version: version,
+                        run_id: None,
+                        state: RunState::Idle,
+                    });
+                }
+            } else if switched {
+                // Into server mode, the program restarts as one; out of it,
+                // the running server stops — the same path an edit takes.
                 scheduler.document_updated(None).await;
             }
             Ok(())
@@ -1042,6 +1056,69 @@ mod tests {
         assert!(session.runtime_connected.load(Ordering::SeqCst));
         assert!(!state.sessions.destroy_if_idle(&session.id, 1).await);
         assert!(state.sessions.is_registered(&session).await);
+    }
+
+    fn settings(auto_run: bool, timeout_ms: u64) -> Frame {
+        Frame::text(
+            serde_json::json!({
+                "type": "settings.update",
+                "sessionId": "test-session",
+                "autoRun": auto_run,
+                "autoInspect": true,
+                "debounceMs": 400,
+                "timeoutMs": timeout_ms,
+                "manualProbeIds": [],
+            })
+            .to_string(),
+        )
+    }
+
+    /// The timeout of every run the runner was asked for.
+    fn recording_runner() -> (Runner, Arc<std::sync::Mutex<Vec<u64>>>) {
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&runs);
+        let runner: Runner = Arc::new(move |_, _, _, settings: SessionSettings, _, _| {
+            seen.lock().unwrap().push(settings.timeout_ms);
+            Box::pin(async { None }) as RunnerFuture
+        });
+        (runner, runs)
+    }
+
+    /// The first run used to start before the client's settings were read:
+    /// Auto Run off still ran on every open and reattach, and a 10 s
+    /// timeout was 2 s for that run.
+    #[tokio::test]
+    async fn the_first_run_waits_for_the_clients_settings_and_obeys_them() {
+        let (state, session) = registered_session().await;
+        let (runner, runs) = recording_runner();
+        let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+
+        let mut client = connect(&url).await;
+        until("the socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(runs.lock().unwrap().is_empty(), "nothing runs before the settings");
+        client.send(settings(true, 10_000)).await.unwrap();
+        until("the first run starts", || !runs.lock().unwrap().is_empty()).await;
+        assert_eq!(*runs.lock().unwrap(), [10_000], "with the client's timeout");
+        // Later settings are settings, not another first run.
+        client.send(settings(true, 5_000)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(runs.lock().unwrap().len(), 1);
+        drop(client);
+
+        // Reattached with Auto Run off: told it is idle, and nothing runs.
+        until("the first socket is gone", || !session.runtime_connected.load(Ordering::SeqCst)).await;
+        let mut client = connect(&url).await;
+        client.send(settings(false, 10_000)).await.unwrap();
+        loop {
+            match next_frame(&mut client).await {
+                Some(Frame::Text(text)) if text.contains("\"run.state\"") && text.contains("\"idle\"") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("expected an idle run state, got {other:?}"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(runs.lock().unwrap().len(), 1, "Auto Run off runs nothing on reattach");
     }
 
     /// A peer that stops answering pings is gone, whatever TCP thinks; one
