@@ -53,6 +53,10 @@ pub enum RunnerEvent {
     },
 }
 
+/// Unbounded, and need not be bounded: its one reader, the scheduler's
+/// forwarder, moves each event on to the connection's outbox at once and
+/// never waits on the socket. The outbox is where a slow socket's backlog
+/// is bounded (`domain::outbox`).
 pub type Events = UnboundedSender<RunnerEvent>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

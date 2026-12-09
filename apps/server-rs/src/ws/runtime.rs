@@ -90,7 +90,7 @@ async fn serve_runtime(
     }
     session.runtime_connected.store(true, Ordering::SeqCst);
 
-    let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    let (outbox_tx, mut outbox_rx) = crate::domain::outbox::channel();
     let scheduler = new_scheduler(Arc::clone(&session), outbox_tx.clone());
     state
         .lsp_registry
@@ -390,7 +390,7 @@ struct DepsControl {
 /// after every change instead of caching it.
 async fn send_deps_catalog(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
 ) {
     let language = session.language;
     let Some(support) = crate::languages::deps::support(language) else {
@@ -429,7 +429,7 @@ async fn send_deps_catalog(
 fn install_then_run(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     deps: &DepsControl,
     settings_arrived: &tokio_util::sync::CancellationToken,
     names: Vec<crate::protocol::DependencyName>,
@@ -482,7 +482,7 @@ fn install_then_run(
 /// reaches both child processes, so closing the tab leaves no headless npm.
 fn spawn_deps_command(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     deps: &DepsControl,
     name: crate::protocol::DependencyName,
     installing: bool,
@@ -513,7 +513,7 @@ fn spawn_deps_command(
 /// holds it; `None` if this socket closed while waiting.
 async fn wait_for_workspace(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     if crate::languages::deps::workspace_busy(&session.root) {
@@ -527,7 +527,7 @@ async fn wait_for_workspace(
 
 async fn run_deps_command(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     name: crate::protocol::DependencyName,
     installing: bool,
     cancel: tokio_util::sync::CancellationToken,
@@ -707,7 +707,7 @@ async fn run_deps_command(
 async fn handle_message(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     collab: &crate::domain::collab::Collab,
     deps: &DepsControl,
     first_settings: &mut FirstSettings,
@@ -776,7 +776,7 @@ async fn forward_workspace_changes(
     workspace: String,
     shared_state: Arc<AppState>,
     peer_session: Arc<Session>,
-    outbox_tx: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox_tx: crate::domain::scheduler::Outbox,
 ) {
     let own_id = peer_session.id.clone();
     // The files on disk and the revision they are at, read under the edit
@@ -854,7 +854,7 @@ async fn forward_workspace_changes(
 /// the server now holds, so the client can undo it.
 async fn refuse_conflict(
     session: &Arc<Session>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     path: &str,
     version: Option<u64>,
     file_operation: bool,
@@ -873,7 +873,7 @@ async fn refuse_conflict(
 
 async fn handle_message_inner(
     session: &Arc<Session>, scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
+    outbox: &crate::domain::scheduler::Outbox, deps: &DepsControl,
     first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
@@ -1040,7 +1040,7 @@ async fn handle_message_inner(
 async fn after_store_change(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
-    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    outbox: &crate::domain::scheduler::Outbox,
     version: u64,
     catalog: Option<Vec<crate::protocol::ProjectFile>>,
     path: &str,
@@ -1362,7 +1362,7 @@ mod tests {
             changes.send(edit(revision)).unwrap();
         }
         drop(changes);
-        let (outbox, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, mut events) = crate::domain::outbox::channel();
         forward_workspace_changes(receiver, "w".into(), state, session, outbox).await;
 
         match events.recv().await {
@@ -1396,8 +1396,8 @@ mod message_tests {
     struct Harness {
         session: Arc<Session>,
         scheduler: Arc<RunScheduler>,
-        outbox: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-        events: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+        outbox: crate::domain::scheduler::Outbox,
+        events: crate::domain::outbox::OutboxReceiver,
         collab: crate::domain::collab::Collab,
         deps: DepsControl,
         first: FirstSettings,
@@ -1416,7 +1416,7 @@ mod message_tests {
         session.workspace_id = Some(WORKSPACE.into());
         let session = Arc::new(session);
         session.refresh_files().await.expect("read the workspace");
-        let (outbox, events) = tokio::sync::mpsc::unbounded_channel();
+        let (outbox, events) = crate::domain::outbox::channel();
         let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture);
         let scheduler = RunScheduler::with_runner(Arc::clone(&session), outbox.clone(), runner);
         Harness {
