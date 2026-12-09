@@ -42,9 +42,23 @@ fn existing_ancestor(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::NotFound, format!("{} has no existing ancestor", path.display())))
 }
 
-/// Whether `path` is the root itself, however it is spelled.
+/// Whether `path` is the root itself, however it is spelled — but never a
+/// symlink inside it that points back at it: `generated -> .` would
+/// otherwise pass as the root, and emptying "generated" would empty the
+/// workspace.
 fn is_root(canonical_root: &Path, path: &Path) -> bool {
-    std::fs::canonicalize(path).is_ok_and(|real| real == canonical_root)
+    if !std::fs::canonicalize(path).is_ok_and(|real| real == canonical_root) {
+        return false;
+    }
+    // An alias of the root from outside it (`/tmp` → `/private/tmp`) is
+    // the root; a link planted inside it is not.
+    let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let planted = link
+        && path
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent.starts_with(canonical_root));
+    !planted
 }
 
 /// Errors unless every existing directory on the way to `path` resolves
@@ -129,18 +143,54 @@ pub async fn read(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Streams an open file to `to` under `root`, through the same fresh
+/// temporary file and rename as `write` — never the whole file in memory:
+/// a program can grow a tracked file to any size before the next copy.
+async fn copy_from(root: &Path, mut source: tokio::fs::File, to: &Path) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let parent = to
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    create_dir_all(root, parent).await?;
+    let temporary = parent.join(format!(
+        ".atomis-{}-{}.tmp",
+        std::process::id(),
+        crate::util::random_hex(8)
+    ));
+    let result = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await?;
+        tokio::io::copy(&mut source, &mut file).await?;
+        file.flush().await?;
+        drop(file);
+        tokio::fs::rename(&temporary, to).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    result
+}
+
 /// Copies a file the server trusts (a template, a runtime) to `to` under
 /// `root`.
 pub async fn copy_in(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    let bytes = tokio::fs::read(from).await?;
-    write(root, to, bytes, None).await
+    copy_from(root, tokio::fs::File::open(from).await?, to).await
 }
 
 /// Copies a file from under `root` to elsewhere under `root`; neither side
 /// is followed through a symlink.
 pub async fn copy_within(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    let bytes = read(root, from).await?;
-    write(root, to, bytes, None).await
+    check(root, from)?;
+    let source = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(from)
+        .await?;
+    copy_from(root, source, to).await
 }
 
 /// Removes a file (or the symlink itself, never its target).
@@ -172,6 +222,15 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).expect("root");
         std::fs::create_dir_all(&outside).expect("outside");
         (base, root, outside)
+    }
+
+    #[test]
+    fn a_link_back_to_the_root_is_not_the_root() {
+        let (base, root, _) = scratch("rootlink");
+        symlink(".", root.join("generated")).expect("link");
+        assert!(check_no_follow(&root, &root.join("generated")).is_err());
+        assert!(check_no_follow(&root, &root).is_ok());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]

@@ -107,6 +107,18 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
             .await;
         };
         let binary = root.join("target").join("atomis-go.test");
+        // `go test -c` with nothing to build succeeds without writing a
+        // binary: an old one left here would run in its place.
+        match crate::exec::beneath::remove_file(&root, &binary).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return supervisor::ProcessResult {
+                    exit_code: Some(1),
+                    stderr: format!("could not clear the previous test binary: {error}"),
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        }
         let compile = supervisor::run(
             "go",
             &[
@@ -121,12 +133,14 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
             options(compile_sandbox, root.clone()),
         )
         .await;
-        if compile.exit_code != Some(0) {
+        if compile.exit_code != Some(0) || !binary.exists() {
             return compile;
         }
         supervisor::run(
             &test2json.to_string_lossy(),
             &[
+                // -t: timestamps, which carry each test's elapsed time.
+                "-t".into(),
                 binary.to_string_lossy().into_owned(),
                 "-test.v=test2json".into(),
                 "-test.count=1".into(),
