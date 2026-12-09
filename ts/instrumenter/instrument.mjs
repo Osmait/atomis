@@ -218,7 +218,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 				column: at.column,
 				variable,
 				value: variable && conditional
-					? `(() => { try { return ${variable}; } catch { return undefined; } })()`
+					? `(() => { try { return ${variable}; } catch { return void 0; } })()`
 					: variable,
 			});
 			ts.forEachChild(node, visit);

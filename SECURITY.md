@@ -35,8 +35,12 @@ browser.
 ## What the sandbox does and does not do
 
 On Linux 6.7+ with Landlock, every process a session spawns is confined to its
-own workspace and refused TCP. `pnpm run doctor` reports what your kernel
-actually enforces. Everywhere else — macOS, older kernels, or with the toggle
+own workspace and refused TCP. Newer kernels close more, because the ruleset
+asks for the newest Landlock ABI and the kernel enforces what it knows:
+signals to processes outside the sandbox and abstract Unix sockets (ABI 6),
+pathname Unix sockets outside the workspace — the D-Bus session bus included
+(ABI 9), and UDP for code without network access (ABI 10). On older kernels
+those stay open. `pnpm run doctor` reports what your kernel actually enforces. Everywhere else — macOS, older kernels, or with the toggle
 off — **your code runs with your permissions**.
 
 The sandbox confines the code you run. It does not confine the server: the

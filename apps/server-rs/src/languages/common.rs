@@ -2,6 +2,7 @@
 //! languages in the Node server) and the instrumented-program execution with
 //! marker parsing + probe NDJSON.
 
+use crate::exec::beneath;
 use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
@@ -75,10 +76,10 @@ pub async fn instrument_files(
         let source_path = session.root.join("src").join(&file.path);
         let output_path = session.root.join("generated").join(&file.path);
         if let Some(parent) = output_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+            let _ = beneath::create_dir_all(&session.root, parent).await;
         }
         if !(config.instruments)(&file.path) {
-            let _ = tokio::fs::copy(&source_path, &output_path).await;
+            let _ = beneath::copy_within(&session.root, &source_path, &output_path).await;
             continue;
         }
         file_id += 1;
@@ -280,23 +281,16 @@ async fn instrument_with_worker(
     )
     .await?;
     if let Some(generated) = &answer.generated {
-        write_private(output_path, generated).await.ok()?;
-        write_private(source_map_path, &answer.json).await.ok()?;
+        write_private(&session.root, output_path, generated).await.ok()?;
+        write_private(&session.root, source_map_path, &answer.json).await.ok()?;
     }
     Some(answer.json)
 }
 
-/// Owner-only, like the instrumenters' own writes.
-async fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .await?;
-    file.write_all(text.as_bytes()).await
+/// Owner-only, like the instrumenters' own writes, and never through a
+/// link the program left in `generated/`.
+async fn write_private(root: &std::path::Path, path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    beneath::write(root, path, text, Some(0o600)).await
 }
 
 /// A parser lock: a panic while one was held already failed the run.

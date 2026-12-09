@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use crate::exec::beneath;
 use std::path::{Path, PathBuf};
 
 use crate::protocol::{Language, LANGUAGES};
@@ -364,16 +365,19 @@ pub fn lsp_args(language: Language, root: &Path) -> Vec<String> {
 /// Files Atomis owns are refreshed on every attach so a workspace picks up
 /// template fixes. Manifests are NOT: they are where dependencies live, and
 /// overwriting one would silently drop everything the user added.
-async fn copy_once(from: PathBuf, to: PathBuf) -> std::io::Result<u64> {
-    if tokio::fs::try_exists(&to).await.unwrap_or(false) {
-        return Ok(0);
+/// Leaves whatever is there — a link included, which is never followed.
+async fn copy_once(root: &Path, from: PathBuf, to: PathBuf) -> std::io::Result<()> {
+    if tokio::fs::symlink_metadata(&to).await.is_ok() {
+        return Ok(());
     }
-    tokio::fs::copy(from, to).await
+    beneath::copy_in(root, &from, &to).await
 }
 
 pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
     let source = project_root();
-    let copy = |from: PathBuf, to: PathBuf| async move { tokio::fs::copy(from, to).await };
+    // Every write lands through `beneath`: these names are fixed, and a
+    // program run in the workspace could have left a link at any of them.
+    let copy = |from: PathBuf, to: PathBuf| async move { beneath::copy_in(root, &from, &to).await };
     match language {
         Language::Zig => {
             copy(
@@ -382,6 +386,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
             )
             .await?;
             copy_once(
+                root,
                 source.join("zig/session-template/build.zig.zon"),
                 root.join("build.zig.zon"),
             )
@@ -401,10 +406,11 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 root.join("runzig_test_runner.zig"),
             )
             .await?;
-            tokio::fs::write(root.join("test_root.zig"), "comptime {}\n").await?;
+            beneath::write(root, &root.join("test_root.zig"), "comptime {}\n", None).await?;
         }
         Language::Rust => {
             copy_once(
+                root,
                 source.join("rust/session-template/Cargo.toml"),
                 root.join("Cargo.toml"),
             )
@@ -417,6 +423,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
         }
         Language::Go => {
             copy_once(
+                root,
                 source.join("go/session-template/go.mod"),
                 root.join("go.mod"),
             )
@@ -429,6 +436,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
         }
         Language::Ts => {
             copy_once(
+                root,
                 source.join("ts/session-template/package.json"),
                 root.join("package.json"),
             )
@@ -462,7 +470,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 .expect("static json")
                 .replace("  ", "\t")
             );
-            tokio::fs::write(root.join("tsconfig.json"), tsconfig).await?;
+            beneath::write(root, &root.join("tsconfig.json"), tsconfig, None).await?;
         }
         Language::Py => {
             copy(
@@ -471,6 +479,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
             )
             .await?;
             copy_once(
+                root,
                 source.join("python/session-template/pyproject.toml"),
                 root.join("pyproject.toml"),
             )

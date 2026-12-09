@@ -62,9 +62,11 @@ pub async fn run(
         .filter(|f| f.path.to_lowercase().ends_with(".zig"))
         .map(|f| format!("    _ = @import(\"src/{}\");\n", f.path.replace('"', "\\\"")))
         .collect();
-    if tokio::fs::write(
-        session.root.join("test_root.zig"),
+    if crate::exec::beneath::write(
+        &session.root,
+        &session.root.join("test_root.zig"),
         format!("comptime {{\n{test_imports}}}\n"),
+        None,
     )
     .await
     .is_err()
@@ -85,10 +87,10 @@ pub async fn run(
         let source_path = session.root.join("src").join(&file.path);
         let output_path = session.root.join("generated").join(&file.path);
         if let Some(parent) = output_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+            let _ = crate::exec::beneath::create_dir_all(&session.root, parent).await;
         }
         if !file.path.to_lowercase().ends_with(".zig") {
-            let _ = tokio::fs::copy(&source_path, &output_path).await;
+            let _ = crate::exec::beneath::copy_within(&session.root, &source_path, &output_path).await;
             continue;
         }
         file_id += 1;
@@ -455,7 +457,7 @@ async fn run_executable(
                 cancel: cancel.clone(),
                 probe_fd: true,
                 env: session.program_env(settings),
-                sandbox: session.sandbox(settings),
+                sandbox: session.program_sandbox(settings),
                 callbacks: StreamCallbacks {
                     stdout: Some(Box::new({
                         let events = run_events.clone();
@@ -661,7 +663,7 @@ async fn run_tests(
             cancel: cancel.clone(),
             probe_fd: true,
             env: Vec::new(),
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             callbacks: StreamCallbacks {
                 stdout: None,
                 stderr: Some(Box::new(move |chunk: &str| {

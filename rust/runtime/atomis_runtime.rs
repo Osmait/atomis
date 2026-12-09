@@ -170,9 +170,10 @@ pub fn emit_probe(
 
 pub fn emit_log(fd: i32, file_id: u32, line: u32, column: u32) {
     let marker = format!("\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}\u{1f}");
-    let guard = LOCK.lock();
+    // No LOCK here: stdout/stderr have their own, and holding ours while
+    // waiting for theirs deadlocked against a thread that held stdout and
+    // then reached a probe.
     write_fd(fd, marker.as_bytes());
-    drop(guard);
 }
 
 pub fn emit_log_loop(
@@ -196,9 +197,7 @@ pub fn emit_log_loop(
     let marker = format!(
         "\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}:{loop_line}:{loop_column}:{variable}:{preview}\u{1f}"
     );
-    let guard = LOCK.lock();
     write_fd(fd, marker.as_bytes());
-    drop(guard);
 }
 
 #[macro_export]

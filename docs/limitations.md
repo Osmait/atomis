@@ -71,10 +71,13 @@
   confined to the workspace. npm (and any manager that runs install
   scripts) executes third-party code during it — confined, but executed;
   the UI says so before you press install.
-- **What the network rules do NOT cover**: Landlock restricts TCP bind and
-  connect only, so UDP — DNS lookups included — still works from sandboxed
-  code. A unit test pins this boundary so the claim stays honest; closing it
-  needs a seccomp filter (not implemented).
+- **What the network rules do NOT cover**: before Landlock ABI 10 only TCP
+  bind and connect are restricted, so UDP — DNS lookups
+  included — still works from sandboxed code. From ABI 10 a program without
+  network access is refused UDP too; a dependency install keeps it, to look
+  registries up. Signals and abstract sockets are scoped from ABI 6, pathname
+  Unix sockets from ABI 9; below those they stay open. Unit tests pin each
+  boundary so the claim stays honest.
 - The sandbox raises the bar substantially but **is not a virtual machine**:
   kernel bugs and side channels are out of scope, and with the toggle off
   code runs with the user's full permissions (the UI says so).

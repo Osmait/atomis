@@ -81,13 +81,10 @@ pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
 pub async fn write_meta(dir: &Path, meta: &WorkspaceMeta) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     // Write then rename, like preferences: a concurrent `list()` reads the
-    // previous meta whole, never half of the new one (half parses as no
-    // meta at all, and the workspace vanishes from the picker).
-    let temporary = dir.join(format!("{META_FILE}.tmp"));
-    tokio::fs::write(&temporary, raw)
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::rename(&temporary, dir.join(META_FILE))
+    // meta at all, and the workspace vanishes from the picker). Through
+    // `beneath`, because a program run in this workspace could have planted
+    // a link at any fixed name here.
+    crate::exec::beneath::write(dir, &dir.join(META_FILE), raw, None)
         .await
         .map_err(|e| e.to_string())
 }
@@ -149,10 +146,14 @@ pub async fn delete(id: &str) -> Result<(), String> {
 /// Symlinks are skipped outright: `src/x → /etc/anything` must not come
 /// back as the "content" of a project file, and the store's own limits
 /// apply here the same as they do to every later edit — a snapshot too big
-/// to ever commit is not worth building.
-pub async fn read_sources(source_root: &Path) -> Vec<(String, String)> {
+/// to ever commit is not worth building. `source_root` itself must resolve
+/// inside `root`: a program can replace `src` with a link to anywhere.
+pub async fn read_sources(root: &Path, source_root: &Path) -> Vec<(String, String)> {
     use crate::protocol::{MAX_PROJECT_BYTES, MAX_PROJECT_FILES};
     let mut found = Vec::new();
+    if crate::exec::beneath::check_no_follow(root, source_root).is_err() {
+        return found;
+    }
     let mut total_bytes = 0usize;
     let mut pending = vec![source_root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -180,7 +181,8 @@ pub async fn read_sources(source_root: &Path) -> Vec<(String, String)> {
             let Some(relative) = relative.to_str() else {
                 continue;
             };
-            if let Ok(source) = tokio::fs::read_to_string(&path).await {
+            let source = crate::exec::beneath::read(root, &path).await.map(String::from_utf8);
+            if let Ok(Ok(source)) = source {
                 if total_bytes + source.len() > MAX_PROJECT_BYTES {
                     continue;
                 }
@@ -282,7 +284,7 @@ mod tests {
         tokio::fs::write(src.join("main.zig"), b"real").await.unwrap();
         tokio::fs::symlink(&secret, src.join("sneaky.txt")).await.unwrap();
 
-        let sources = read_sources(&src).await;
+        let sources = read_sources(&root, &src).await;
         assert!(
             !sources.iter().any(|(path, _)| path == "sneaky.txt"),
             "a symlink's target is not workspace content"
@@ -296,8 +298,21 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let sources = read_sources(&src).await;
+        let sources = read_sources(&root, &src).await;
         assert_eq!(sources.len(), crate::protocol::MAX_PROJECT_FILES);
         tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_src_swapped_for_a_link_reads_as_empty() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let outside = root.with_extension("outside");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(outside.join("id_rsa"), b"secret").await.unwrap();
+        tokio::fs::symlink(&outside, root.join("src")).await.unwrap();
+        assert!(read_sources(&root, &root.join("src")).await.is_empty());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+        tokio::fs::remove_dir_all(&outside).await.unwrap();
     }
 }

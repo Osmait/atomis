@@ -312,7 +312,7 @@ pub async fn run(
         &cancel,
         &events,
         ExecuteConfig {
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             command: "node".to_string(),
             args: vec![
                 "--import".into(),
@@ -419,7 +419,7 @@ fn start_tests(
     args.extend(test_files);
     let cwd = session.root.join("src");
     let timeout = (settings.timeout_ms + 5000).max(10_000);
-    let sandbox = session.sandbox(settings);
+    let sandbox = session.program_sandbox(settings);
     let cancel = cancel.clone();
     TestRun(tokio::spawn(async move {
         supervisor::run(

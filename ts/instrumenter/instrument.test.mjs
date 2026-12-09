@@ -158,6 +158,11 @@ let x = 1;
 do { console.log("in"); const x = 0; } while (x-- > 0);
 `);
 	assert.deepEqual(run.logs, ["in", "in"]);
+	const shadowed = runInstrumented(`
+let x = 1;
+do { console.log("in"); const x = 0; const undefined = 0; } while (x-- > 0);
+`);
+	assert.deepEqual(shadowed.logs, ["in", "in"]);
 });
 
 test("markers after a brace-less if, else or loop body stay inside it", () => {

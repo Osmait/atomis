@@ -116,7 +116,7 @@ async fn runtime_pch(
         .join("cfamily/runtime")
         .join(config.runtime_header);
     let target = session.root.join("target");
-    if tokio::fs::create_dir_all(&target).await.is_err() {
+    if crate::exec::beneath::create_dir_all(&session.root, &target).await.is_err() {
         return (None, 0.0);
     }
     let pch = target.join(format!("{}-runtime.pch", config.runtime_header));
@@ -160,7 +160,7 @@ async fn runtime_pch(
     )
     .await;
     if result.exit_code == Some(0) {
-        let _ = tokio::fs::write(&stamp_path, &stamp).await;
+        let _ = crate::exec::beneath::write(&session.root, &stamp_path, &stamp, None).await;
         (Some(pch), result.duration_ms)
     } else {
         (None, result.duration_ms)
@@ -532,7 +532,7 @@ pub async fn run(
         &cancel,
         &events,
         ExecuteConfig {
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             command: executable.to_string_lossy().into_owned(),
             args: Vec::new(),
             cwd: session.root.join("src"),
@@ -612,7 +612,7 @@ async fn run_tests(
         "cpp"
     };
     let test_main_path = session.root.join("generated").join(config.test_main_name);
-    let _ = tokio::fs::write(&test_main_path, build_test_main(catalog, config)).await;
+    let _ = crate::exec::beneath::write(&session.root, &test_main_path, build_test_main(catalog, config), None).await;
     // The run's snapshot, not `session.current()`: an edit landing during
     // the Running phase must not swap the file list under a catalog whose
     // ids were already announced for the old one.
@@ -828,7 +828,7 @@ async fn run_tests(
                 cancel: cancel.clone(),
                 probe_fd: true,
                 env: Vec::new(),
-                sandbox: session.sandbox(settings),
+                sandbox: session.program_sandbox(settings),
                 callbacks: StreamCallbacks {
                     stdout: None,
                     stderr: Some(Box::new(move |chunk: &str| {
