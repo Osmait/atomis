@@ -633,12 +633,13 @@ impl LspProxy {
                 let _ = child.start_kill();
                 return;
             }
-            state.stdin = stdin.map(spawn_stdin_writer);
+            state.generation += 1;
+            let generation = state.generation;
+            state.stdin = stdin.map(|stdin| spawn_stdin_writer(stdin, Arc::downgrade(self), generation));
             state.child_pid = child.id().map(|pid| pid as i32);
             // Before the reader starts: a framing error kills through it.
             state.signals = Some(signals);
-            state.generation += 1;
-            state.generation
+            generation
         };
 
         if let Some(mut stderr) = stderr {
@@ -1079,14 +1080,25 @@ impl StdinPermit<'_> {
     }
 }
 
-/// Writes queued frames into a language server's stdin until the server
-/// goes or every sender is dropped.
-fn spawn_stdin_writer(mut stdin: tokio::process::ChildStdin) -> StdinQueue {
+/// Writes queued frames into the stdin of `proxy`'s server of `generation`
+/// until the server goes or every sender is dropped.
+fn spawn_stdin_writer(
+    mut stdin: tokio::process::ChildStdin,
+    proxy: std::sync::Weak<LspProxy>,
+    generation: u64,
+) -> StdinQueue {
     let (queue, mut frames) = StdinQueue::new(STDIN_QUEUE, STDIN_BUDGET);
     tokio::spawn(async move {
         // The frame's bytes count until it is written.
         while let Some((frame, _bytes)) = frames.recv().await {
             if stdin.write_all(&frame).await.is_err() {
+                // The server missed this frame and misses every one after
+                // it, so what the proxy keeps for a replay no longer says
+                // what the server has: the next editor would be told all is
+                // well. Stopped, it restarts afresh, as from any crash.
+                if let Some(proxy) = proxy.upgrade() {
+                    proxy.kill_server(generation).await;
+                }
                 break;
             }
         }
@@ -1578,6 +1590,24 @@ mod proxy_tests {
             "a frame at the editor's bound must still pass"
         );
         fresh.close().await;
+    }
+
+    /// A write to the server's stdin that failed stopped the writer and
+    /// dropped what was queued, but left the handshake for a replay: the
+    /// next editor was answered by a server that would never hear from it.
+    #[tokio::test]
+    async fn a_server_whose_stdin_fails_is_restarted_not_replayed() {
+        let proxy = proxy();
+        let ready = proxy.session.root.join("stdin-closed");
+        // Closes its stdin, and stays.
+        proxy
+            .adopt(fake_server(&format!("exec 0<&-; : > '{}'; exec sleep 30", ready.display())), "sh")
+            .await;
+        initialized_with(&proxy, &["file:///ws/src/a.zig"]).await;
+        until("the server to close its stdin", async || ready.exists()).await;
+        proxy.to_server(&did("textDocument/didOpen", "file:///ws/src/b.zig")).await;
+        until("the replay to be dropped", async || proxy.state.lock().await.handshake.result.is_none()).await;
+        proxy.close().await;
     }
 
     /// The stop signals went to the stored pid, which the exit watcher
