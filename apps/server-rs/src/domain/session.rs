@@ -1667,16 +1667,16 @@ mod document_store_tests {
     async fn an_update_must_move_the_version_forward() {
         let (session, root) = store(&[("main.zig", "old")]).await;
         for stale in [0, 1] {
-            let refused = session.update(stale, "main.zig", "stale").await.unwrap_err();
+            let refused = session.update(stale, "main.zig", "stale".into()).await.unwrap_err();
             assert!(refused.starts_with("Regressive document version"), "{refused}");
         }
-        let saved = session.update(2, "main.zig", "new").await.expect("update");
-        assert_eq!((saved.version, saved.source.as_str()), (2, "new"));
+        let saved = session.update(2, "main.zig", "new".into()).await.expect("update");
+        assert_eq!(saved, 2);
         assert_eq!(tokio::fs::read_to_string(root.join("src/main.zig")).await.unwrap(), "new");
         // The same version twice is a replay, not a new edit.
-        assert!(session.update(2, "main.zig", "again").await.is_err());
+        assert!(session.update(2, "main.zig", "again".into()).await.is_err());
         // A file the store does not hold is not created by an update.
-        assert_eq!(session.update(3, "ghost.zig", "x").await.unwrap_err(), "File does not exist: ghost.zig");
+        assert_eq!(session.update(3, "ghost.zig", "x".into()).await.unwrap_err(), "File does not exist: ghost.zig");
         assert!(!root.join("src/ghost.zig").exists());
         let current = session.current().await;
         assert_eq!((current.version, current.source.as_str()), (2, "new"));
@@ -1737,7 +1737,7 @@ mod document_store_tests {
         assert!(!root.join("src/one-more.zig").exists());
 
         let huge = "x".repeat(MAX_PROJECT_BYTES + 1);
-        let refused = session.update(2, "main.zig", &huge).await.unwrap_err();
+        let refused = session.update(2, "main.zig", huge).await.unwrap_err();
         assert_eq!(refused, format!("Project source exceeds {MAX_PROJECT_BYTES} bytes"));
         assert_eq!(tokio::fs::read_to_string(root.join("src/main.zig")).await.unwrap(), "x");
         assert_eq!(session.current().await.version, 1);

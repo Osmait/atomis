@@ -1236,6 +1236,7 @@ mod tests {
         assert_eq!(started.len(), 2, "both compiles ran side by side");
         for pid in started {
             // Reaped by the time the build returned: the pid is gone.
+            // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
             assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "compiler {pid} outlived the build");
         }
     }
