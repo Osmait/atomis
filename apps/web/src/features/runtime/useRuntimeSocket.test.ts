@@ -574,6 +574,8 @@ describe("useRuntimeSocket", () => {
 		act(() => socket()?.disconnects(WORKSPACE_DELETING_CLOSE_CODE));
 		// Not the end yet: the deletion may fail.
 		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("being deleted"));
+		// But its run was stopped with the socket, and nothing will say so.
+		expect(handleRuntimeEvent).toHaveBeenCalledWith({ type: "run.state", documentVersion: options.versionRef.current, state: "cancelled" });
 		await act(() => vi.advanceTimersByTimeAsync(1000));
 		expect(FakeWebSocket.instances).toHaveLength(2);
 		act(() => socket()?.disconnects(WORKSPACE_DELETING_CLOSE_CODE));

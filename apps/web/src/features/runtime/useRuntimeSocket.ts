@@ -620,6 +620,12 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				return;
 			}
 
+			// A deletion stops the run with the socket, and as with a
+			// takeover nothing will come to say so: stop showing it as running
+			// now, while recovery finds out how the deletion ends.
+			if (event.code === WORKSPACE_DELETING_CLOSE_CODE)
+				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
+
 			const attempt = (retryRef.current += 1);
 			const delay = Math.min(1000 * 2 ** (attempt - 1), MAX_RETRY_MS);
 			// The workspace is being deleted, from here or elsewhere. Not
