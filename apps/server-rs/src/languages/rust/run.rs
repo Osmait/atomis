@@ -88,7 +88,7 @@ async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, canc
         )
     };
     let complete = fetch(true).await.exit_code == Some(0)
-        || (settings.network && fetch(false).await.exit_code == Some(0));
+        || (settings.network && !cancel.is_cancelled() && fetch(false).await.exit_code == Some(0));
     if complete && !cancel.is_cancelled() {
         let _ = crate::exec::beneath::write(&session.root, &stamp, &lock, None).await;
     }
