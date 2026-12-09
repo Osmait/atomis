@@ -46,19 +46,22 @@ fn locks_downloaded_crates(lock: &str) -> bool {
 ///
 /// Done is a stamp written after a fetch succeeded, never the directory:
 /// an interrupted fetch (or the background test build) leaves it behind
-/// half full. An offline fetch first settles a cache that is complete
-/// without touching the network; only a failed one goes online. A failure
-/// is left to the build, which reports the missing crate, and is retried
-/// on the next run.
+/// half full. The stamp holds the lock file it was written for, so a lock
+/// that changed since (a `cargo add` whose fetch failed) is checked again.
+/// An offline fetch first settles a cache that is complete without
+/// touching the network; only a failed one goes online, and only when the
+/// session allows network — otherwise the Dependencies install step is the
+/// way to fetch. A failure is left to the build, which reports the missing
+/// crate, and is retried on the next run.
 async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) {
     let stamp = session.root.join(".cargo-home").join(".atomis-restored");
-    if stamp.exists() {
-        return;
-    }
     let Ok(lock) = crate::exec::beneath::read(&session.root, &session.root.join("Cargo.lock")).await else {
         return;
     };
     if !locks_downloaded_crates(&String::from_utf8_lossy(&lock)) {
+        return;
+    }
+    if crate::exec::beneath::read(&session.root, &stamp).await.is_ok_and(|stamped| stamped == lock) {
         return;
     }
     let args = vec!["fetch".to_string()];
@@ -84,9 +87,10 @@ async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, canc
             },
         )
     };
-    let complete = fetch(true).await.exit_code == Some(0) || fetch(false).await.exit_code == Some(0);
+    let complete = fetch(true).await.exit_code == Some(0)
+        || (settings.network && fetch(false).await.exit_code == Some(0));
     if complete && !cancel.is_cancelled() {
-        let _ = crate::exec::beneath::write(&session.root, &stamp, "", None).await;
+        let _ = crate::exec::beneath::write(&session.root, &stamp, &lock, None).await;
     }
 }
 
