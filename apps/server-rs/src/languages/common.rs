@@ -747,6 +747,30 @@ fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
         .collect()
 }
 
+/// The instrumented copy of a project file, read only to line its columns
+/// up with the source. Program code (a test run) can write the workspace,
+/// so the read stays under the root, follows no link, refuses anything but
+/// a regular file without blocking on it, and stops at a source's size.
+fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let path = root.join("generated").join(rest);
+    crate::exec::beneath::check(root, &path).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(LIMIT).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// Rewrites compiler columns into the editor's, so a squiggle lands on its
 /// token and dedupes against the language server's own entry: Monaco and
 /// the language servers count UTF-16 code units of the line the user
@@ -774,7 +798,7 @@ pub fn editor_columns(
         let compiled = if generated {
             compiled_sources
                 .entry(rest.to_string())
-                .or_insert_with(|| std::fs::read_to_string(root.join("generated").join(rest)).ok())
+                .or_insert_with(|| read_generated_copy(root, rest))
                 .as_deref()
         } else {
             None
@@ -1130,6 +1154,34 @@ mod editor_column_tests {
         assert_eq!(astral[0].column, 15);
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn a_generated_copy_the_program_replaced_is_never_followed_or_waited_on() {
+        let source = "package main\n\nfunc main() {\n\tx := undefinedVar\n}\n";
+        let (root, files) = project(source, None);
+        let generated = root.join("generated");
+        std::fs::create_dir_all(&generated).unwrap();
+        // A FIFO in its place would block a plain read forever.
+        let fifo = std::ffi::CString::new(generated.join("main.go").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (root_for_thread, files_for_thread) = (root.clone(), files.clone());
+        std::thread::spawn(move || {
+            let mut diagnostics = vec![diagnostic(4, 7)];
+            editor_columns(&mut diagnostics, &root_for_thread, &files_for_thread, ColumnUnit::Bytes, true);
+            let _ = done_tx.send(diagnostics[0].column);
+        });
+        let column = done_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("blocked on a FIFO");
+        assert_eq!(column, 7);
+        // A link out of the workspace is not followed.
+        std::fs::remove_file(generated.join("main.go")).unwrap();
+        let outside = std::env::temp_dir().join(format!("atomis-outside-{}.go", std::process::id()));
+        std::fs::write(&outside, "package main\n\nfunc main() {\n\tpadding_padding_padding; x := undefinedVar\n}\n").unwrap();
+        std::os::unix::fs::symlink(&outside, generated.join("main.go")).unwrap();
+        assert!(read_generated_copy(&root, "main.go").is_none());
+        let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
