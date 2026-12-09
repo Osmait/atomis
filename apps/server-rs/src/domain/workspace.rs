@@ -152,35 +152,109 @@ pub async fn delete(id: &str) -> Result<(), String> {
     if read_meta(&dir).await.is_none() {
         return Err("Unknown workspace".to_string());
     }
-    tokio::fs::remove_dir_all(&dir)
-        .await
-        .map_err(|error| error.to_string())
+    remove_settling(&dir).await
+}
+
+/// `remove_dir_all`, retried while what was writing into the directory
+/// winds down: a compile server or a run that has just been told to stop
+/// can still add a file after the walk listed its folder, and the walk
+/// then fails with "Directory not empty".
+async fn remove_settling(dir: &Path) -> Result<(), String> {
+    const ATTEMPTS: u32 = 30;
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= ATTEMPTS {
+                    return Err(error.to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// How many directory entries a scan of `src/` looks at before it gives
+/// up: listing is cheap, but a program can fill `src/` with anything.
+const MAX_SCANNED_ENTRIES: usize = 16 * 1024;
+
+/// What `read_sources` found: the files a snapshot holds, and how many
+/// more there were that the store's limits left out.
+#[derive(Debug, Default)]
+pub struct Sources {
+    pub files: Vec<(String, String)>,
+    /// Files left out by `MAX_PROJECT_FILES` / `MAX_PROJECT_BYTES`. Symlinks
+    /// never count; binary files do once past the file cap, where nothing
+    /// is read to tell.
+    pub omitted: usize,
+    /// The scan of `src/` stopped at `MAX_SCANNED_ENTRIES`: more was left
+    /// out than `omitted` counts, how much is not known.
+    pub scan_truncated: bool,
+}
+
+impl Sources {
+    /// What the UI says about a workspace bigger than a snapshot can hold.
+    pub fn notice(&self) -> Option<String> {
+        use crate::protocol::{MAX_PROJECT_BYTES, MAX_PROJECT_FILES};
+        let limits = format!("{MAX_PROJECT_FILES} files, {} MiB", MAX_PROJECT_BYTES / (1024 * 1024));
+        if self.scan_truncated {
+            return Some(format!(
+                "src/ holds more than a project can show ({limits}): over {MAX_SCANNED_ENTRIES} entries, only part of it was looked at"
+            ));
+        }
+        (self.omitted > 0).then(|| {
+            format!(
+                "src/ holds more than a project can show ({limits}): {} file{} left out of the editor",
+                self.omitted,
+                if self.omitted == 1 { "" } else { "s" },
+            )
+        })
+    }
 }
 
 /// Visible sources of a workspace, as the session snapshot wants them.
-/// Walks `src/` depth first; anything unreadable as UTF-8 is skipped
-/// (binary assets are mirrored by the runners, not edited in the browser).
+/// Anything unreadable as UTF-8 is skipped (binary assets are mirrored by
+/// the runners, not edited in the browser).
+///
+/// `entry` is read first and never falls to the limits: every store commit
+/// requires it, so a workspace with more files than a snapshot holds lost
+/// it to readdir order and then refused every edit and run. The rest fill
+/// the limits in path order, so which files make the cut does not change
+/// from one refresh to the next.
 ///
 /// Symlinks are skipped outright: `src/x → /etc/anything` must not come
 /// back as the "content" of a project file, and the store's own limits
 /// apply here the same as they do to every later edit — a snapshot too big
 /// to ever commit is not worth building. `source_root` itself must resolve
 /// inside `root`: a program can replace `src` with a link to anywhere.
-pub async fn read_sources(root: &Path, source_root: &Path) -> Vec<(String, String)> {
+pub async fn read_sources(root: &Path, source_root: &Path, entry: &str) -> Sources {
+    read_sources_scanning(root, source_root, entry, MAX_SCANNED_ENTRIES).await
+}
+
+async fn read_sources_scanning(root: &Path, source_root: &Path, entry: &str, max_scanned: usize) -> Sources {
     use crate::protocol::{MAX_PROJECT_BYTES, MAX_PROJECT_FILES};
-    let mut found = Vec::new();
+    let mut sources = Sources::default();
     if crate::exec::beneath::check_no_follow(root, source_root).is_err() {
-        return found;
+        return sources;
     }
-    let mut total_bytes = 0usize;
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut scanned = 0usize;
     let mut pending = vec![source_root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    'scan: while let Some(dir) = pending.pop() {
         let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
             continue;
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type().await else {
+        while let Ok(Some(dir_entry)) = entries.next_entry().await {
+            scanned += 1;
+            if scanned > max_scanned {
+                sources.scan_truncated = true;
+                break 'scan;
+            }
+            let path = dir_entry.path();
+            let Ok(kind) = dir_entry.file_type().await else {
                 continue;
             };
             if kind.is_symlink() {
@@ -190,31 +264,71 @@ pub async fn read_sources(root: &Path, source_root: &Path) -> Vec<(String, Strin
                 pending.push(path);
                 continue;
             }
-            if found.len() >= MAX_PROJECT_FILES {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(source_root) else {
+            let Some(relative) = path
+                .strip_prefix(source_root)
+                .ok()
+                .and_then(Path::to_str)
+                .map(str::to_string)
+            else {
                 continue;
             };
-            let Some(relative) = relative.to_str() else {
-                continue;
-            };
-            let source = crate::exec::beneath::read(root, &path).await.map(String::from_utf8);
-            if let Ok(Ok(source)) = source {
-                if total_bytes + source.len() > MAX_PROJECT_BYTES {
-                    continue;
-                }
-                total_bytes += source.len();
-                found.push((relative.to_string(), source));
-            }
+            candidates.push((relative, path));
         }
     }
-    found.sort_by(|left, right| crate::util::locale_compare(&left.0, &right.0));
-    found
+    candidates.sort_by(|left, right| crate::util::locale_compare(&left.0, &right.0));
+    // The entry by name, not by whatever the scan reached: a symlink fails
+    // the no-follow read like any other.
+    candidates.retain(|(relative, _)| relative != entry);
+    candidates.insert(0, (entry.to_string(), source_root.join(entry)));
+    let mut total_bytes = 0usize;
+    for (relative, path) in candidates {
+        if sources.files.len() >= MAX_PROJECT_FILES {
+            sources.omitted += 1;
+            continue;
+        }
+        let Ok(Ok(source)) = crate::exec::beneath::read(root, &path).await.map(String::from_utf8) else {
+            continue;
+        };
+        if total_bytes + source.len() > MAX_PROJECT_BYTES {
+            sources.omitted += 1;
+            continue;
+        }
+        total_bytes += source.len();
+        sources.files.push((relative, source));
+    }
+    sources
+        .files
+        .sort_by(|left, right| crate::util::locale_compare(&left.0, &right.0));
+    sources
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_directory_still_being_written_is_removed_once_the_writer_stops() {
+        let dir = std::env::temp_dir().join(format!("atomis-settling-{}", crate::util::random_hex(8)));
+        let deep = dir.join("cache").join("o");
+        std::fs::create_dir_all(&deep).unwrap();
+        let writer = {
+            let deep = deep.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                let mut n = 0u32;
+                while std::time::Instant::now() < until {
+                    let _ = std::fs::create_dir_all(&deep);
+                    let _ = std::fs::write(deep.join(format!("f{n}")), b"x");
+                    n += 1;
+                }
+            })
+        };
+        let removed = remove_settling(&dir).await;
+        writer.join().unwrap();
+        // The writer may have recreated the folder after a removal that won
+        // the race; what matters is that the call itself did not give up.
+        assert_eq!(removed, Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
@@ -327,7 +441,7 @@ mod tests {
         tokio::fs::write(src.join("main.zig"), b"real").await.unwrap();
         tokio::fs::symlink(&secret, src.join("sneaky.txt")).await.unwrap();
 
-        let sources = read_sources(&root, &src).await;
+        let sources = read_sources(&root, &src, "main.zig").await.files;
         assert!(
             !sources.iter().any(|(path, _)| path == "sneaky.txt"),
             "a symlink's target is not workspace content"
@@ -341,8 +455,58 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let sources = read_sources(&root, &src).await;
-        assert_eq!(sources.len(), crate::protocol::MAX_PROJECT_FILES);
+        let sources = read_sources(&root, &src, "main.zig").await;
+        assert_eq!(sources.files.len(), crate::protocol::MAX_PROJECT_FILES);
+        assert_eq!(sources.omitted, 6);
+        assert!(sources.notice().is_some());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_entry_survives_a_src_bigger_than_a_snapshot() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        // Far more files than a snapshot holds, beside the entry: pre-fix
+        // the scan stopped at the cap in readdir order, and the entry was
+        // almost never among the first 64.
+        for extra in 0..1000 {
+            tokio::fs::write(src.join(format!("a{extra:03}.py")), b"x").await.unwrap();
+        }
+        tokio::fs::write(src.join("main.py"), b"print(1)").await.unwrap();
+        // Binary assets are not sources, and not "left out" either.
+        tokio::fs::write(src.join("logo.bin"), [0xff, 0xfe, 0x00]).await.unwrap();
+
+        let first = read_sources(&root, &src, "main.py").await;
+        assert_eq!(first.files.len(), crate::protocol::MAX_PROJECT_FILES);
+        assert!(first.files.iter().any(|(path, source)| path == "main.py" && source == "print(1)"));
+        assert_eq!(first.omitted, 1002 - crate::protocol::MAX_PROJECT_FILES);
+        // The same files make the cut every time: the first ones by path.
+        let second = read_sources(&root, &src, "main.py").await;
+        assert_eq!(
+            first.files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            second.files.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+        assert!(first.files.iter().any(|(path, _)| path == "a000.py"));
+        assert!(!first.files.iter().any(|(path, _)| path == "a999.py"));
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scan_cut_short_says_so_even_with_nothing_counted() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        for extra in 0..12 {
+            tokio::fs::write(src.join(format!("a{extra:02}.py")), b"x").await.unwrap();
+        }
+        // Few files reach the read, so none are counted as left out: pre-fix
+        // that read as "nothing to report".
+        let sources = read_sources_scanning(&root, &src, "main.py", 5).await;
+        assert!(sources.scan_truncated);
+        assert_eq!(sources.omitted, 0);
+        assert!(sources.notice().is_some_and(|notice| notice.contains("only part")));
+        assert!(read_sources(&root, &src, "main.py").await.notice().is_none());
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 
@@ -354,7 +518,7 @@ mod tests {
         tokio::fs::create_dir_all(&outside).await.unwrap();
         tokio::fs::write(outside.join("id_rsa"), b"secret").await.unwrap();
         tokio::fs::symlink(&outside, root.join("src")).await.unwrap();
-        assert!(read_sources(&root, &root.join("src")).await.is_empty());
+        assert!(read_sources(&root, &root.join("src"), "main.zig").await.files.is_empty());
         tokio::fs::remove_dir_all(&root).await.unwrap();
         tokio::fs::remove_dir_all(&outside).await.unwrap();
     }

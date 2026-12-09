@@ -357,8 +357,71 @@ pub fn instrumenter_path(language: Language) -> PathBuf {
     project_root().join(pack(language).instrumenter)
 }
 
+/// Variables every process of a `language` session needs, sandboxed or
+/// not: the runner, dependency commands and the language server alike, so
+/// they agree on where things are.
+///
+/// * Go never switches toolchains. A module that wants a newer Go made
+///   `go get` download one into the workspace and rewrite go.mod's `go`
+///   line; every later build (offline) then asked for a toolchain it could
+///   not fetch, and the workspace stayed broken. With `local` the add fails
+///   instead, saying which Go the module needs.
+/// * Cargo keeps its registry in the workspace. The image's CARGO_HOME is
+///   root-owned, and the sandbox already redirected it here: without the
+///   sandbox `cargo fetch` failed on it, and rust-analyzer (which did not
+///   get the redirect) could not load any workspace with a dependency.
+pub fn toolchain_env(language: Language, root: &Path) -> Vec<(String, String)> {
+    match language {
+        Language::Go => vec![("GOTOOLCHAIN".into(), "local".into())],
+        Language::Rust => vec![(
+            "CARGO_HOME".into(),
+            root.join(".cargo-home").to_string_lossy().into_owned(),
+        )],
+        _ => Vec::new(),
+    }
+}
+
 pub fn lsp_args(language: Language, root: &Path) -> Vec<String> {
     (pack(language).lsp_args)(root)
+}
+
+/// The template's `requires-python` floor, exactly as shipped.
+const TEMPLATE_PYTHON_FLOOR: &str = "requires-python = \">=3.9\"";
+
+/// `text` with the template floor raised to `version` ("3.13"), or `None`
+/// when the line is not the template's any more (the user's to keep).
+fn with_python_floor(text: &str, version: &str) -> Option<String> {
+    let floor = format!("requires-python = \">={version}\"");
+    if floor == TEMPLATE_PYTHON_FLOOR || !text.lines().any(|line| line.trim() == TEMPLATE_PYTHON_FLOOR) {
+        return None;
+    }
+    Some(
+        text.lines()
+            .map(|line| if line.trim() == TEMPLATE_PYTHON_FLOOR { floor.as_str() } else { line })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if text.ends_with('\n') { "\n" } else { "" },
+    )
+}
+
+/// The `major.minor` of the python3 sessions run, asked once.
+async fn python_minor() -> Option<&'static str> {
+    static VERSION: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    VERSION
+        .get_or_init(|| async {
+            let output = tokio::process::Command::new("python3")
+                .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
+                .output()
+                .await
+                .ok()?;
+            let version = String::from_utf8(output.stdout).ok()?.trim().to_string();
+            (output.status.success()
+                && version.split('.').count() == 2
+                && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+            .then_some(version)
+        })
+        .await
+        .as_deref()
 }
 
 /// Copies the per-language session template files into a fresh session root.
@@ -373,11 +436,53 @@ async fn copy_once(root: &Path, from: PathBuf, to: PathBuf) -> std::io::Result<(
     beneath::copy_in(root, &from, &to).await
 }
 
+/// Writes `bytes` to `to` — atomically, through `beneath` — unless it
+/// already holds exactly them. Every session that opens a shared workspace
+/// runs the scaffold, and rewriting what a peer's build or install is
+/// reading at that moment bumps mtimes (a rebuild) for nothing.
+async fn write_if_changed(root: &Path, to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if holds_exactly(root, to, bytes).await {
+        return Ok(());
+    }
+    beneath::write(root, to, bytes, None).await
+}
+
+/// Whether `to` is a regular file holding exactly `bytes`. Whatever the
+/// program left there, this neither blocks nor reads more than one byte
+/// past the template: the open is O_NONBLOCK (a FIFO would otherwise wait
+/// for a writer forever, stalling the session's creation) and O_NOFOLLOW,
+/// the type is checked on the open file, and the read is bounded (an
+/// 8 GiB sparse file is not read into memory to say "no").
+async fn holds_exactly(root: &Path, to: &Path, bytes: &[u8]) -> bool {
+    use tokio::io::AsyncReadExt;
+    if beneath::check(root, to).is_err() {
+        return false;
+    }
+    let Ok(file) = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(to)
+        .await
+    else {
+        return false;
+    };
+    match file.metadata().await {
+        Ok(meta) if meta.is_file() && meta.len() == bytes.len() as u64 => {}
+        _ => return false,
+    }
+    let mut existing = Vec::with_capacity(bytes.len() + 1);
+    file.take(bytes.len() as u64 + 1).read_to_end(&mut existing).await.is_ok() && existing == bytes
+}
+
 pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
     let source = project_root();
     // Every write lands through `beneath`: these names are fixed, and a
     // program run in the workspace could have left a link at any of them.
-    let copy = |from: PathBuf, to: PathBuf| async move { beneath::copy_in(root, &from, &to).await };
+    // Templates are a few KiB, read whole to compare.
+    let copy = |from: PathBuf, to: PathBuf| async move {
+        let bytes = tokio::fs::read(&from).await?;
+        write_if_changed(root, &to, &bytes).await
+    };
     match language {
         Language::Zig => {
             copy(
@@ -406,7 +511,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 root.join("runzig_test_runner.zig"),
             )
             .await?;
-            beneath::write(root, &root.join("test_root.zig"), "comptime {}\n", None).await?;
+            write_if_changed(root, &root.join("test_root.zig"), b"comptime {}\n").await?;
         }
         Language::Rust => {
             copy_once(
@@ -470,7 +575,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 .expect("static json")
                 .replace("  ", "\t")
             );
-            beneath::write(root, &root.join("tsconfig.json"), tsconfig, None).await?;
+            write_if_changed(root, &root.join("tsconfig.json"), tsconfig.as_bytes()).await?;
         }
         Language::Py => {
             copy(
@@ -482,6 +587,28 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 root,
                 source.join("python/session-template/pyproject.toml"),
                 root.join("pyproject.toml"),
+            )
+            .await?;
+            // The template's floor is the oldest Python Atomis runs on, which
+            // made uv resolve for every version since: a package that needs
+            // a newer one was "unsatisfiable" on a machine that has it. The
+            // floor becomes the interpreter actually here — also in
+            // workspaces made before, as long as the line is still ours.
+            let manifest = root.join("pyproject.toml");
+            if let (Some(version), Ok(text)) = (python_minor().await, beneath::read(root, &manifest).await) {
+                let text = String::from_utf8_lossy(&text);
+                if let Some(updated) = with_python_floor(&text, version) {
+                    beneath::write(root, &manifest, updated, None).await?;
+                }
+            }
+            // pyright looks for packages in the interpreter it finds, not in
+            // the workspace's venv, so everything the Dependencies tab
+            // installed showed as unresolved.
+            beneath::write(
+                root,
+                &root.join("pyrightconfig.json"),
+                "{\n\t\"venvPath\": \".\",\n\t\"venv\": \".venv\"\n}\n",
+                None,
             )
             .await?;
         }
@@ -505,4 +632,70 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
 
 pub fn all_languages() -> impl Iterator<Item = Language> {
     LANGUAGES.iter().copied()
+}
+
+#[cfg(test)]
+mod scaffold_tests {
+    #[tokio::test]
+    async fn a_second_scaffold_rewrites_nothing_that_is_already_right() {
+        let root = std::env::temp_dir().join(format!("atomis-scaffold-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        super::scaffold(super::Language::Zig, &root).await.expect("scaffold");
+        let modified = |name: &str| std::fs::metadata(root.join(name)).and_then(|meta| meta.modified()).unwrap();
+        let before = (modified("build.zig"), modified("test_root.zig"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Pre-fix every file was replaced again: a peer's build reading
+        // build.zig saw it swapped under it, and every mtime moved.
+        super::scaffold(super::Language::Zig, &root).await.expect("again");
+        assert_eq!((modified("build.zig"), modified("test_root.zig")), before);
+        // A file that drifted from the template is still put right.
+        std::fs::write(root.join("build.zig"), "stale").unwrap();
+        super::scaffold(super::Language::Zig, &root).await.expect("repair");
+        assert_ne!(std::fs::read_to_string(root.join("build.zig")).unwrap(), "stale");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fifo_or_a_huge_file_at_a_scaffold_target_is_replaced_without_waiting() {
+        let root = std::env::temp_dir().join(format!("atomis-scaffold-odd-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        // A FIFO: pre-fix the comparison's open waited for a writer forever.
+        let fifo = std::ffi::CString::new(root.join("build.zig").into_os_string().into_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        // A sparse 8 GiB file: pre-fix read whole into memory to compare.
+        std::fs::File::create(root.join("zls.json")).unwrap().set_len(8 << 30).unwrap();
+        let scaffolded = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::scaffold(super::Language::Zig, &root),
+        )
+        .await;
+        if scaffolded.is_err() {
+            // Let a blocked open go, so the test can end and report.
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(root.join("build.zig"));
+        }
+        scaffolded.expect("scaffold stalled").expect("scaffold");
+        for name in ["build.zig", "zls.json"] {
+            let meta = std::fs::symlink_metadata(root.join(name)).unwrap();
+            assert!(meta.is_file() && meta.len() < 1 << 20, "{name} replaced by the template");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod python_floor_tests {
+    #[test]
+    fn the_template_python_floor_follows_the_interpreter_and_a_users_is_kept() {
+        let template = "[project]\nname = \"x\"\nrequires-python = \">=3.9\"\ndependencies = []\n";
+        assert_eq!(
+            super::with_python_floor(template, "3.13").as_deref(),
+            Some("[project]\nname = \"x\"\nrequires-python = \">=3.13\"\ndependencies = []\n")
+        );
+        assert_eq!(super::with_python_floor(template, "3.9"), None);
+        assert_eq!(super::with_python_floor("requires-python = \">=3.11\"\n", "3.13"), None);
+    }
 }

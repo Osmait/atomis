@@ -3,6 +3,7 @@ import type { RunState } from "@atomis/protocol";
 import type { FocusZone } from "../shared/lib/keyboardNav.js";
 import { RUN_STATE_LABELS } from "../shared/lib/runSummary.js";
 import { Lucide } from "../shared/ui/Lucide.js";
+import { useCursorPosition, type CursorStore } from "../shared/stores/cursor.js";
 
 interface StatusBarProps {
 	leaderPending: boolean;
@@ -20,7 +21,18 @@ interface StatusBarProps {
 	activePath: string;
 	degradedMessages: string[];
 	timingLabel: string;
-	cursor: { line: number; column: number };
+	/** Read by the cursor readout alone, so a caret move re-renders it
+	 * and nothing else. */
+	cursor: CursorStore;
+}
+
+function CursorStatus({ store }: { store: CursorStore }): React.JSX.Element {
+	const cursor = useCursorPosition(store);
+	return (
+		<strong className="cursor-status">
+			{cursor.line}:{cursor.column}
+		</strong>
+	);
 }
 
 /** The global status bar: mode chip (vim/zone/leader), vim command slot,
@@ -75,9 +87,7 @@ export function StatusBar(props: StatusBarProps): React.JSX.Element {
 			)}
 			<span className="status-spacer" />
 			<span className="status-timing">{props.timingLabel}</span>
-			<strong className="cursor-status">
-				{props.cursor.line}:{props.cursor.column}
-			</strong>
+			<CursorStatus store={props.cursor} />
 		</footer>
 	);
 }

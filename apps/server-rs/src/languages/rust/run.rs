@@ -18,7 +18,7 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -29,17 +29,84 @@ fn cargo_env(root: &std::path::Path) -> Vec<(String, String)> {
     cargo_env_in(root, "target")
 }
 
+/// Whether a workspace's lock file names crates that come from a registry
+/// or a git repository: ones the cargo cache must hold for an offline build.
+fn locks_downloaded_crates(lock: &str) -> bool {
+    lock.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("source = \"registry+") || line.starts_with("source = \"git+")
+    })
+}
+
+/// Fills the workspace's own cargo cache once, for a workspace that has
+/// dependencies its cache does not hold: one whose crates were fetched into
+/// the global cargo home before each workspace kept its own. Builds run
+/// offline, and only adding a dependency fetches, so without this such a
+/// workspace would never build again.
+///
+/// Done is a stamp written after a fetch succeeded, never the directory:
+/// an interrupted fetch (or the background test build) leaves it behind
+/// half full. The stamp holds the lock file it was written for, so a lock
+/// that changed since (a `cargo add` whose fetch failed) is checked again.
+/// An offline fetch first settles a cache that is complete without
+/// touching the network; only a failed one goes online, and only when the
+/// session allows network — otherwise the Dependencies install step is the
+/// way to fetch. A failure is left to the build, which reports the missing
+/// crate, and is retried on the next run.
+async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) {
+    let stamp = session.root.join(".cargo-home").join(".atomis-restored");
+    let Ok(lock) = crate::exec::beneath::read(&session.root, &session.root.join("Cargo.lock")).await else {
+        return;
+    };
+    if !locks_downloaded_crates(&String::from_utf8_lossy(&lock)) {
+        return;
+    }
+    if crate::exec::beneath::read(&session.root, &stamp).await.is_ok_and(|stamped| stamped == lock) {
+        return;
+    }
+    let args = vec!["fetch".to_string()];
+    let fetch = |offline: bool| {
+        let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, &session.root);
+        env.push(("CARGO_NET_OFFLINE".into(), offline.to_string()));
+        let sandbox = session.sandbox(settings);
+        supervisor::run(
+            "cargo",
+            &args,
+            RunOptions {
+                cwd: session.root.clone(),
+                limits: ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
+                cancel: cancel.clone(),
+                probe_fd: false,
+                env,
+                sandbox: if offline {
+                    sandbox
+                } else {
+                    sandbox.map(|policy| std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(&policy)))
+                },
+                callbacks: StreamCallbacks::default(),
+            },
+        )
+    };
+    let complete = fetch(true).await.exit_code == Some(0)
+        || (settings.network && !cancel.is_cancelled() && fetch(false).await.exit_code == Some(0));
+    if complete && !cancel.is_cancelled() {
+        let _ = crate::exec::beneath::write(&session.root, &stamp, &lock, None).await;
+    }
+}
+
 /// Cargo locks its target directory for the whole build, so two builds
 /// meant to overlap need one each.
 fn cargo_env_in(root: &std::path::Path, target: &str) -> Vec<(String, String)> {
-    vec![
+    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, root);
+    env.extend([
         ("CARGO_NET_OFFLINE".into(), "true".into()),
         (
             "CARGO_TARGET_DIR".into(),
             root.join(target).to_string_lossy().into_owned(),
         ),
         ("CARGO_TERM_COLOR".into(), "never".into()),
-    ]
+    ]);
+    env
 }
 
 /// The rustc invocation `cargo build --bin atomis-session` amounts to, for
@@ -421,6 +488,23 @@ fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
     })
 }
 
+/// The panic's own report, from the last `thread '…' panicked at` header
+/// on: a path the program printed to stderr before it panicked is not where
+/// it panicked, and a header is a line of its own, so a payload that merely
+/// says "panicked at" does not move it. Empty when nothing panicked (an
+/// abort, a signal, a plain non-zero exit): ordinary stderr is no location.
+fn panic_report(stderr: &str) -> &str {
+    let mut at = None;
+    let mut offset = 0;
+    for line in stderr.split_inclusive('\n') {
+        if line.starts_with("thread '") && line.contains("' panicked at ") {
+            at = Some(offset);
+        }
+        offset += line.len();
+    }
+    at.map_or("", |at| &stderr[at..])
+}
+
 #[cfg(test)]
 mod libtest_line_tests {
     #[test]
@@ -527,6 +611,10 @@ pub async fn run(
     };
 
     emit(RunnerEvent::State(RunState::Instrumenting));
+    // Before either cargo build starts, the background test build included:
+    // one that raced the restore would fail offline and report no tests.
+    // A populated cache costs one stat here.
+    restore_cargo_cache(session, settings, &cancel).await;
     let test_catalog = discover_rust_tests(&snapshot.files);
     let mut test_build = (!test_catalog.is_empty()).then(|| start_test_build(session, settings, &cancel));
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
@@ -633,7 +721,8 @@ pub async fn run(
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
-    let compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
+    let mut compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
+    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::CodePoints, true);
     emit(RunnerEvent::Diagnostic {
         owner: "compiler".to_string(),
         diagnostics: compile_diagnostics.clone(),
@@ -681,31 +770,15 @@ pub async fn run(
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        static PANIC_RE: OnceLock<Regex> = OnceLock::new();
-        let re = PANIC_RE.get_or_init(|| {
-            Regex::new(r"panicked at (?:.*[/\\])?(?:generated|src)[/\\](.+?\.rs):(\d+):(\d+)")
-                .expect("static")
-        });
-        let location = re.captures(&result.stderr);
+        let location = crash_location(panic_report(&result.stderr), &session.root, &snapshot.files, "rs");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
                 message: "Program panicked or exited abnormally".to_string(),
-                path: location
-                    .as_ref()
-                    .and_then(|c| c.get(1))
-                    .map(|m| format!("src/{}", m.as_str())),
+                path: location.as_ref().map(|(path, _, _)| path.clone()),
                 severity: Severity::Error,
-                line: location
-                    .as_ref()
-                    .and_then(|c| c.get(2))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
-                column: location
-                    .as_ref()
-                    .and_then(|c| c.get(3))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
+                line: location.as_ref().map_or(1, |(_, line, _)| *line),
+                column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
                 end_line: None,
                 end_column: None,
                 code: None,
@@ -912,6 +985,18 @@ async fn run_tests(
 }
 
 #[cfg(test)]
+mod cargo_cache_tests {
+    #[test]
+    fn only_registry_or_git_crates_need_the_cache() {
+        let local = "[[package]]\nname = \"atomis-session\"\nversion = \"0.1.0\"\n";
+        assert!(!super::locks_downloaded_crates(local));
+        let registry = "[[package]]\nname = \"rand\"\nversion = \"0.8.5\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        assert!(super::locks_downloaded_crates(registry));
+        assert!(super::locks_downloaded_crates("source = \"git+https://example.com/x#abc\""));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -950,5 +1035,19 @@ not json
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "mismatched types");
         assert_eq!(diagnostics[0].line, 3);
+    }
+}
+
+#[cfg(test)]
+mod panic_report_tests {
+    #[test]
+    fn a_path_printed_before_the_panic_is_not_its_location() {
+        let stderr = "see src/main.rs:1:1\n\nthread 'main' panicked at src/main.rs:7:5:\nboom\n";
+        assert!(super::panic_report(stderr).starts_with("thread 'main' panicked at src/main.rs:7:5"));
+        // A payload quoting the words keeps the real header.
+        let quoting = "thread 'main' panicked at src/main.rs:3:5:\nit panicked at src/main.rs:9:1 earlier\n";
+        assert!(super::panic_report(quoting).starts_with("thread 'main' panicked at src/main.rs:3:5"));
+        // Nothing panicked: ordinary stderr is not a crash location.
+        assert_eq!(super::panic_report("see src/main.rs:1:1\nAborted\n"), "");
     }
 }

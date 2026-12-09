@@ -11,6 +11,7 @@ import type { LspClient } from "../editor/lsp/LspClient.js";
 import {
 	isValidProjectPath,
 	normalizeFolderName,
+	pathConflict,
 } from "../../shared/lib/paths.js";
 import { closeTab as computeCloseTab } from "../../shared/lib/tabs.js";
 import { confirmAction } from "../../shared/ui/confirm.js";
@@ -157,8 +158,12 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				setStatus("Invalid file path");
 				return false;
 			}
-			if (filesRef.current.some((file) => file.path === path)) {
-				setStatus(`File ${path} already exists`);
+			const conflict = pathConflict(
+				filesRef.current.map((file) => file.path),
+				path,
+			);
+			if (conflict) {
+				setStatus(conflict);
 				return false;
 			}
 			if (filesRef.current.length >= MAX_PROJECT_FILES) {
@@ -238,8 +243,13 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				setStatus("Invalid file path");
 				return false;
 			}
-			if (filesRef.current.some((file) => file.path === newPath)) {
-				setStatus(`File ${newPath} already exists`);
+			const conflict = pathConflict(
+				filesRef.current.map((file) => file.path),
+				newPath,
+				path,
+			);
+			if (conflict) {
+				setStatus(conflict);
 				return false;
 			}
 			const current = filesRef.current.find((file) => file.path === path);
@@ -371,6 +381,14 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 	/** A peer deletion/reset can remove our active tab without going through
 	 * the local file menu. Reconcile tabs, models and diagnostics together. */
 	const previousCatalogRef = useRef<readonly ProjectFile[]>(filesRef.current);
+	/** Per model: the edit it was at when last found holding `source`. */
+	const [syncedModels] = useState(
+		() =>
+			new WeakMap<
+				MonacoApi.editor.ITextModel,
+				{ versionId: number; source: string }
+			>(),
+	);
 	const reconcileCatalog = useCallback((files: readonly ProjectFile[]): void => {
 		const paths = new Set(files.map(file => file.path));
 		for (const old of previousCatalogRef.current) {
@@ -392,12 +410,29 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 		const monaco = monacoRef.current;
 		for (const file of files) {
 			const model = monaco?.editor.getModel(monaco.Uri.parse(file.uri));
-			if (!model || model.getValue() === file.source) continue;
-			model.setValue(file.source);
-			const language = lspLanguageForPath(file.path, languageForPath(entryRef.current));
-			if (language) lspClientsRef.current[language]?.change(model, versionRef.current, file.source);
+			if (!model) continue;
+			// This runs on every keystroke, and `getValue` builds the whole
+			// text of the model. A model untouched since it was last found
+			// holding this very source still holds it: only the file that
+			// changed — the one being typed in — is read back.
+			const synced = syncedModels.get(model);
+			if (
+				synced !== undefined &&
+				synced.versionId === model.getVersionId() &&
+				synced.source === file.source
+			)
+				continue;
+			if (model.getValue() !== file.source) {
+				model.setValue(file.source);
+				const language = lspLanguageForPath(file.path, languageForPath(entryRef.current));
+				if (language) lspClientsRef.current[language]?.change(model, versionRef.current, file.source);
+			}
+			syncedModels.set(model, {
+				versionId: model.getVersionId(),
+				source: file.source,
+			});
 		}
-	}, [entryRef, lspClientsRef, monacoRef, pruneDiagnosticsFor, versionRef]);
+	}, [entryRef, lspClientsRef, monacoRef, pruneDiagnosticsFor, syncedModels, versionRef]);
 
 	return {
 		activePath,

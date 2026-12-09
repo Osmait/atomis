@@ -120,7 +120,7 @@ async fn serve(access_token: Option<String>) {
             println!("  expected: {}", check.expected);
             println!("  command:  {}", check.command);
             if !check.ok {
-                failed = true;
+                failed |= !check.optional;
                 if let Some(help) = &check.help {
                     println!("  fix:      {help}");
                 }

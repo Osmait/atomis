@@ -307,6 +307,174 @@ describe("useRuntimeSocket", () => {
 		});
 	});
 
+	test("a refused create is undone by the catalog it carries, edits of the phantom included", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		// Applied ahead of the answer, as useProjectFiles does, then typed in.
+		(options.filesRef.current as { path: string; source: string }[]).push({ path: "lib", source: "typed" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.create", version: 3, path: "lib", source: ""});
+			rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "lib", source: "typed"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "lib/a.zig", uri: "u", source: "a" }];
+		act(() => {
+			socket()?.receives({type: "server.error", recoverable: true, message: "lib is a folder"});
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			// The edit of the phantom is refused in its turn, after.
+			socket()?.receives({type: "document.refused", documentVersion: 4});
+		});
+		const undo = events.find(event => event.type === "document.refused") as { files?: { path: string }[] } | undefined;
+		// Pre-fix the edit of "lib" still counted as unsaved local work and
+		// the phantom was kept in — or no catalog came at all.
+		expect(undo?.files?.map(file => file.path)).toEqual(["main.zig", "lib/a.zig"]);
+		// Nor is it held as conflicted text a later catalog must preserve.
+		act(() => socket()?.receives({type: "project.files", documentVersion: 4, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string }[] };
+		expect(catalog.files.map(file => file.path)).toEqual(["main.zig", "lib/a.zig"]);
+	});
+
+	test("a refused rename goes back to its old name with the local text it carried", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		files.push({ path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine" });
+		// Typed before the rename, refused (a conflict): held, never resent.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 3, path: "util.zig", source: "mine"}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 3}));
+		// Renamed ahead of the answer, as useProjectFiles does, then typed in.
+		files[1] = { path: "Main.zig", uri: "file:///ws/src/Main.zig", source: "mine, more" };
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 4, path: "util.zig", newPath: "Main.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "Main.zig", source: "mine, more"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "util.zig", uri: "file:///ws/src/util.zig", source: "older" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 4, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 5});
+		});
+		const undo = events.find(event => event.type === "document.refused") as { files?: { path: string; uri: string; source: string }[] } | undefined;
+		// Pre-fix the held text was dropped with the phantom name, and the
+		// server's older text came back under the old one.
+		expect(undo?.files?.find(file => file.path === "util.zig")).toEqual({ path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine, more" });
+		expect(undo?.files?.some(file => file.path === "Main.zig")).toBe(false);
+		// Still unsaved work afterwards: a later catalog does not replace it.
+		files[1] = { path: "util.zig", uri: "file:///ws/src/util.zig", source: "mine, more" };
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string; source: string }[] };
+		expect(catalog.files.find(file => file.path === "util.zig")?.source).toBe("mine, more");
+	});
+
+	test("a refused rename of a file deleted since brings back the server's file", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// a.zig renamed to b.zig (a folder on disk), edited, then deleted —
+		// all before the refusal arrives.
+		files.push({ path: "b.zig", uri: "u", source: "typed" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 3, path: "a.zig", newPath: "b.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "b.zig", source: "typed"});
+		});
+		files.pop();
+		act(() => rendered.result.current.sendRuntime({type: "file.delete", version: 5, path: "b.zig"}));
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "a.zig", uri: "u", source: "server a" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 4});
+			socket()?.receives({type: "document.refused", documentVersion: 5, files: server});
+		});
+		const undone = events.filter(event => event.type === "document.refused") as { files: { path: string }[] }[];
+		// Pre-fix the edit was held as a.zig's with no file to show it, and
+		// that hid the server's a.zig from this and every later catalog.
+		for (const undo of undone) expect(undo.files.map(file => file.path)).toEqual(["main.zig", "a.zig"]);
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string }[] };
+		expect(catalog.files.map(file => file.path)).toEqual(["main.zig", "a.zig"]);
+	});
+
+	test("renames built on a refused one are undone with it, to the server's name", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// a.zig → b.zig → c.zig, then typed in; b.zig is a folder on disk.
+		files.push({ path: "c.zig", uri: "u", source: "latest" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 3, path: "a.zig", newPath: "b.zig"});
+			rendered.result.current.sendRuntime({type: "file.rename", version: 4, path: "b.zig", newPath: "c.zig"});
+			rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "c.zig", source: "latest"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "a.zig", uri: "file:///a.zig", source: "older" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 4, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 5});
+		});
+		const undone = events.filter(event => event.type === "document.refused") as { files: { path: string; source: string }[] }[];
+		// One undo, for the whole chain: pre-fix the second put c.zig back
+		// as b.zig, a phantom beside the server's a.zig.
+		expect(undone).toHaveLength(1);
+		expect(undone[0]?.files.map(file => [file.path, file.source])).toEqual([["main.zig", "edited"], ["a.zig", "latest"]]);
+	});
+
+	test("undoing a refused create keeps local work on files it never touched", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// A peer deleted kept.zig; the oversized edit made here is still only
+		// in this editor, held as unsaved work.
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		files.push({ path: "kept.zig", uri: "u", source: huge });
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 3, path: "kept.zig", source: huge}));
+		files.push({ path: "lib", uri: "u", source: "" });
+		act(() => rendered.result.current.sendRuntime({type: "file.create", version: 3, path: "lib", source: ""}));
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "lib/a.zig", uri: "u", source: "a" }];
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 3, files: server}));
+		const undo = events.find(event => event.type === "document.refused") as { files: { path: string }[] };
+		// Pre-fix the undo kept only local files a pending operation creates.
+		expect(undo.files.map(file => file.path)).toEqual(["main.zig", "lib/a.zig", "kept.zig"]);
+	});
+
+	test("a create refused after a rename it collides with leaves the restored work alone", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		const files = options.filesRef.current as { path: string; uri: string; source: string }[];
+		// a.zig renamed to b.zig (a folder on disk), a new a.zig created,
+		// then an oversized edit of b.zig — before any answer.
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		files.push({ path: "b.zig", uri: "u", source: huge }, { path: "a.zig", uri: "file:///a.zig", source: "" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.rename", version: 3, path: "a.zig", newPath: "b.zig"});
+			rendered.result.current.sendRuntime({type: "file.create", version: 4, path: "a.zig", source: ""});
+			rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "b.zig", source: huge});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "a.zig", uri: "file:///a.zig", source: "older" }];
+		act(() => {
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			socket()?.receives({type: "document.refused", documentVersion: 4, files: server});
+		});
+		const undone = events.filter(event => event.type === "document.refused") as { files: { path: string; source: string }[] }[];
+		// Pre-fix the create's undo cleared the held edit and a.zig came back
+		// with the server's older text.
+		expect(undone.at(-1)?.files.map(file => [file.path, file.source.length])).toEqual([["main.zig", 6], ["a.zig", huge.length]]);
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		files.splice(1, 2, { path: "a.zig", uri: "file:///a.zig", source: huge });
+		act(() => socket()?.receives({type: "project.files", documentVersion: 5, files: server}));
+		const catalog = events.findLast(event => event.type === "project.files") as { files: { path: string; source: string }[] };
+		expect(catalog.files.find(file => file.path === "a.zig")?.source).toBe(huge);
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));

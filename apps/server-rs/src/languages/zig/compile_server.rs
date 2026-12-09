@@ -95,7 +95,9 @@ struct Server {
     stdout: ChildStdout,
     /// Whatever must stay the same for this server to be reusable: the
     /// sandbox it was confined with.
-    key: String,
+    /// The confinement it was started under: a server is reused only
+    /// under the same one.
+    key: Option<Arc<SandboxPolicy>>,
     last_used: Instant,
 }
 
@@ -136,11 +138,33 @@ pub async fn eligible(session_id: &str, root: &Path) -> bool {
 }
 
 /// A manifest whose `.dependencies` names any package (by `.url` or
-/// `.path`): those are wired into the module by `build.zig`.
+/// `.path`): those are wired into the module by `build.zig`. Only the
+/// block itself is searched — the rest of the file once was, and the
+/// template's `.paths` after an emptied `.dependencies = .{}` (an add and
+/// a remove) kept every later run on the slow classic build.
 fn declares_dependencies(manifest: &str) -> bool {
-    manifest.split_once(".dependencies").is_some_and(|(_, rest)| {
-        rest.contains(".url") || rest.contains(".path") || rest.contains(".hash")
-    })
+    let Some((_, rest)) = manifest.split_once(".dependencies") else {
+        return false;
+    };
+    let Some(open) = rest.find('{') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for (index, c) in rest[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let block = &rest[open + 1..open + index];
+                    return block.contains(".url") || block.contains(".path") || block.contains(".hash");
+                }
+            }
+            _ => {}
+        }
+    }
+    // Unbalanced: let the classic build make sense of it.
+    true
 }
 
 /// The compiler refuses a program that needs libc when it was not asked
@@ -173,7 +197,7 @@ async fn update_inner(
     sandbox: Option<&Arc<SandboxPolicy>>,
     cancel: &CancellationToken,
 ) -> Option<Update> {
-    let key = sandbox.map_or_else(|| "none".to_string(), |policy| format!("{:?}", policy.as_ref()));
+    let key = sandbox.cloned();
     let slot = {
         let mut servers = SERVERS.lock().await;
         Arc::clone(servers.entry(slot_key(session_id, kind)).or_default())
@@ -199,16 +223,16 @@ async fn update_inner(
     }
     let server = slot.as_mut()?;
     server.last_used = Instant::now();
-    let answer = tokio::select! {
-        answer = tokio::time::timeout(UPDATE_TIMEOUT, request_update(server)) => answer,
-        () = cancel.cancelled() => {
-            // Mid-update the stream cannot be resynchronised; start over.
-            if let Some(server) = slot.take() {
-                shut_down(server).await;
-            }
-            return None;
-        }
-    };
+    // A superseding edit does not interrupt the update: mid-update the
+    // stream cannot be resynchronised, so cancelling meant killing the
+    // server — and with fast typing the first, slowest build (~450 ms) was
+    // killed every time and the server never warmed up. The answer is
+    // read, then discarded; the run that superseded this one waits on the
+    // slot for it.
+    let answer = tokio::time::timeout(UPDATE_TIMEOUT, request_update(server)).await;
+    if cancel.is_cancelled() && matches!(answer, Ok(Ok(_))) {
+        return None;
+    }
     match answer {
         Ok(Ok(BuildAnswer::Built(digest))) => Some(Update::Built(
             root.join(".zig-cache/o").join(digest).join(kind.name()),
@@ -289,7 +313,12 @@ pub async fn count() -> usize {
     live
 }
 
-async fn spawn(kind: Kind, root: &Path, sandbox: Option<&Arc<SandboxPolicy>>, key: String) -> Result<Server, String> {
+async fn spawn(
+    kind: Kind,
+    root: &Path,
+    sandbox: Option<&Arc<SandboxPolicy>>,
+    key: Option<Arc<SandboxPolicy>>,
+) -> Result<Server, String> {
     let mut command = tokio::process::Command::new("zig");
     crate::exec::supervisor::scrub_child_env(&mut command);
     command
@@ -678,6 +707,18 @@ mod tests {
     fn dependencies_and_libc_are_recognised() {
         assert!(!declares_dependencies(".{ .name = .s, .paths = .{\"src\"} }"));
         assert!(!declares_dependencies(".{ .dependencies = .{}, }"));
+        // The real template after a package was added and removed again:
+        // an empty `.dependencies` in front of `.paths`.
+        let template = include_str!("../../../../../zig/session-template/build.zig.zon");
+        let emptied = template.replacen(".paths", ".dependencies = .{},\n    .paths", 1);
+        assert!(emptied.contains(".dependencies = .{}"));
+        assert!(!declares_dependencies(template));
+        assert!(!declares_dependencies(&emptied));
+        assert!(declares_dependencies(&emptied.replacen(
+            ".dependencies = .{}",
+            ".dependencies = .{ .zul = .{ .url = \"https://x\", .hash = \"1220\" } }",
+            1
+        )));
         assert!(declares_dependencies(
             ".{ .dependencies = .{ .zap = .{ .url = \"https://x\", .hash = \"1220\" } } }"
         ));

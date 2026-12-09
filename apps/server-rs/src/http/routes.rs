@@ -75,7 +75,7 @@ pub(crate) async fn create_session(
             .into_response();
     }
     let raw = body.map(|Json(value)| value).unwrap_or(json!({}));
-    let request: protocol::CreateSessionRequest = match serde_json::from_value(raw) {
+    let mut request: protocol::CreateSessionRequest = match serde_json::from_value(raw) {
         Ok(request) => request,
         Err(_) => {
             return (
@@ -85,15 +85,17 @@ pub(crate) async fn create_session(
                 .into_response()
         }
     };
-    if let Some(dependencies) = &request.dependencies {
+    let mut dependencies: Vec<protocol::DependencyName> = Vec::new();
+    if let Some(requested) = request.dependencies.take() {
         if request.workspace.is_some() {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "A workspace installs its own dependencies" }))).into_response();
         }
-        if dependencies.len() > protocol::MAX_SESSION_DEPENDENCIES {
+        if requested.len() > protocol::MAX_SESSION_DEPENDENCIES {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Too many dependencies" }))).into_response();
         }
-        if let Some(error) = dependencies.iter().find_map(|name| protocol::validate_dependency_name(name).err()) {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
+        match requested.into_iter().map(protocol::DependencyName::try_from).collect() {
+            Ok(parsed) => dependencies = parsed,
+            Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
         }
     }
     if let Some(input) = &request.input {
@@ -128,10 +130,9 @@ pub(crate) async fn create_session(
                         state.collab.succeed(&workspace.id, &from, &response.session_id).await;
                     }
                 }
-                if let Some(dependencies) = request.dependencies.filter(|names| !names.is_empty()) {
+                if !dependencies.is_empty() {
                     if let Some(session) = state.sessions.authenticate(&response.session_id, &response.auth_token).await {
-                        *session.pending_dependencies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            dependencies.iter().map(|name| name.trim().to_string()).collect();
+                        *session.pending_dependencies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dependencies;
                     }
                 }
                 Json(response).into_response()
@@ -305,6 +306,19 @@ pub(crate) async fn delete_workspace(
     if !allowed(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Its sessions go first: what they run writes into the directory, and
+    // a removal racing those writes fails with "Directory not empty".
+    // Only for a workspace that is there to delete: a refused request must
+    // leave its sessions alone.
+    let exists = match crate::domain::workspace::workspace_dir(&id) {
+        Some(dir) => crate::domain::workspace::read_meta(&dir).await.is_some(),
+        None => false,
+    };
+    if exists {
+        for session_id in state.sessions.destroy_workspace(&id).await {
+            state.lsp_registry.close_session(&session_id).await;
+        }
+    }
     match crate::domain::workspace::delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
@@ -397,8 +411,18 @@ pub(crate) async fn ws_runtime_route(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    upgrade.on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket))
+    // Refused at the frame's header, not after buffering it whole.
+    upgrade
+        .max_message_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
+        .max_frame_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
+        .on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket))
 }
+
+/// The language server socket's cap, as `ws::lsp` enforces it on each
+/// message. Set on the upgrade too, so a larger message is refused at its
+/// header instead of being buffered whole (up to tungstenite's 64 MiB
+/// default) only to be refused then.
+const MAX_LSP_SOCKET_MESSAGE: usize = 8 * 1024 * 1024;
 
 pub(crate) async fn ws_lsp_route(
     State(state): State<Arc<AppState>>,
@@ -429,11 +453,13 @@ pub(crate) async fn ws_lsp_route(
     {
         // Mirror the Node close(1011, …): accept the upgrade, close at once.
         return upgrade.on_upgrade(move |mut socket| async move {
-            let reason = if language == Language::Rust {
-                "rust-analyzer is required"
-            } else {
-                "ZLS 0.16.x is required"
-            };
+            let reason = format!(
+                "{} is required",
+                crate::languages::packs::pack(language)
+                    .lsp
+                    .as_ref()
+                    .map_or("A language server", |check| check.expected)
+            );
             let _ = socket
                 .send(axum::extract::ws::Message::Close(Some(
                     axum::extract::ws::CloseFrame {
@@ -444,6 +470,9 @@ pub(crate) async fn ws_lsp_route(
                 .await;
         });
     }
+    let upgrade = upgrade
+        .max_message_size(MAX_LSP_SOCKET_MESSAGE)
+        .max_frame_size(MAX_LSP_SOCKET_MESSAGE);
     upgrade.on_upgrade(move |mut socket| async move {
         // Counted before the check, against the reaper of unattached
         // sessions, which reads the count under the lock it removes under.

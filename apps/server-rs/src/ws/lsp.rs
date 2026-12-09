@@ -510,6 +510,7 @@ impl LspProxy {
         // A language server is a system tool too: an inherited bundle path
         // would break it the same way it breaks a compiler.
         crate::exec::supervisor::scrub_child_env(&mut builder);
+        builder.envs(packs::toolchain_env(self.language, &self.session.root));
         if self.language == Language::Go {
             if let Some(limit) =
                 gopls_memory_limit(std::env::var("ATOMIS_GOPLS_MEMLIMIT").ok().as_deref())
@@ -658,7 +659,7 @@ impl LspProxy {
                             serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "method": "window/showMessage",
-                                "params": { "type": 1, "message": format!("Invalid ZLS framing: {error}") },
+                                "params": { "type": 1, "message": format!("Invalid framing from {}: {error}", pack.lsp_command.unwrap_or("the language server")) },
                             })
                             .to_string(),
                         )

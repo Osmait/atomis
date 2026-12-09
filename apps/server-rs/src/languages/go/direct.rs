@@ -64,7 +64,16 @@ fn language_version(go_mod: &str) -> Option<String> {
         let word = line.split_whitespace().next().unwrap_or("");
         match word {
             "module" | "" | "//" => {}
-            "go" => version = line.split_whitespace().nth(1).map(|v| format!("go{v}")),
+            // `-lang` takes major.minor only: `go get` writes `go 1.24.0`,
+            // and the compiler refuses `-lang=go1.24.0` outright.
+            "go" => {
+                version = line.split_whitespace().nth(1).and_then(|v| {
+                    let mut parts = v.split('.');
+                    let (major, minor) = (parts.next()?, parts.next()?);
+                    let minor: String = minor.chars().take_while(char::is_ascii_digit).collect();
+                    (!minor.is_empty()).then(|| format!("go{major}.{minor}"))
+                })
+            }
             _ if word.starts_with("//") => {}
             // require, replace, exclude, retract, toolchain, godebug…
             _ => return None,
@@ -176,7 +185,9 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
         if name.ends_with(".go") && !name.ends_with("_test.go") {
             let source = tokio::fs::read_to_string(entry.path()).await.ok()?;
             // Build constraints choose files; that is the go command's job.
-            if source.contains("//go:build") || source.contains("// +build") {
+            // Embedded files need the configuration only the go command
+            // writes.
+            if source.contains("//go:build") || source.contains("// +build") || source.contains("//go:embed") {
                 return None;
             }
             sources.push(source);
@@ -242,13 +253,20 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
     }
     if compile.exit_code != Some(0) {
         // An export file the cache trimmed reads like a broken import; the
-        // configuration is stale, not the program.
-        if compile.stderr.contains("could not import") && cached {
+        // configuration is stale, not the program. So does an import the
+        // scan above missed (a raw-string path), on a first build as well:
+        // the go command reads imports properly.
+        if compile.stderr.contains("could not import") {
             RESOLVED.lock().await.remove(build.root);
             return None;
         }
-        // A compiler that never ran is go build's to try.
+        // A compiler that never ran is go build's to try, and so is a
+        // failure that is not about the program (a flag, a toolchain): only
+        // a positioned diagnostic is the program's.
         compile.exit_code?;
+        if !compile.stderr.lines().any(|line| line.contains(".go:")) {
+            return None;
+        }
         return Some(compile);
     }
 
@@ -297,7 +315,10 @@ mod tests {
     #[test]
     fn only_a_plain_module_is_built_directly() {
         assert_eq!(language_version("module atomis\n\ngo 1.22\n").as_deref(), Some("go1.22"));
-        assert_eq!(language_version("// comment\nmodule atomis\ngo 1.23.4\n").as_deref(), Some("go1.23.4"));
+        // The compiler takes major.minor only; `go get` writes a patch level.
+        assert_eq!(language_version("// comment\nmodule atomis\ngo 1.23.4\n").as_deref(), Some("go1.23"));
+        assert_eq!(language_version("module atomis\n\ngo 1.24.0\n").as_deref(), Some("go1.24"));
+        assert_eq!(language_version("module atomis\n\ngo 1.25rc1\n").as_deref(), Some("go1.25"));
         assert_eq!(language_version("module atomis\ngo 1.22\nrequire example.com/x v1.0.0\n"), None);
         assert_eq!(language_version("module atomis\ngo 1.22\ntoolchain go1.23.0\n"), None);
         assert_eq!(language_version("module atomis\n"), None);
@@ -309,5 +330,47 @@ mod tests {
         let found = imports(&[source.to_string()]).expect("imports");
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["embed", "fmt", "os", "strings"]);
         assert!(imports(&["package main\nimport \"C\"\n".to_string()]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    /// The import scan misses an import in a raw string; the configuration
+    /// built from it then lacks a package and the compile says "could not
+    /// import". That is the scan's mistake, not the program's: go build
+    /// must get the session, on the first build as on a cached one.
+    #[tokio::test]
+    async fn a_missed_import_falls_back_to_go_build() {
+        if toolchain().await.is_none() {
+            return; // No Go on this machine: nothing to build with.
+        }
+        let root = std::env::temp_dir().join(format!("atomis-go-direct-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("go.mod"), "module atomis\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            root.join("generated/main.go"),
+            "package main\n\nimport \"fmt\"\nimport `net/url`\n\nfunc main() { fmt.Println(url.PathEscape(\"a b\")) }\n",
+        )
+        .unwrap();
+        let executable = root.join("target/main");
+        let cancel = CancellationToken::new();
+        let result = build(&Build {
+            root: &root,
+            executable: &executable,
+            env: Vec::new(),
+            sandbox: None,
+            cancel: &cancel,
+            timeout_ms: 120_000,
+            ldflags: &[],
+        })
+        .await;
+        forget(&root).await;
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(result) = result {
+            assert_eq!(result.exit_code, Some(0), "a bogus compile error: {}", result.stderr);
+        }
     }
 }
