@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { normalizePath, parseHeaderLines, prettyBody, sendHttp, type HttpDraft } from "./httpClient.js";
+import { hasDotSegment, normalizePath, staysUnder, parseHeaderLines, prettyBody, sendHttp, type HttpDraft } from "./httpClient.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -19,6 +19,28 @@ describe("httpClient", () => {
 		expect(normalizePath("items")).toBe("/items");
 		expect(normalizePath(" /items?limit=5 ")).toBe("/items?limit=5");
 		expect(normalizePath("http://localhost:3000/users/7?x=1")).toBe("/users/7?x=1");
+	});
+
+	it("never sends a path the browser would resolve out of the proxy prefix", async () => {
+		for (const path of ["/../../../workspaces/w", "/a/./b", "/a/%2e%2E/b", "/x/.%2e", "/static/..", "/..\\..\\..\\workspaces/w"]) {
+			expect(hasDotSegment(path), path).toBe(true);
+		}
+		for (const path of ["/", "/items?q=../x", "/v1.2/files", "/.well-known/x", "/a..b"]) {
+			expect(hasDotSegment(path), path).toBe(false);
+		}
+		const { fetcher, calls } = fakeFetch(new Response("ok"));
+		const exchange = await sendHttp(
+			session,
+			{ method: "DELETE", path: "/../../../workspaces/w", headers: "", body: "" },
+			1,
+			fetcher,
+		);
+		expect(calls).toHaveLength(0);
+		expect(exchange.error).toMatch(/\.\. segments/);
+		const prefix = `/api/sessions/${session.sessionId}/http`;
+		expect(staysUnder(`${prefix}/items/1`, prefix)).toBe(true);
+		expect(staysUnder(`${prefix}/..%2f..%2fworkspaces`, prefix)).toBe(true);
+		expect(staysUnder(`${prefix}/..\\..\\x`, prefix)).toBe(false);
 	});
 
 	it("reads header lines and skips what is not one", () => {

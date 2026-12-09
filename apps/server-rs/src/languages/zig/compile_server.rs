@@ -291,7 +291,7 @@ pub async fn count() -> usize {
 
 async fn spawn(kind: Kind, root: &Path, sandbox: Option<&Arc<SandboxPolicy>>, key: String) -> Result<Server, String> {
     let mut command = tokio::process::Command::new("zig");
-    crate::exec::supervisor::scrub_bundle_env(&mut command);
+    crate::exec::supervisor::scrub_child_env(&mut command);
     command
         .args(kind.args(root))
         .current_dir(root)

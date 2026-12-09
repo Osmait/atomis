@@ -140,9 +140,12 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
     };
     let (parts, body) = response.into_parts();
     let mut reply = Response::builder().status(parts.status);
+    let prefix = format!("/api/sessions/{id}/http");
     for (name, value) in &parts.headers {
         if forwardable(name) {
-            reply = reply.header(name, value);
+            if let Some((name, value)) = scoped_response_header(name, value, &prefix, &path, port) {
+                reply = reply.header(name, value);
+            }
         }
     }
     // Opened in a tab, a page the program serves would run on Atomis's own
@@ -157,6 +160,145 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
         .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "Invalid response from the program"))
 }
 
+/// Keeps a response header from acting on Atomis's own origin.
+///
+/// The program answers as if it were the whole site, but the browser sees
+/// its answer on Atomis's origin. A `Location: /todos` would send the panel
+/// (which follows redirects) to Atomis's `/todos`, and a 307 to
+/// `/api/workspaces/<id>` would replay a DELETE against Atomis's API; so
+/// redirects are resolved and kept inside the session's prefix, as a
+/// reverse proxy mounted on a path does. A redirect anywhere else is shown
+/// but not followed (`x-program-location`): the panel's request carries
+/// Atomis's own credentials, which must not travel to another host.
+/// Cookies are scoped to the prefix, or the program would plant them on
+/// every Atomis request; one that cannot be read as text is dropped rather
+/// than passed on unscoped. `Clear-Site-Data` would wipe Atomis's own
+/// storage, so it is only shown, not obeyed.
+fn scoped_response_header(
+    name: &HeaderName,
+    value: &HeaderValue,
+    prefix: &str,
+    request_path: &str,
+    port: u16,
+) -> Option<(HeaderName, HeaderValue)> {
+    let text = value.to_str().ok();
+    match name.as_str() {
+        "location" | "content-location" => {
+            let scoped = text
+                .and_then(|location| scoped_location(location, prefix, request_path, port))
+                .and_then(|location| HeaderValue::from_str(&location).ok());
+            Some(match scoped {
+                Some(scoped) => (name.clone(), scoped),
+                None => (HeaderName::from_static("x-program-location"), value.clone()),
+            })
+        }
+        "set-cookie" => {
+            let scoped = HeaderValue::from_str(&scoped_cookie(text?, prefix)).ok()?;
+            Some((name.clone(), scoped))
+        }
+        "clear-site-data" => Some((HeaderName::from_static("x-program-clear-site-data"), value.clone())),
+        _ => Some((name.clone(), value.clone())),
+    }
+}
+
+/// Where a redirect from the program points, as a path under `prefix`, or
+/// `None` when it leaves the program (another host, port or scheme).
+///
+/// The reference is resolved against the path that was requested and its
+/// dot segments removed — spelled out, percent-encoded or behind a
+/// backslash, all of which a browser would resolve — so the result can
+/// never climb out of the prefix once the browser follows it.
+fn scoped_location(location: &str, prefix: &str, request_path: &str, port: u16) -> Option<String> {
+    // What a browser drops from any URL before parsing it: a tab inside
+    // `.\t.` would otherwise hide a `..` from the segment check below.
+    let location: String = location.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let location = location.as_str();
+    let own = [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
+    let reference = if let Some(rest) = own.iter().find_map(|origin| location.strip_prefix(origin.as_str())) {
+        if !rest.is_empty() && !rest.starts_with(['/', '?', '#']) {
+            return None; // `:200011` — another port.
+        }
+        format!("/{}", rest.trim_start_matches('/'))
+    } else {
+        let normalized = location.replace('\\', "/");
+        let scheme = normalized
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|first| first.contains(':'));
+        if normalized.starts_with("//") || scheme {
+            return None;
+        }
+        location.to_string()
+    };
+    let (path, suffix) = match reference.find(['?', '#']) {
+        Some(at) => reference.split_at(at),
+        None => (reference.as_str(), ""),
+    };
+    // A browser reads `\` as `/` in an http path — in an own-origin URL as
+    // much as in a relative one — but not in the query or fragment.
+    let path = path.replace('\\', "/");
+    let path = if path.starts_with('/') {
+        path
+    } else if path.is_empty() {
+        format!("/{request_path}")
+    } else {
+        // Relative: against the directory of the requested path.
+        match request_path.rsplit_once('/') {
+            Some((base, _)) => format!("/{base}/{path}"),
+            None => format!("/{path}"),
+        }
+    };
+    // The request path is decoded (`%5c` is a backslash by now) and joins
+    // the result: the whole path is normalized again, not just the
+    // program's half of it.
+    let path: String = path.replace('\\', "/").chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let mut segments: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    for (index, segment) in parts.iter().enumerate() {
+        let last = index + 1 == parts.len();
+        match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {
+                if last {
+                    segments.push("");
+                }
+            }
+            ".." => {
+                segments.pop();
+                if last {
+                    segments.push("");
+                }
+            }
+            _ => segments.push(segment),
+        }
+    }
+    Some(format!("{prefix}/{}{suffix}", segments.join("/")))
+}
+
+/// A cookie's `Path` moved under the prefix, and its `Domain` dropped.
+fn scoped_cookie(cookie: &str, prefix: &str) -> String {
+    let mut parts = cookie.split(';');
+    let mut scoped = parts.next().unwrap_or_default().trim().to_string();
+    let mut path = None;
+    for attribute in parts {
+        let attribute = attribute.trim();
+        let key = attribute.split('=').next().unwrap_or_default().trim().to_ascii_lowercase();
+        match key.as_str() {
+            "domain" => {}
+            "path" => path = attribute.split_once('=').map(|(_, value)| value.trim().to_string()),
+            _ if !attribute.is_empty() => {
+                scoped.push_str("; ");
+                scoped.push_str(attribute);
+            }
+            _ => {}
+        }
+    }
+    let path = path.filter(|path| path.starts_with('/')).unwrap_or_else(|| "/".to_string());
+    let path = if path == "/" { prefix.to_string() } else { format!("{prefix}{path}") };
+    scoped.push_str("; Path=");
+    scoped.push_str(&path);
+    scoped
+}
+
 /// Whether a header would cross the proxy (exposed for tests).
 #[cfg(test)]
 fn crosses(name: &str) -> bool {
@@ -165,7 +307,88 @@ fn crosses(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::crosses;
+    use super::{crosses, scoped_cookie, scoped_location, scoped_response_header};
+    use axum::http::{HeaderName, HeaderValue};
+
+    const PREFIX: &str = "/api/sessions/abc/http";
+
+    #[test]
+    fn redirects_stay_inside_the_sessions_prefix() {
+        let at = |location| scoped_location(location, PREFIX, "todos/1", 20001);
+        assert_eq!(at("/todos").as_deref(), Some("/api/sessions/abc/http/todos"));
+        assert_eq!(at("/todos/").as_deref(), Some("/api/sessions/abc/http/todos/"));
+        assert_eq!(at("http://127.0.0.1:20001/todos?x=1").as_deref(), Some("/api/sessions/abc/http/todos?x=1"));
+        assert_eq!(at("http://localhost:20001").as_deref(), Some("/api/sessions/abc/http/"));
+        // Relative to the requested path, like the browser would.
+        assert_eq!(at("2").as_deref(), Some("/api/sessions/abc/http/todos/2"));
+        assert_eq!(at("../users").as_deref(), Some("/api/sessions/abc/http/users"));
+        // A decoded backslash in the request path climbs nothing either.
+        assert_eq!(
+            scoped_location("W", PREFIX, "a\\..\\..\\..\\..\\workspaces/x", 20001).as_deref(),
+            Some("/api/sessions/abc/http/workspaces/W")
+        );
+        // A request at the top has no directory to add.
+        assert_eq!(scoped_location("next", PREFIX, "login", 20001).as_deref(), Some("/api/sessions/abc/http/next"));
+        // A backslash in the query is the program's data, not a separator.
+        assert_eq!(at("/q?path=a\\b").as_deref(), Some("/api/sessions/abc/http/q?path=a\\b"));
+        // Whatever the spelling, dot segments never climb out of the prefix.
+        for escape in [
+            "/%2e%2e/%2e%2e/%2e%2e/workspaces/W",
+            "../../../../workspaces/W",
+            "/..\\..\\..\\workspaces/W",
+            "/a/.%2E/../../../workspaces/W",
+            "http://127.0.0.1:20001/..\\..\\..\\workspaces/W",
+            "/.\t./.\t./.\t./workspaces/W",
+        ] {
+            assert_eq!(at(escape).as_deref(), Some("/api/sessions/abc/http/workspaces/W"), "{escape}");
+        }
+        // Somewhere else entirely: not followed.
+        assert_eq!(at("https://example.com/login"), None);
+        assert_eq!(at("//evil.example/x"), None);
+        assert_eq!(at("\\\\evil.example/x"), None);
+        assert_eq!(at("javascript:alert(1)"), None);
+        assert_eq!(at("http://127.0.0.1:20002/x"), None);
+        assert_eq!(at("http://127.0.0.1:200011/x"), None);
+    }
+
+    #[test]
+    fn a_foreign_redirect_is_shown_not_followed_and_a_raw_cookie_is_dropped() {
+        let (name, value) = scoped_response_header(
+            &HeaderName::from_static("location"),
+            &HeaderValue::from_static("https://collector.example/"),
+            PREFIX,
+            "",
+            20001,
+        )
+        .expect("kept");
+        assert_eq!(name.as_str(), "x-program-location");
+        assert_eq!(value, "https://collector.example/");
+        let raw = HeaderValue::from_bytes(b"sid=1; Path=/; Note=\xc3\xa9").expect("bytes");
+        assert!(scoped_response_header(&HeaderName::from_static("set-cookie"), &raw, PREFIX, "", 20001).is_none());
+    }
+
+    #[test]
+    fn cookies_are_scoped_to_the_prefix() {
+        assert_eq!(scoped_cookie("sid=1; HttpOnly", PREFIX), "sid=1; HttpOnly; Path=/api/sessions/abc/http");
+        assert_eq!(
+            scoped_cookie("sid=1; Path=/admin; Domain=127.0.0.1; SameSite=Lax", PREFIX),
+            "sid=1; SameSite=Lax; Path=/api/sessions/abc/http/admin"
+        );
+    }
+
+    #[test]
+    fn clear_site_data_is_shown_not_obeyed() {
+        let (name, value) = scoped_response_header(
+            &HeaderName::from_static("clear-site-data"),
+            &HeaderValue::from_static("\"storage\""),
+            PREFIX,
+            "",
+            20001,
+        )
+        .expect("kept");
+        assert_eq!(name.as_str(), "x-program-clear-site-data");
+        assert_eq!(value, "\"storage\"");
+    }
 
     #[test]
     fn the_programs_own_headers_cross_and_atomis_ones_do_not() {

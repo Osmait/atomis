@@ -133,6 +133,23 @@ fn kill_group(pid: i32, signal: i32) {
     }
 }
 
+/// Variables that configure this server and mean something else, or
+/// nothing good, to the programs it starts. `NODE_ENV=production` (set by
+/// the image for the server) makes `npm install` skip devDependencies and
+/// changes how user programs behave; the token is already taken out of the
+/// environment at startup, and is listed so no later code path can bring
+/// it back.
+const SERVER_ONLY_ENV: &[&str] = &["ATOMIS_TOKEN", "NODE_ENV"];
+
+/// Prepares the environment every child process inherits: drops the
+/// server's own variables, then the ones an AppImage points at its bundle.
+pub(crate) fn scrub_child_env(command: &mut tokio::process::Command) {
+    for key in SERVER_ONLY_ENV {
+        command.env_remove(key);
+    }
+    scrub_bundle_env(command);
+}
+
 /// Strips the variables an AppImage points at its own bundle.
 ///
 /// The AppImage runtime exports PYTHONHOME, PERLLIB, LD_LIBRARY_PATH and a
@@ -141,7 +158,7 @@ fn kill_group(pid: i32, signal: i32) {
 /// own files inside our bundle: python dies with "Failed to import encodings
 /// module" before running a line. Variables pointing into the bundle are
 /// dropped; a colon-separated list keeps whatever entries point elsewhere.
-pub(crate) fn scrub_bundle_env(command: &mut tokio::process::Command) {
+fn scrub_bundle_env(command: &mut tokio::process::Command) {
     let Some(bundle) = std::env::var_os("APPDIR") else {
         return;
     };
@@ -222,8 +239,9 @@ async fn run_inner(
     let mut result = ProcessResult::default();
 
     let mut cmd = tokio::process::Command::new(command);
-    // Before anything else: an inherited bundle path breaks system tools.
-    scrub_bundle_env(&mut cmd);
+    // Before anything else: an inherited bundle path breaks system tools,
+    // and the server's own variables are not the program's business.
+    scrub_child_env(&mut cmd);
     cmd.args(args)
         .current_dir(&options.cwd)
         .stdin(match stdin {
@@ -527,13 +545,27 @@ async fn run_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        run, run_with_stdin, scrub_value, LiveInput, ProcessLimits, RunOptions, Scrubbed, Stdin,
+        run, run_with_stdin, scrub_child_env, scrub_value, LiveInput, ProcessLimits, RunOptions, Scrubbed, Stdin,
         StreamCallbacks,
     };
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
     const BUNDLE: &str = "/tmp/.mount_atomisAbCdEf";
+
+    #[test]
+    fn children_never_inherit_the_servers_own_variables() {
+        let mut command = tokio::process::Command::new("true");
+        scrub_child_env(&mut command);
+        let removed: Vec<_> = command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&"ATOMIS_TOKEN".to_string()), "{removed:?}");
+        assert!(removed.contains(&"NODE_ENV".to_string()), "{removed:?}");
+    }
 
     fn options(timeout_ms: u64, stdout_bytes: usize) -> RunOptions<'static> {
         RunOptions {

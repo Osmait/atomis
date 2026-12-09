@@ -156,9 +156,24 @@ impl Utf8Carry {
 /// secret (it is the machine's own name), so on a network where something
 /// other than your browser can reach the port, only a secret distinguishes
 /// them.
-pub fn configured_access_token() -> Option<String> {
-    std::env::var("ATOMIS_TOKEN")
-        .ok()
+pub fn take_access_token() -> Option<String> {
+    take_env_secret("ATOMIS_TOKEN")
+}
+
+/// Reads a variable and removes it from this process's environment, so no
+/// child process inherits it.
+///
+/// Must run before any other thread exists: `remove_var` races with every
+/// concurrent read of the environment (it is `unsafe` from edition 2024).
+fn take_env_secret(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok();
+    std::env::remove_var(name);
+    clean_secret(value)
+}
+
+/// Surrounding whitespace is a copy-paste accident; an empty value is unset.
+fn clean_secret(value: Option<String>) -> Option<String> {
+    value
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
 }
@@ -541,6 +556,16 @@ mod tests {
         // The scheme is part of the contract; a bare value is not accepted.
         assert!(!token_ok(expected, Some("s3cret"), None));
         assert!(!token_ok(expected, None, Some("wrong")));
+    }
+
+    // `take_env_secret` itself mutates the process environment, which is
+    // only sound before other threads exist — never inside the parallel
+    // test harness. Its removal is one `remove_var`; the cleaning is here.
+    #[test]
+    fn a_secret_is_trimmed_and_an_empty_one_is_unset() {
+        assert_eq!(clean_secret(Some("  s3cret \n".into())).as_deref(), Some("s3cret"));
+        assert_eq!(clean_secret(Some(" \t".into())), None);
+        assert_eq!(clean_secret(None), None);
     }
 
     #[test]

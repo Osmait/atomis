@@ -23,13 +23,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new(access_token: Option<String>) -> Self {
         AppState {
             sessions: SessionManager::new(),
             lsp_registry: LspRegistry::new(),
             port: std::sync::atomic::AtomicU16::new(0),
             preference_changes: tokio::sync::broadcast::channel(PREFERENCES_BACKLOG).0,
-            access_token: crate::util::configured_access_token(),
+            access_token,
             collab: Collab::new(),
         }
     }
