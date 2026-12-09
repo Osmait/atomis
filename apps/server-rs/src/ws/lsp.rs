@@ -21,6 +21,11 @@ use crate::domain::session::Session;
 
 const MAX_LSP_MESSAGE: usize = 8 * 1024 * 1024;
 
+/// The bound on a message from the language server. Its replies grow with
+/// the project — semantic tokens or diagnostics for a large file — and the
+/// editor's 8 MiB bound would stop a server that is merely busy.
+const MAX_SERVER_MESSAGE: usize = 64 * 1024 * 1024;
+
 /// Frames queued for a language server's stdin before the editor's socket
 /// waits: a server that stops reading slows its own socket and nothing else.
 const STDIN_QUEUE: usize = 16;
@@ -73,13 +78,24 @@ fn idle_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
 pub struct LspFramer {
     buffer: Vec<u8>,
     expected_body: Option<usize>,
+    limit: usize,
 }
 
 impl LspFramer {
     pub fn new() -> Self {
+        Self::with_limit(MAX_LSP_MESSAGE)
+    }
+
+    /// For the language server's stdout: see [`MAX_SERVER_MESSAGE`].
+    pub fn for_server() -> Self {
+        Self::with_limit(MAX_SERVER_MESSAGE)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         LspFramer {
             buffer: Vec::new(),
             expected_body: None,
+            limit,
         }
     }
 
@@ -111,7 +127,7 @@ impl LspFramer {
                 let length: usize = raw
                     .parse()
                     .map_err(|_| "Invalid LSP Content-Length".to_string())?;
-                if length == 0 || length > MAX_LSP_MESSAGE {
+                if length == 0 || length > self.limit {
                     return Err(format!("LSP body length {raw} is outside the limit"));
                 }
                 self.expected_body = Some(length);
@@ -529,6 +545,8 @@ impl LspProxy {
                 return;
             }
             state.stdin = stdin.map(spawn_stdin_writer);
+            // Before the reader starts: a framing error kills by this pid.
+            state.child_pid = child.id().map(|pid| pid as i32);
         }
 
         if let Some(mut stderr) = stderr {
@@ -549,8 +567,10 @@ impl LspProxy {
         let proxy = Arc::clone(self);
         let reader = tokio::spawn(async move {
             let Some(mut stdout) = stdout else { return };
-            let mut framer = LspFramer::new();
-            let mut buffer = [0u8; 64 * 1024];
+            let mut framer = LspFramer::for_server();
+            // On the heap: in the task's future it would be copied around
+            // with it.
+            let mut buffer = vec![0u8; 64 * 1024];
             while let Ok(n) = stdout.read(&mut buffer).await {
                 if n == 0 {
                     break;
@@ -572,6 +592,16 @@ impl LspProxy {
                             .to_string(),
                         )
                         .await;
+                        // Nothing reads its stdout from here, so the server
+                        // would soon block on it and stop reading its stdin.
+                        // Stopped, it goes through the exit watcher's
+                        // restart like any crash.
+                        let state = proxy.state.lock().await;
+                        if let Some(pid) = state.child_pid {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
                         break;
                     }
                 }
@@ -581,7 +611,6 @@ impl LspProxy {
         {
             let mut state = self.state.lock().await;
             state.reader_task = Some(reader);
-            state.child_pid = child.id().map(|pid| pid as i32);
             state.child = Some(child);
         }
 
@@ -833,6 +862,10 @@ mod framer_tests {
         let mut framer = LspFramer::new();
         let huge = format!("Content-Length: {}\r\n\r\n", MAX_LSP_MESSAGE + 1);
         assert!(framer.push(huge.as_bytes()).is_err());
+        // The language server's own bound is wider, and still a bound.
+        assert!(LspFramer::for_server().push(huge.as_bytes()).is_ok());
+        let huger = format!("Content-Length: {}\r\n\r\n", MAX_SERVER_MESSAGE + 1);
+        assert!(LspFramer::for_server().push(huger.as_bytes()).is_err());
         // A body that is not JSON.
         let mut framer = LspFramer::new();
         assert!(framer.push(b"Content-Length: 3\r\n\r\nnop").is_err());
@@ -936,5 +969,19 @@ mod proxy_tests {
         until("the server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
         editor.abort();
+    }
+
+    #[tokio::test]
+    async fn a_framing_error_stops_the_server_so_it_restarts() {
+        let proxy = proxy();
+        // A header no frame may carry, then alive and silent: nobody reads
+        // its stdout again, so only a kill gets it out of the way.
+        proxy
+            .adopt(fake_server("printf 'Content-Length: 99999999999\\r\\n\\r\\n'; exec sleep 30"), "sh")
+            .await;
+        let pid = proxy.state.lock().await.child_pid.expect("pid");
+        until("the restart", async || proxy.state.lock().await.restarts == 1).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
+        proxy.close().await;
     }
 }
