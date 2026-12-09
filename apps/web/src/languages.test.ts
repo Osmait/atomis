@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	languageForPath,
 	lspLanguageForPath,
+	lspUnavailable,
 	monacoIdsServedBy,
 	monacoLanguageFor,
 } from "./features/editor/languagePacks.js";
@@ -56,5 +57,15 @@ describe("monacoIdsServedBy", () => {
 	it("covers javascript files under the TypeScript server", () => {
 		expect(monacoIdsServedBy("ts")).toEqual(["typescript", "javascript"]);
 		expect(monacoIdsServedBy("cpp")).toEqual(["cpp"]);
+	});
+});
+
+describe("lspUnavailable", () => {
+	it("reads the session's degraded language servers", () => {
+		const session = { degraded: { "py-lsp": "pyright not installed", go: "no go" } };
+		expect(lspUnavailable(session, "py")).toBe(true);
+		// A missing toolchain is not a missing language server.
+		expect(lspUnavailable(session, "go")).toBe(false);
+		expect(lspUnavailable(session, "zig")).toBe(false);
 	});
 });

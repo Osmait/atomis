@@ -86,6 +86,8 @@ export class LspClient {
 	private readonly disposables: Monaco.IDisposable[] = [];
 	private readonly openedModels = new Map<string, Monaco.editor.ITextModel>();
 	private readonly pendingOpens = new Map<string, Monaco.editor.ITextModel>();
+	/** Documents this server has published diagnostics for. */
+	private readonly diagnosed = new Set<string>();
 	private initialized = false;
 	private closed = false;
 	private lastVersion = 0;
@@ -138,6 +140,9 @@ export class LspClient {
 			this.receive(String(event.data)),
 		);
 		this.socket.addEventListener("close", (event) => {
+			// Closed from this side — disposed, or its initialize refused —
+			// it has already been dealt with, and said why.
+			if (this.closed) return;
 			this.pausedForIdle = event.code === LSP_IDLE_CLOSE_CODE;
 			this.onStatus(
 				this.pausedForIdle
@@ -198,6 +203,11 @@ export class LspClient {
 			this.onStatus(
 				`Language server initialize failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
+			// Left as it is, the owner keeps handing out a client that queues
+			// every document and answers nothing. Closed, it is dropped, and
+			// the next file opened tries afresh.
+			this.markClosed();
+			this.socket?.close();
 			return;
 		}
 		if (!result) return;
@@ -605,6 +615,7 @@ export class LspClient {
 			);
 			if (!model) return;
 			const diagnostics = params.diagnostics ?? [];
+			this.diagnosed.add(params.uri);
 			this.monaco.editor.setModelMarkers(
 				model,
 				this.serverName,
@@ -702,7 +713,27 @@ export class LspClient {
 		if (this.closed) return;
 		this.closed = true;
 		this.failPending();
+		// Monaco's registry is global: left there, these answered nothing,
+		// and every replacement client stacked its own on top of them.
+		this.disposeProviders();
+		// A server that went says nothing true about the text from here on.
+		// One paused for idleness still does — nothing has been edited since
+		// it stopped — and its replacement publishes over it.
+		if (!this.pausedForIdle) this.clearDiagnostics();
 		this.onClose?.();
+	}
+
+	private disposeProviders(): void {
+		for (const disposable of this.disposables.splice(0)) disposable.dispose();
+	}
+
+	private clearDiagnostics(): void {
+		for (const uri of this.diagnosed) {
+			const model = this.monaco.editor.getModel(this.monaco.Uri.parse(uri));
+			if (model) this.monaco.editor.setModelMarkers(model, this.serverName, []);
+			this.onDiagnostics(uri, []);
+		}
+		this.diagnosed.clear();
 	}
 
 	public dispose(): void {
@@ -710,7 +741,7 @@ export class LspClient {
 			this.notify("textDocument/didClose", { textDocument: { uri } });
 		this.openedModels.clear();
 		this.pendingOpens.clear();
-		for (const disposable of this.disposables) disposable.dispose();
+		this.disposeProviders();
 		// Closed by the owner, who is already dropping this client from its
 		// cache — flip the flag first so the socket's own close event cannot
 		// re-enter through onClose while the owner iterates that cache.

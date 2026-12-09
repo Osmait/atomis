@@ -125,6 +125,17 @@ export function lspLanguageForPath(
 	return undefined;
 }
 
+/**
+ * Whether the session reported no usable language server for a language
+ * (`degraded["<language>-lsp"]`): the server refuses its socket.
+ */
+export function lspUnavailable(
+	session: { degraded: Partial<Record<string, string>> },
+	language: Language,
+): boolean {
+	return session.degraded[`${language}-lsp`] !== undefined;
+}
+
 /** Every Monaco language id a language's server answers for. */
 export function monacoIdsServedBy(language: Language): string[] {
 	const pack = WEB_LANGUAGE_PACKS[language];

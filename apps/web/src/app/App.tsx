@@ -47,6 +47,7 @@ import { useRunInput } from "../features/runtime/useRunInput.js";
 import {
 	languageForPath,
 	lspLanguageForPath,
+	lspUnavailable,
 	monacoIdsServedBy,
 	monacoLanguageFor,
 	WEB_LANGUAGE_PACKS,
@@ -57,6 +58,7 @@ import {
 	type ValueFmt,
 } from "../shared/lib/lowlevel.js";
 import { LspClient } from "../features/editor/lsp/LspClient.js";
+import { useActiveFileInLsp } from "../features/editor/lsp/useActiveFileInLsp.js";
 import { lspSeverityName, type JsonValue } from "../features/editor/lsp/protocol.js";
 import {
 	APPEARANCE_KEY,
@@ -341,6 +343,9 @@ export function App(): React.JSX.Element {
 			const monaco = monacoRef.current;
 			const created = sessionRef.current;
 			if (!monaco || !created) return undefined;
+			// No server for it on this host: the socket would only be
+			// accepted to be closed (1011), over and over.
+			if (lspUnavailable(created, language)) return undefined;
 			const workspaceUri = created.documentUri.slice(
 				0,
 				created.documentUri.lastIndexOf("/"),
@@ -908,20 +913,7 @@ export function App(): React.JSX.Element {
 	);
 
 	const activeFile = files.find((file) => file.path === activePath) ?? files[0];
-	useEffect(() => {
-		if (
-			!activeFile ||
-			!lspLanguageForPath(activeFile.path, sessionRef.current?.language)
-		)
-			return;
-		const timer = setTimeout(() => {
-			const monaco = monacoRef.current;
-			if (!monaco) return;
-			const model = monaco.editor.getModel(monaco.Uri.parse(activeFile.uri));
-			if (model) openInLsp(activeFile.path, model);
-		}, 0);
-		return () => clearTimeout(timer);
-	}, [activeFile, openInLsp]);
+	useActiveFileInLsp(activeFile, monacoRef, openInLsp);
 
 	const onChange = useCallback(
 		(source: string | undefined): void => {

@@ -327,6 +327,27 @@ struct ProxyState {
     /// Cleared by the watcher once the process is reaped, after which the
     /// pid may belong to someone else and must not be signalled.
     child_pid: Option<i32>,
+    /// The handshake as the running server saw it, for the next editor.
+    handshake: Handshake,
+}
+
+/// A language server is initialized once, and it outlives its editor's
+/// socket: the editor that reconnects (a dropped runtime socket, a screen
+/// lock) starts over with `initialize`, which the protocol allows once per
+/// server, and servers that hold to it refuse. The proxy answers that one
+/// itself.
+#[derive(Default)]
+struct Handshake {
+    /// The id of the editor's `initialize`, until the server answers it.
+    pending_id: Option<Value>,
+    /// The server's answer, replayed to every later `initialize`.
+    result: Option<Value>,
+    /// Set by a replay: the editor's `initialized` that follows it is not
+    /// passed on either.
+    swallow_initialized: bool,
+    /// Documents the editors have open in the server. A replay closes them,
+    /// so the new editor's didOpen opens them afresh.
+    open_documents: Vec<String>,
 }
 
 pub struct LspProxy {
@@ -353,6 +374,7 @@ impl LspProxy {
                 socket_task: None,
                 child: None,
                 child_pid: None,
+                handshake: Handshake::default(),
             }),
         }
     }
@@ -400,7 +422,13 @@ impl LspProxy {
                         }
                         proxy.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
                         crate::page_cache::touch();
-                        proxy.to_server(&value).await;
+                        if let Some(reply) = proxy.editor_sent(&value).await {
+                            let _ = own_sink
+                                .lock()
+                                .await
+                                .send(Message::Text(reply.to_string().into()))
+                                .await;
+                        }
                     }
                     Message::Binary(_) => break,
                     Message::Close(_) => break,
@@ -625,6 +653,8 @@ impl LspProxy {
             let _ = child.wait().await;
             let mut state = proxy.state.lock().await;
             state.stdin = None;
+            // A restarted server has to be initialized again.
+            state.handshake = Handshake::default();
             // Reaped: from here the pid may be reused and must not be
             // signalled by anyone.
             state.child_pid = None;
@@ -661,7 +691,65 @@ impl LspProxy {
         });
     }
 
-    /// One message from the editor, on its way to the language server.
+    /// One message from the editor: passed on to the language server, or,
+    /// for an `initialize` the server has already answered, answered here
+    /// — the reply is returned, for the editor that asked.
+    async fn editor_sent(&self, message: &Value) -> Option<Value> {
+        let method = message.get("method").and_then(Value::as_str);
+        let uri = || {
+            message
+                .pointer("/params/textDocument/uri")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let mut state = self.state.lock().await;
+        let handshake = &mut state.handshake;
+        match method {
+            Some("initialize") => {
+                if let Some(result) = handshake.result.clone() {
+                    handshake.swallow_initialized = true;
+                    let stale = std::mem::take(&mut handshake.open_documents);
+                    drop(state);
+                    for uri in stale {
+                        self.to_server(&serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/didClose",
+                            "params": { "textDocument": { "uri": uri } },
+                        }))
+                        .await;
+                    }
+                    return Some(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": message.get("id").cloned().unwrap_or(Value::Null),
+                        "result": result,
+                    }));
+                }
+                handshake.pending_id = message.get("id").cloned();
+            }
+            Some("initialized") if handshake.swallow_initialized => {
+                handshake.swallow_initialized = false;
+                return None;
+            }
+            Some("textDocument/didOpen") => {
+                if let Some(uri) = uri() {
+                    if !handshake.open_documents.contains(&uri) {
+                        handshake.open_documents.push(uri);
+                    }
+                }
+            }
+            Some("textDocument/didClose") => {
+                if let Some(uri) = uri() {
+                    handshake.open_documents.retain(|open| *open != uri);
+                }
+            }
+            _ => {}
+        }
+        drop(state);
+        self.to_server(message).await;
+        None
+    }
+
+    /// One message on its way to the language server.
     async fn to_server(&self, message: &Value) {
         let stdin = self.state.lock().await.stdin.clone();
         if let Some(stdin) = stdin {
@@ -670,6 +758,18 @@ impl LspProxy {
     }
 
     async fn forward(&self, mut message: Value) {
+        if message.get("method").is_none() {
+            if let Some(id) = message.get("id") {
+                let mut state = self.state.lock().await;
+                let handshake = &mut state.handshake;
+                if handshake.pending_id.as_ref() == Some(id) {
+                    handshake.pending_id = None;
+                    // A refused initialize is not replayed: the next editor
+                    // asks the server again.
+                    handshake.result = message.get("result").cloned();
+                }
+            }
+        }
         if message.get("method").and_then(Value::as_str)
             == Some("textDocument/publishDiagnostics")
             && self.language == Language::Zig
@@ -969,6 +1069,59 @@ mod proxy_tests {
         until("the server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
         editor.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_editor_gets_the_first_handshake_replayed() {
+        let proxy = proxy();
+        let log = proxy.session.root.join("stdin.log");
+        proxy
+            .adopt(fake_server(&format!("exec cat > '{}'", log.display())), "cat")
+            .await;
+        let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        let initialized = serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
+        let open = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": "file:///ws/src/main.zig" } },
+        });
+        // The first editor's handshake goes through, answered by the server.
+        assert_eq!(proxy.editor_sent(&initialize).await, None);
+        assert_eq!(proxy.editor_sent(&initialized).await, None);
+        let capabilities = serde_json::json!({ "capabilities": { "hoverProvider": true } });
+        proxy
+            .forward(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": capabilities }))
+            .await;
+        assert_eq!(proxy.editor_sent(&open).await, None);
+        // The next editor's is answered here, and the server sees no
+        // second initialize; what the first left open is closed for it.
+        let reply = proxy.editor_sent(&initialize).await.expect("a replayed answer");
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["result"], capabilities);
+        assert_eq!(proxy.editor_sent(&initialized).await, None);
+        assert_eq!(proxy.editor_sent(&open).await, None);
+        let methods = || {
+            let bytes = std::fs::read(&log).unwrap_or_default();
+            LspFramer::new()
+                .push(&bytes)
+                .unwrap_or_default()
+                .iter()
+                .map(|message| message["method"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        until("the server to read it all", async || methods().len() >= 5).await;
+        assert_eq!(
+            methods(),
+            ["initialize", "initialized", "textDocument/didOpen", "textDocument/didClose", "textDocument/didOpen"]
+        );
+        // A restarted server is a new one: it gets the editor's initialize.
+        let pid = proxy.state.lock().await.child_pid.expect("pid");
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        until("the restart", async || proxy.state.lock().await.restarts == 1).await;
+        assert_eq!(proxy.editor_sent(&initialize).await, None);
+        proxy.close().await;
     }
 
     #[tokio::test]
