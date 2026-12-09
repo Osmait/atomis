@@ -649,7 +649,7 @@ fn translate(event: RunnerEvent, version: u64, run_id: &str, session_id: &str) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::domain::session::{LanguageSupport, SessionSettings, Snapshot};
     use crate::protocol::ProjectFile;
@@ -657,7 +657,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn test_session(settings: SessionSettings) -> Arc<Session> {
-        let root = std::path::PathBuf::from("/tmp/atomis-sched-test");
+        test_session_in(settings, std::path::PathBuf::from("/tmp/atomis-sched-test"))
+    }
+
+    pub(crate) fn test_session_in(settings: SessionSettings, root: std::path::PathBuf) -> Arc<Session> {
         let mut support = HashMap::new();
         support.insert(
             Language::Zig,
@@ -691,6 +694,7 @@ mod tests {
             support,
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            lsp_attached: std::sync::atomic::AtomicBool::new(false),
             created_ms: 0,
             sandbox_policy: std::sync::Arc::new(crate::exec::sandbox::policy_for(
                 &root, &root, None,

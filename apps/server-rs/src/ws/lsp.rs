@@ -259,26 +259,6 @@ impl LspRegistry {
         counts
     }
 
-    /// Whether any of the session's language servers has an editor connected.
-    pub async fn has_socket(&self, session_id: &str) -> bool {
-        let prefix = format!("{session_id}:");
-        let proxies: Vec<Arc<LspProxy>> = self
-            .proxies
-            .lock()
-            .await
-            .iter()
-            .filter(|(key, _)| key.starts_with(&prefix))
-            .map(|(_, proxy)| Arc::clone(proxy))
-            .collect();
-        // Never waited for: a language server that stopped reading holds
-        // the state lock in its stdin write, and the hourly cleanup must not
-        // stall behind it. Busy counts as connected — a session is never
-        // deleted on a guess.
-        proxies
-            .iter()
-            .any(|proxy| proxy.state.try_lock().map_or(true, |state| state.socket.is_some()))
-    }
-
     pub async fn close_session(&self, session_id: &str) {
         let keys: Vec<String> = {
             let proxies = self.proxies.lock().await;

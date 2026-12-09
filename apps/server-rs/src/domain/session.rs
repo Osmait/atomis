@@ -134,6 +134,11 @@ pub struct Session {
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
     pub attach_generation: std::sync::atomic::AtomicU64,
+    /// Set by the first language server socket, before it checks that the
+    /// session is still registered: the reaper of unattached sessions
+    /// checks it under the same lock it removes under, so one of the two
+    /// always sees the other.
+    pub lsp_attached: AtomicBool,
     /// When the session was created, for reaping one nobody attached to.
     pub created_ms: u64,
     /// Allowlist handed to every child process while the sandbox is on.
@@ -566,22 +571,31 @@ impl SessionManager {
     }
 
     /// Sweeps stale session directories, never touching a live session.
-    /// Sessions no runtime socket ever attached to, older than the grace a
-    /// slow page load gets: only a socket's disconnect destroys a session,
-    /// and these never had one. The caller spares any with a language
-    /// server connection before destroying them.
-    pub async fn unattached(&self) -> Vec<String> {
+    /// Destroys the sessions nothing ever attached to — no runtime socket,
+    /// no language server — older than the grace a slow page load gets:
+    /// only a socket's disconnect destroys a session, and these never had
+    /// one. Returns their ids, so their idle proxies can go too.
+    pub async fn reap_unattached(&self) -> Vec<String> {
         let cutoff = now_ms().saturating_sub(UNATTACHED_TTL_MS);
-        self.sessions
-            .lock()
-            .await
-            .values()
-            .filter(|session| {
-                session.created_ms < cutoff
-                    && session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == 0
-            })
-            .map(|session| session.id.clone())
-            .collect()
+        let reaped: Vec<(String, Option<Arc<Session>>)> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .values()
+                .filter(|session| {
+                    session.created_ms < cutoff
+                        && session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == 0
+                        && !session.lsp_attached.load(std::sync::atomic::Ordering::SeqCst)
+                })
+                .map(|session| session.id.clone())
+                .collect();
+            ids.into_iter().map(|id| { let session = sessions.remove(&id); (id, session) }).collect()
+        };
+        let mut ids = Vec::with_capacity(reaped.len());
+        for (id, session) in reaped {
+            Self::clean_up(&id, session).await;
+            ids.push(id);
+        }
+        ids
     }
 
     pub async fn sweep(&self) -> usize {
@@ -848,6 +862,7 @@ impl SessionManager {
             support,
             runtime_connected: AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            lsp_attached: AtomicBool::new(false),
             created_ms: now_ms(),
             sandbox_policy,
             workspace_id: workspace.clone(),
@@ -1026,6 +1041,28 @@ async fn write_input(root: &std::path::Path, text: &str) -> std::io::Result<()> 
     let partial = dir.join("stdin.txt.partial");
     tokio::fs::write(&partial, text).await?;
     tokio::fs::rename(&partial, &path).await
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_session_with_a_language_server_is_never_reaped() {
+        let manager = SessionManager::new();
+        let root = std::env::temp_dir().join(format!("atomis-reap-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        session.lsp_attached.store(true, std::sync::atomic::Ordering::SeqCst);
+        manager.sessions.lock().await.insert(session.id.clone(), Arc::clone(&session));
+        assert!(manager.reap_unattached().await.is_empty());
+        assert!(manager.is_registered(&session).await);
+
+        session.lsp_attached.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(manager.reap_unattached().await, vec![session.id.clone()]);
+        assert!(!manager.is_registered(&session).await);
+        assert!(!root.exists());
+    }
 }
 
 #[cfg(test)]

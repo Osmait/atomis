@@ -162,17 +162,19 @@ async fn serve(access_token: Option<String>) {
     {
         let sessions = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
-            hourly.tick().await; // the immediate first tick; initialize just swept
+            // Unattached sessions expire after minutes, so they are checked
+            // every minute; the directory sweep stays hourly.
+            let mut minutely = tokio::time::interval(std::time::Duration::from_secs(60));
+            minutely.tick().await; // the immediate first tick; initialize just swept
+            let mut minutes = 0u32;
             loop {
-                hourly.tick().await;
-                for id in sessions.sessions.unattached().await {
-                    if sessions.lsp_registry.has_socket(&id).await {
-                        continue;
-                    }
-                    if sessions.sessions.destroy_if_idle(&id, 0).await {
-                        sessions.lsp_registry.close_session(&id).await;
-                    }
+                minutely.tick().await;
+                for id in sessions.sessions.reap_unattached().await {
+                    sessions.lsp_registry.close_session(&id).await;
+                }
+                minutes += 1;
+                if !minutes.is_multiple_of(60) {
+                    continue;
                 }
                 let removed = sessions.sessions.sweep().await;
                 if removed > 0 {

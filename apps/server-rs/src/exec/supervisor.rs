@@ -145,11 +145,10 @@ static LIVE_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new(
 /// Kills every run's process group. Called once, on the way out.
 pub fn kill_all_groups() {
     let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    // The group only: the leader is in it while it lives, and once it is
+    // reaped its bare pid may already name an unrelated process.
     for pid in groups {
         kill_group(pid, libc::SIGKILL);
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
     }
 }
 

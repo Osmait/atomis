@@ -433,7 +433,19 @@ pub(crate) async fn ws_lsp_route(
                 .await;
         });
     }
-    upgrade.on_upgrade(move |socket| async move {
+    upgrade.on_upgrade(move |mut socket| async move {
+        // Marked before the check, against the reaper of unattached
+        // sessions, which checks the mark under the lock it removes under.
+        session.lsp_attached.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !state.sessions.is_registered(&session).await {
+            let _ = socket
+                .send(axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1008,
+                    reason: "Session not found".into(),
+                })))
+                .await;
+            return;
+        }
         state.lsp_registry.attach(session, language, socket).await;
     })
 }
