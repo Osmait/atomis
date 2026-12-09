@@ -16,7 +16,7 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -228,14 +228,28 @@ pub fn parse_go_diagnostics(stderr: &str) -> Vec<AppDiagnostic> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE
         .get_or_init(|| Regex::new(r"^(.+?\.go):(\d+)(?::(\d+))?: (.+)$").expect("static"));
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<AppDiagnostic> = Vec::new();
+    // Whether the line before was a diagnostic (or its continuation).
+    let mut continues = false;
     for line in stderr.split('\n') {
         if line.starts_with('#') || line.trim().is_empty() {
+            continues = false;
             continue;
         }
         let Some(capture) = re.captures(line.trim()) else {
+            // `\thave (number)` / `\twant (int, error)` belong to the error
+            // above: without them the message says what is wrong and not
+            // how, and differs from gopls's, so Problems listed both.
+            match diagnostics.last_mut() {
+                Some(last) if continues && line.starts_with('\t') => {
+                    last.message.push('\n');
+                    last.message.push_str(line.trim_end());
+                }
+                _ => continues = false,
+            }
             continue;
         };
+        continues = true;
         let file = capture.get(1).map(|m| m.as_str()).unwrap_or("");
         let line_number: u32 = capture
             .get(2)
@@ -427,7 +441,8 @@ pub async fn run(
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
-    let compile_diagnostics = parse_go_diagnostics(&compile.stderr);
+    let mut compile_diagnostics = parse_go_diagnostics(&compile.stderr);
+    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
     emit(RunnerEvent::Diagnostic {
         owner: "compiler".to_string(),
         diagnostics: compile_diagnostics.clone(),
@@ -474,26 +489,14 @@ pub async fn run(
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        static LOC: OnceLock<Regex> = OnceLock::new();
-        let re = LOC.get_or_init(|| {
-            Regex::new(r"(?:^|[\s\t])(?:.*[/\\])?(?:generated|src)[/\\]([\w./-]+\.go):(\d+)")
-                .expect("static")
-        });
-        let location = re.captures(&result.stderr);
+        let location = crash_location(&result.stderr, &session.root, &snapshot.files, "go");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
                 message: "Program panicked or exited abnormally".to_string(),
-                path: location
-                    .as_ref()
-                    .and_then(|c| c.get(1))
-                    .map(|m| format!("src/{}", m.as_str())),
+                path: location.as_ref().map(|(path, _, _)| path.clone()),
                 severity: Severity::Error,
-                line: location
-                    .as_ref()
-                    .and_then(|c| c.get(2))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
+                line: location.as_ref().map_or(1, |(_, line, _)| *line),
                 column: 1,
                 end_line: None,
                 end_column: None,
@@ -648,5 +651,24 @@ mod tests {
             .expect("GOCACHE");
         assert!(!cache.starts_with("/tmp/atomis-go-session"), "{cache}");
         assert!(cache.ends_with("go-build"), "{cache}");
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::parse_go_diagnostics;
+
+    #[test]
+    fn have_and_want_stay_with_their_error() {
+        // Verbatim `go build` output (go 1.25).
+        let stderr = "# command-line-arguments\n\
+                      generated/main.go:4:9: not enough return values\n\
+                      \thave (number)\n\
+                      \twant (int, error)\n\
+                      generated/main.go:7:2: undefined: nope\n";
+        let diagnostics = parse_go_diagnostics(stderr);
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].message, "not enough return values\n\thave (number)\n\twant (int, error)");
+        assert_eq!(diagnostics[1].message, "undefined: nope");
     }
 }
