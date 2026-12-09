@@ -1,7 +1,8 @@
-import type { ProbeValueEvent } from "@atomis/protocol";
+import type { ProbeDescriptor, ProbeValueEvent } from "@atomis/protocol";
 import { describe, expect, it } from "vitest";
 import {
 	acceptsVersion,
+	probeOnLine,
 	toggleProbe,
 	updateInlineValue,
 } from "./runtimeState.js";
@@ -63,5 +64,25 @@ describe("runtime state", () => {
 	it("toggles a manual probe", () => {
 		expect(toggleProbe([], "p")).toEqual(["p"]);
 		expect(toggleProbe(["p"], "p")).toEqual([]);
+	});
+});
+
+const probeAt = (probeId: string, line: number, path?: string): ProbeDescriptor => ({
+	probeId,
+	...(path === undefined ? {} : { path }),
+	name: probeId,
+	supported: true,
+	originalRange: { startLine: line, startColumn: 1, endLine: line, endColumn: 2, startByte: 0, endByte: 1 },
+	mode: "auto",
+});
+
+describe("probeOnLine", () => {
+	it("picks the probe of the active file when two files share a line", () => {
+		// main.py's probe comes first and carries no path: the entry's.
+		const catalog = [probeAt("main", 5), probeAt("util", 5, "src/util.py")];
+		expect(probeOnLine(catalog, 5, "util.py", "main.py")?.probeId).toBe("util");
+		expect(probeOnLine(catalog, 5, "main.py", "main.py")?.probeId).toBe("main");
+		expect(probeOnLine(catalog, 6, "util.py", "main.py")).toBeUndefined();
+		expect(probeOnLine([probeAt("main", 5)], 5, "util.py", "main.py")).toBeUndefined();
 	});
 });
