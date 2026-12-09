@@ -84,7 +84,10 @@ impl Outbox {
         // after another sender's event.
         let mut budget = self.shared.budget();
         if let Some(bytes) = bytes {
-            let behind = if budget.dropping { budget.queued > self.shared.limit / 2 } else { budget.queued + bytes > self.shared.limit };
+            // The byte bound always holds; while dropping, the queue must
+            // also be down to half the limit before anything is kept again.
+            let behind = budget.queued + bytes > self.shared.limit
+                || (budget.dropping && budget.queued > self.shared.limit / 2);
             if behind {
                 if self.tx.is_closed() {
                     return Err(Closed);
@@ -209,6 +212,15 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn an_event_bigger_than_the_whole_budget_is_never_queued() {
+        let (tx, mut rx) = channel_with_limit(1);
+        tx.send(output("x")).expect("sent");
+        tx.send(output("x")).expect("sent");
+        assert_eq!(rx.queued_bytes(), 0);
+        assert!(drain(&mut rx).is_empty());
     }
 
     #[test]
