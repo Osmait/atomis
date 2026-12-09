@@ -566,21 +566,25 @@ impl SessionManager {
     }
 
     /// Sweeps stale session directories, never touching a live session.
-    pub async fn sweep(&self) -> usize {
-        // Sessions nobody ever attached to: only a socket's disconnect
-        // destroys a session, and these never had one.
+    /// Sessions no runtime socket ever attached to, older than the grace a
+    /// slow page load gets: only a socket's disconnect destroys a session,
+    /// and these never had one. The caller spares any with a language
+    /// server connection before destroying them.
+    pub async fn unattached(&self) -> Vec<String> {
         let cutoff = now_ms().saturating_sub(UNATTACHED_TTL_MS);
-        let unattached: Vec<String> = self
-            .sessions
+        self.sessions
             .lock()
             .await
             .values()
-            .filter(|session| session.created_ms < cutoff)
+            .filter(|session| {
+                session.created_ms < cutoff
+                    && session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == 0
+            })
             .map(|session| session.id.clone())
-            .collect();
-        for id in unattached {
-            self.destroy_if_idle(&id, 0).await;
-        }
+            .collect()
+    }
+
+    pub async fn sweep(&self) -> usize {
         let keep: std::collections::HashSet<String> =
             self.sessions.lock().await.keys().cloned().collect();
         sweep_stale(&self.root, STALE_AFTER_MS, &keep).await

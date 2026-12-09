@@ -343,6 +343,12 @@ impl RunScheduler {
         *self.session.live_stdin.lock().await = live_receiver;
         {
             let mut inner = self.inner.lock().await;
+            // Checked where the token is registered: a Stop bumps the count
+            // before it takes this lock, so it either is seen here or finds
+            // the token to cancel — never neither.
+            if !self.may_start(stops) {
+                return;
+            }
             inner.last_language = target;
             inner.cancel = Some(token.clone());
             inner.active_run = Some(run_id.clone());

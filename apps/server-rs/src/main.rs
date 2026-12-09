@@ -153,6 +153,14 @@ async fn main() {
             hourly.tick().await; // the immediate first tick; initialize just swept
             loop {
                 hourly.tick().await;
+                for id in sessions.sessions.unattached().await {
+                    if sessions.lsp_registry.has_socket(&id).await {
+                        continue;
+                    }
+                    if sessions.sessions.destroy_if_idle(&id, 0).await {
+                        sessions.lsp_registry.close_session(&id).await;
+                    }
+                }
                 let removed = sessions.sessions.sweep().await;
                 if removed > 0 {
                     tracing::info!(removed, "swept stale session directories");
