@@ -78,11 +78,40 @@ pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Why a workspace operation failed: whether the workspace is gone, the
+/// request was wrong, or the server failed — which a client must tell
+/// apart, since only "gone" lets it forget the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceError {
+    /// An id that could never name a workspace.
+    InvalidId,
+    /// Confirmed absent.
+    Unknown,
+    /// Its metadata is there but cannot be read or parsed right now.
+    Unreadable,
+    /// The request cannot be honoured as made.
+    Invalid(&'static str),
+    /// The server failed doing it; says what, and where.
+    Io(String),
+}
+
+impl std::fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkspaceError::InvalidId => f.write_str("Invalid workspace id"),
+            WorkspaceError::Unknown => f.write_str("Unknown workspace"),
+            WorkspaceError::Unreadable => f.write_str("Workspace metadata unreadable"),
+            WorkspaceError::Invalid(message) => f.write_str(message),
+            WorkspaceError::Io(message) => f.write_str(message),
+        }
+    }
+}
+
 /// The meta of a workspace a session is opening. "Unknown workspace" only
 /// when its directory is confirmed absent: the client forgets a workspace
 /// on that answer, so a meta that is merely unreadable for a moment (a
 /// permission hiccup, a disk error) must say something it can retry.
-pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, String> {
+pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, WorkspaceError> {
     if let Some(meta) = read_meta(dir).await {
         return Ok(meta);
     }
@@ -91,20 +120,22 @@ pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, String> {
     // that is there but cannot be read or parsed right now is retryable —
     // answering "gone" would make the client drop a workspace that exists.
     match tokio::fs::try_exists(dir.join(META_FILE)).await {
-        Ok(false) => Err("Unknown workspace".into()),
-        _ => Err("Workspace metadata unreadable".into()),
+        Ok(false) => Err(WorkspaceError::Unknown),
+        _ => Err(WorkspaceError::Unreadable),
     }
 }
 
 pub async fn write_meta(dir: &Path, meta: &WorkspaceMeta) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     // Write then rename, like preferences: a concurrent `list()` reads the
-    // meta at all, and the workspace vanishes from the picker). Through
-    // `beneath`, because a program run in this workspace could have planted
-    // a link at any fixed name here.
-    crate::exec::beneath::write(dir, &dir.join(META_FILE), raw, None)
+    // meta at all, and the workspace vanishes from the picker). Synced: a
+    // crash must not leave it empty, which reads as unreadable until it is
+    // repaired by hand. Through `beneath`, because a program run in this
+    // workspace could have planted a link at any fixed name here.
+    let path = dir.join(META_FILE);
+    crate::exec::beneath::write_synced(dir, &path, raw)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Every workspace on disk, most recently used first.
@@ -136,23 +167,21 @@ pub async fn touch(id: &str) {
     }
 }
 
-pub async fn rename(id: &str, name: &str) -> Result<WorkspaceMeta, String> {
-    let dir = workspace_dir(id).ok_or("Invalid workspace id")?;
-    let name = sanitize_name(name).ok_or("A workspace needs a name")?;
+pub async fn rename(id: &str, name: &str) -> Result<WorkspaceMeta, WorkspaceError> {
+    let dir = workspace_dir(id).ok_or(WorkspaceError::InvalidId)?;
+    let name = sanitize_name(name).ok_or(WorkspaceError::Invalid("A workspace needs a name"))?;
     let _guard = META_LOCK.lock().await;
-    let mut meta = read_meta(&dir).await.ok_or("Unknown workspace")?;
+    let mut meta = open_meta(&dir).await?;
     meta.name = name;
     meta.updated_at = now_ms();
-    write_meta(&dir, &meta).await?;
+    write_meta(&dir, &meta).await.map_err(WorkspaceError::Io)?;
     Ok(meta)
 }
 
-pub async fn delete(id: &str) -> Result<(), String> {
-    let dir = workspace_dir(id).ok_or("Invalid workspace id")?;
-    if read_meta(&dir).await.is_none() {
-        return Err("Unknown workspace".to_string());
-    }
-    remove_settling(&dir).await
+pub async fn delete(id: &str) -> Result<(), WorkspaceError> {
+    let dir = workspace_dir(id).ok_or(WorkspaceError::InvalidId)?;
+    open_meta(&dir).await?;
+    remove_settling(&dir).await.map_err(WorkspaceError::Io)
 }
 
 /// `remove_dir_all`, retried while what was writing into the directory
@@ -169,7 +198,7 @@ async fn remove_settling(dir: &Path) -> Result<(), String> {
             Err(error) => {
                 attempt += 1;
                 if attempt >= ATTEMPTS {
-                    return Err(error.to_string());
+                    return Err(format!("remove {}: {error}", dir.display()));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -213,6 +242,26 @@ impl Sources {
             )
         })
     }
+}
+
+/// A `beneath::write` temporary a crash left before its rename:
+/// `.atomis-{pid}-{16 hex}.tmp` exactly, never a file of the project,
+/// whatever it holds. A user's `.atomis-notes.tmp` is not one.
+fn is_write_leftover(name: &std::ffi::OsStr) -> bool {
+    let Some(middle) = name
+        .to_str()
+        .and_then(|name| name.strip_prefix(".atomis-"))
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, hex)) = middle.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Visible sources of a workspace, as the session snapshot wants them.
@@ -262,6 +311,9 @@ async fn read_sources_scanning(root: &Path, source_root: &Path, entry: &str, max
             }
             if kind.is_dir() {
                 pending.push(path);
+                continue;
+            }
+            if is_write_leftover(&dir_entry.file_name()) {
                 continue;
             }
             let Some(relative) = path
@@ -330,6 +382,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_the_writers_own_temporaries_are_leftovers() {
+        let leftover = |name: &str| is_write_leftover(std::ffi::OsStr::new(name));
+        assert!(leftover(".atomis-4242-0123456789abcdef.tmp"));
+        for user_file in [".atomis-notes.tmp", ".atomis-.tmp", ".atomis-12-xyz.tmp", ".atomis-12-0123456789ABCDEF.tmp", ".atomis-a-0123456789abcdef.tmp"] {
+            assert!(!leftover(user_file), "{user_file}");
+        }
+    }
 
     #[test]
     fn ids_must_be_generated_hex() {
@@ -409,15 +470,15 @@ mod tests {
     #[tokio::test]
     async fn only_a_missing_workspace_is_an_unknown_workspace() {
         let dir = std::env::temp_dir().join(format!("atomis-open-{}", crate::util::random_hex(8)));
-        assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
+        assert_eq!(open_meta(&dir).await.unwrap_err(), WorkspaceError::Unknown);
 
         // A directory with no metadata at all is what a half-finished
         // delete leaves: gone too.
         tokio::fs::create_dir_all(&dir).await.unwrap();
-        assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
+        assert_eq!(open_meta(&dir).await.unwrap_err(), WorkspaceError::Unknown);
         // Metadata there but unreadable: retryable, never "gone".
         tokio::fs::write(dir.join(META_FILE), b"{ torn").await.unwrap();
-        assert_eq!(open_meta(&dir).await.unwrap_err(), "Workspace metadata unreadable");
+        assert_eq!(open_meta(&dir).await.unwrap_err(), WorkspaceError::Unreadable);
 
         let meta = WorkspaceMeta {
             id: "0123456789abcdef0123456789abcdef".into(),
@@ -507,6 +568,20 @@ mod tests {
         assert_eq!(sources.omitted, 0);
         assert!(sources.notice().is_some_and(|notice| notice.contains("only part")));
         assert!(read_sources(&root, &src, "main.py").await.notice().is_none());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A save interrupted by a crash leaves its temporary beside the file;
+    /// pre-fix it came back as a file of the project.
+    #[tokio::test]
+    async fn a_write_left_half_done_is_not_a_project_file() {
+        let root = std::env::temp_dir().join(format!("atomis-src-{}", crate::util::random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        tokio::fs::write(src.join("main.zig"), b"real").await.unwrap();
+        tokio::fs::write(src.join(".atomis-4242-0123456789abcdef.tmp"), b"real, half").await.unwrap();
+        let paths: Vec<String> = read_sources(&root, &src, "main.zig").await.files.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, ["main.zig"]);
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 

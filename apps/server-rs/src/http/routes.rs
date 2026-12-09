@@ -77,13 +77,7 @@ pub(crate) async fn create_session(
     let raw = body.map(|Json(value)| value).unwrap_or(json!({}));
     let mut request: protocol::CreateSessionRequest = match serde_json::from_value(raw) {
         Ok(request) => request,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "Invalid session request" })),
-            )
-                .into_response()
-        }
+        Err(error) => return ApiError::BadRequest(format!("Invalid session request: {error}")).into_response(),
     };
     let mut dependencies: Vec<protocol::DependencyName> = Vec::new();
     if let Some(requested) = request.dependencies.take() {
@@ -141,15 +135,11 @@ pub(crate) async fn create_session(
         },
         // A workspace that is not there is a 404, so a client can tell
         // "gone, forget it" from "failed, try again".
-        Err(error) => (
-            if matches!(error.as_str(), "Unknown workspace" | "Invalid workspace id") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
-            },
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => if matches!(error.as_str(), "Unknown workspace" | "Invalid workspace id") {
+            ApiError::NotFound(error).into_response()
+        } else {
+            internal(error)
+        },
     }
 }
 
@@ -221,12 +211,9 @@ pub(crate) async fn create_workspace(
         return StatusCode::FORBIDDEN.into_response();
     }
     let raw = body.map(|Json(value)| value).unwrap_or(json!({}));
-    let Ok(request) = serde_json::from_value::<CreateWorkspaceRequest>(raw) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Invalid workspace request" })),
-        )
-            .into_response();
+    let request = match serde_json::from_value::<CreateWorkspaceRequest>(raw) {
+        Ok(request) => request,
+        Err(error) => return ApiError::BadRequest(format!("Invalid workspace request: {error}")).into_response(),
     };
     if let Some(files) = &request.files {
         if let Err(error) = protocol::validate_source_files(files) {
@@ -244,7 +231,7 @@ pub(crate) async fn create_workspace(
     let id = util::random_hex(16);
     let dir = workspaces_dir_for(&id);
     if let Err(error) = tokio::fs::create_dir_all(&dir).await {
-        return internal(error.to_string());
+        return internal(format!("create {}: {error}", dir.display()));
     }
     let now = util::now_ms();
     let meta = crate::domain::workspace::WorkspaceMeta {
@@ -294,7 +281,7 @@ pub(crate) async fn rename_workspace(
     }
     match crate::domain::workspace::rename(&id, &request.name).await {
         Ok(meta) => Json(json!({ "workspace": meta })).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -321,7 +308,7 @@ pub(crate) async fn delete_workspace(
     }
     match crate::domain::workspace::delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        Err(error) => ApiError::from(error).into_response(),
     }
 }
 
@@ -350,12 +337,9 @@ pub(crate) async fn put_preferences(
         return StatusCode::FORBIDDEN.into_response();
     }
     let raw = body.map(|Json(value)| value).unwrap_or(json!({}));
-    let Ok(request) = serde_json::from_value::<PreferencesRequest>(raw) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Invalid preferences request" })),
-        )
-            .into_response();
+    let request = match serde_json::from_value::<PreferencesRequest>(raw) {
+        Ok(request) => request,
+        Err(error) => return ApiError::BadRequest(format!("Invalid preferences request: {error}")).into_response(),
     };
     let patch = request.preferences.clone();
     match crate::domain::preferences::merge(request.preferences).await {
@@ -365,7 +349,8 @@ pub(crate) async fn put_preferences(
             let _ = state.preference_changes.send(patch);
             Json(json!({ "preferences": stored })).into_response()
         }
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
+        Err(crate::domain::preferences::MergeError::Invalid(message)) => ApiError::BadRequest(message.into()).into_response(),
+        Err(crate::domain::preferences::MergeError::Io(message)) => internal(message),
     }
 }
 
@@ -374,11 +359,43 @@ fn workspaces_dir_for(id: &str) -> std::path::PathBuf {
 }
 
 fn internal(error: String) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": error })),
-    )
-        .into_response()
+    ApiError::Internal(error).into_response()
+}
+
+/// A failed request, by whose fault it was: the client's (400), a
+/// workspace that is not there (404), or the server's (500). Only the last
+/// is logged — it is the one nobody but the server can explain.
+#[derive(Debug)]
+pub(crate) enum ApiError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, error) = match self {
+            ApiError::BadRequest(error) => (StatusCode::BAD_REQUEST, error),
+            ApiError::NotFound(error) => (StatusCode::NOT_FOUND, error),
+            ApiError::Internal(error) => {
+                tracing::error!(%error, "request failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, error)
+            }
+        };
+        (status, Json(json!({ "error": error }))).into_response()
+    }
+}
+
+impl From<crate::domain::workspace::WorkspaceError> for ApiError {
+    fn from(error: crate::domain::workspace::WorkspaceError) -> Self {
+        use crate::domain::workspace::WorkspaceError;
+        match error {
+            // The same answer `create_session` gives: gone, forget it.
+            WorkspaceError::InvalidId | WorkspaceError::Unknown => ApiError::NotFound(error.to_string()),
+            WorkspaceError::Invalid(message) => ApiError::BadRequest(message.to_string()),
+            WorkspaceError::Unreadable | WorkspaceError::Io(_) => ApiError::Internal(error.to_string()),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -488,4 +505,71 @@ pub(crate) async fn ws_lsp_route(
         }
         state.lsp_registry.attach(session, language, socket, attachment).await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const PORT: u16 = 4317;
+
+    fn state() -> Arc<AppState> {
+        let state = Arc::new(AppState::new(None));
+        state.port.store(PORT, std::sync::atomic::Ordering::SeqCst);
+        state
+    }
+
+    /// The server's own page: what every mutation needs to get past the guard.
+    fn same_origin() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("127.0.0.1:4317"));
+        headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:4317"));
+        headers
+    }
+
+    async fn error_of(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        (status, value["error"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn rename(name: &str) -> Json<RenameWorkspaceRequest> {
+        Json(RenameWorkspaceRequest { name: name.to_string() })
+    }
+
+    /// Pre-fix every failure of a rename or a delete was a 400, a workspace
+    /// that is not there included, and a full disk too.
+    #[tokio::test]
+    async fn a_workspace_that_is_not_there_is_a_404_and_a_bad_request_a_400() {
+        let missing = crate::util::random_hex(16);
+        let (status, error) =
+            error_of(rename_workspace(State(state()), Path(missing.clone()), same_origin(), rename("new")).await).await;
+        assert_eq!((status, error.as_str()), (StatusCode::NOT_FOUND, "Unknown workspace"));
+        let (status, _) = error_of(rename_workspace(State(state()), Path("../etc".into()), same_origin(), rename("new")).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = error_of(delete_workspace(State(state()), Path(missing.clone()), same_origin()).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The name is the client's to fix, whether or not the workspace exists.
+        let (status, error) = error_of(rename_workspace(State(state()), Path(missing), same_origin(), rename("  ")).await).await;
+        assert_eq!((status, error.as_str()), (StatusCode::BAD_REQUEST, "A workspace needs a name"));
+    }
+
+    #[test]
+    fn a_failure_of_the_server_is_a_500() {
+        use crate::domain::workspace::WorkspaceError;
+        for error in [WorkspaceError::Io("write /x/atomis.json: No space left on device".into()), WorkspaceError::Unreadable] {
+            assert_eq!(ApiError::from(error).into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    /// Pre-fix the answer was "Invalid session request" and nothing else.
+    #[tokio::test]
+    async fn a_malformed_request_says_what_is_wrong_with_it() {
+        let body = Some(Json(json!({ "language": "cobol" })));
+        let (status, error) = error_of(create_session(State(state()), same_origin(), body).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.starts_with("Invalid session request: unknown variant `cobol`"), "{error}");
+    }
 }

@@ -97,6 +97,17 @@ pub async fn create_dir_all(root: &Path, dir: &Path) -> io::Result<()> {
 /// the same directory. The parent is created when missing. `mode` applies
 /// to the new file (`None`: the process default).
 pub async fn write(root: &Path, path: &Path, bytes: impl AsRef<[u8]>, mode: Option<u32>) -> io::Result<()> {
+    write_with(root, path, bytes.as_ref(), mode, false).await
+}
+
+/// [`write`], with the data synced to disk before the rename: a crash then
+/// leaves the old file or the new one, never the new name on an empty
+/// file. For the few small files whose loss costs more than an fsync.
+pub async fn write_synced(root: &Path, path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    write_with(root, path, bytes.as_ref(), None, true).await
+}
+
+async fn write_with(root: &Path, path: &Path, bytes: &[u8], mode: Option<u32>, sync: bool) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let parent = path
         .parent()
@@ -116,8 +127,11 @@ pub async fn write(root: &Path, path: &Path, bytes: impl AsRef<[u8]>, mode: Opti
     }
     let result = async {
         let mut file = options.open(&temporary).await?;
-        file.write_all(bytes.as_ref()).await?;
+        file.write_all(bytes).await?;
         file.flush().await?;
+        if sync {
+            file.sync_all().await?;
+        }
         drop(file);
         tokio::fs::rename(&temporary, path).await
     }

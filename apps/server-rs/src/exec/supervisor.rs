@@ -99,7 +99,7 @@ pub enum Stdin {
     Text(std::sync::Arc<[u8]>),
     /// Typed while the program runs: each chunk is written as it arrives,
     /// and the pipe closes on `LiveInput::Eof` or when the sender is gone.
-    Live(tokio::sync::mpsc::UnboundedReceiver<LiveInput>),
+    Live(tokio::sync::mpsc::Receiver<LiveInput>),
 }
 
 /// One message of interactive input.
@@ -228,8 +228,22 @@ fn scrub_bundle_env(command: &mut tokio::process::Command) {
     if bundle.is_empty() {
         return;
     }
-    for (key, value) in std::env::vars() {
-        match scrub_value(&value, &bundle) {
+    scrub_bundle_vars(command, &bundle, std::env::vars_os());
+}
+
+/// `vars_os`, never `vars`: that one panics on the first variable that is
+/// not UTF-8, and a desktop session's environment can hold anything. Such
+/// a value is not a path list this could edit, and is left as it is.
+fn scrub_bundle_vars(
+    command: &mut tokio::process::Command,
+    bundle: &str,
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    for (key, value) in vars {
+        let Some(value) = value.to_str() else {
+            continue;
+        };
+        match scrub_value(value, bundle) {
             Scrubbed::Untouched => {}
             Scrubbed::Remove => {
                 command.env_remove(&key);
@@ -345,9 +359,19 @@ async fn run_inner(
         let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
         #[cfg(not(target_os = "linux"))]
         let ok = unsafe {
-            libc::pipe(fds.as_mut_ptr()) == 0
-                && libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                false
+            } else if libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) == 0
                 && libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            {
+                true
+            } else {
+                // The pair is ours until it is handed to OwnedFd below: a
+                // failed fcntl must not leak it.
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                false
+            }
         };
         if !ok {
             result.stderr = "failed to create probe pipe".into();
@@ -436,7 +460,9 @@ async fn run_inner(
     let mut stderr_bytes = 0usize;
     let mut probe_bytes = 0usize;
     let mut terminating = false;
-    let mut exited: Option<std::process::ExitStatus> = None;
+    // Some once the leader has exited; inside it, its status, or None when
+    // the status could not be read — never mistaken for a success.
+    let mut exited: Option<Option<std::process::ExitStatus>> = None;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(options.limits.timeout_ms);
     // On the heap: as arrays they made every future that runs a process
     // 48 KiB larger, copied each time one of those futures moves.
@@ -532,7 +558,7 @@ async fn run_inner(
                 stderr_done = true;
                 probe_done = true;
                 if exited.is_none() {
-                    exited = Some(std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL));
+                    exited = Some(Some(std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL)));
                 }
             }
             _ = async { tokio::time::sleep_until(drain_deadline.expect("drain armed")).await }, if drain_deadline.is_some() => {
@@ -614,11 +640,10 @@ async fn run_inner(
                 }
             }
             status = child.wait(), if exited.is_none() => {
-                use std::os::unix::process::ExitStatusExt;
                 reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-                exited = Some(
-                    status.unwrap_or_else(|_| std::process::ExitStatus::from_raw(0)),
-                );
+                exited = Some(status.inspect_err(|error| {
+                    tracing::warn!(%error, command, "the exit status could not be read");
+                }).ok());
                 drain_deadline = Some(
                     tokio::time::Instant::now() + Duration::from_millis(DESCENDANT_DRAIN_MS),
                 );
@@ -648,7 +673,7 @@ async fn run_inner(
         }
     }
 
-    if let Some(status) = exited {
+    if let Some(Some(status)) = exited {
         use std::os::unix::process::ExitStatusExt;
         result.exit_code = status.code();
         result.signal = status.signal().map(signal_name);
@@ -885,14 +910,14 @@ mod tests {
     async fn live_input_arrives_as_typed_and_eof_ends_it() {
         // The program answers each line before the next is sent: a reply
         // only exists if the line reached it while it was still running.
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
         let script = "read a; echo \"got $a\"; read b; echo \"got $b\"; cat; echo end";
         let typing = tokio::spawn(async move {
-            tx.send(LiveInput::Data(b"first\n".to_vec())).unwrap();
+            tx.send(LiveInput::Data(b"first\n".to_vec())).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            tx.send(LiveInput::Data(b"second\n".to_vec())).unwrap();
+            tx.send(LiveInput::Data(b"second\n".to_vec())).await.unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
-            tx.send(LiveInput::Eof).unwrap();
+            tx.send(LiveInput::Eof).await.unwrap();
             // Kept alive past EOF: EOF itself must close the pipe.
             tokio::time::sleep(Duration::from_secs(2)).await;
             drop(tx);
@@ -934,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_input_closes_when_its_sender_goes() {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<LiveInput>();
+        let (tx, rx) = tokio::sync::mpsc::channel::<LiveInput>(1);
         drop(tx);
         let result = run_with_stdin("cat", &[], options(5_000, 1024), Stdin::Live(rx)).await;
         assert_eq!(result.exit_code, Some(0));
@@ -1039,6 +1064,21 @@ mod tests {
             ),
             Scrubbed::Replace("/usr/bin:/home/dev/.cargo/bin".to_string())
         );
+    }
+
+    /// Pre-fix `std::env::vars()` panicked on the first one, and every
+    /// spawn from an AppImage with such a variable failed.
+    #[test]
+    fn a_variable_that_is_not_utf8_is_left_alone() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut command = tokio::process::Command::new("true");
+        let vars = [
+            ("ODD".into(), std::ffi::OsString::from_vec(vec![b'/', 0xff, b'x'])),
+            ("PYTHONHOME".into(), "/tmp/.mount_atomisAbCdEf/usr/".into()),
+        ];
+        super::scrub_bundle_vars(&mut command, BUNDLE, vars.into_iter());
+        let set: Vec<_> = command.as_std().get_envs().map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned))).collect();
+        assert_eq!(set, [("PYTHONHOME".into(), None)]);
     }
 
     #[test]

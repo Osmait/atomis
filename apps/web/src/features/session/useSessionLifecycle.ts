@@ -1,5 +1,5 @@
 import { useCallback, useRef } from "react";
-import { isDependencyName, MAX_INPUT_BYTES, type CreateSessionResponse, type Dependency, type Language } from "@atomis/protocol";
+import { isDependencyName, MAX_INPUT_BYTES, type CreateSessionRequest, type CreateSessionResponse, type Dependency, type Language } from "@atomis/protocol";
 
 import { apiFetch } from "../../shared/api/client.js";
 import { WEB_LANGUAGE_PACKS } from "../editor/languagePacks.js";
@@ -204,7 +204,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify(
-					demo
+					(demo
 						? {
 								language: demo.language,
 								files: demo.files,
@@ -215,7 +215,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 								language: loadDefaultTemplate(),
 								scaffold: loadScaffold(),
 								...(workspace ? { workspace } : {}),
-							},
+							}) satisfies CreateSessionRequest,
 				),
 			}),
 		[],
@@ -304,7 +304,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 							// taken for a conflict.
 							? { workspace, continues: { sessionId: previous.sessionId, authToken: previous.authToken } }
 							: { files, ...(input ? { input } : {}), ...(dependencies.length ? { dependencies } : {}) }),
-					}),
+					} satisfies CreateSessionRequest),
 				});
 				if (!response.ok) throw new Error(`Session recovery failed (${response.status})`);
 				let created = (await response.json()) as CreateSessionResponse;

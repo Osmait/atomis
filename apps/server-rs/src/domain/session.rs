@@ -160,7 +160,7 @@ pub struct Session {
     pub pending_dependencies: std::sync::Mutex<Vec<crate::protocol::DependencyName>>,
     /// Set by the scheduler for an interactive run: what the user types,
     /// taken by the program's spawn in place of the Input text.
-    pub live_stdin: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::exec::supervisor::LiveInput>>>,
+    pub live_stdin: Mutex<Option<tokio::sync::mpsc::Receiver<crate::exec::supervisor::LiveInput>>>,
 }
 
 impl Session {
@@ -235,7 +235,7 @@ impl Session {
             return Ok(false);
         }
         if self.workspace_id.is_some() {
-            write_input(&self.root, &text).await.map_err(|error| error.to_string())?;
+            write_input(&self.root, &text).await.map_err(|error| format!(".atomis/stdin.txt: {error}"))?;
         }
         *input = Arc::from(text);
         Ok(true)
@@ -310,19 +310,32 @@ impl Session {
         if version < snapshot.version { return Err("Regressive reset version".into()); }
         let staging = self.root.join(format!(".src-stage-{}", random_hex(8)));
         let backup = self.root.join(format!(".src-backup-{}", random_hex(8)));
-        tokio::fs::create_dir_all(&staging).await.map_err(|e| e.to_string())?;
-        for file in sources {
-            let destination = staging.join(&file.path);
-            if let Some(parent) = destination.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+        let at = |what: String| move |error: std::io::Error| format!("{what}: {error}");
+        let swapped = async {
+            tokio::fs::create_dir_all(&staging).await.map_err(at(format!("create {}", staging.display())))?;
+            for file in sources {
+                let destination = staging.join(&file.path);
+                if let Some(parent) = destination.parent() {
+                    tokio::fs::create_dir_all(parent).await.map_err(at(format!("create {}", parent.display())))?;
+                }
+                tokio::fs::write(&destination, &file.source).await.map_err(at(format!("write {}", destination.display())))?;
             }
-            tokio::fs::write(destination, &file.source).await.map_err(|e| e.to_string())?;
+            tokio::fs::rename(&self.source_root, &backup)
+                .await
+                .map_err(at(format!("rename {} -> {}", self.source_root.display(), backup.display())))?;
+            if let Err(error) = tokio::fs::rename(&staging, &self.source_root).await {
+                let _ = tokio::fs::rename(&backup, &self.source_root).await;
+                return Err(format!("rename {} -> {}: {error}", staging.display(), self.source_root.display()));
+            }
+            Ok(())
         }
-        tokio::fs::rename(&self.source_root, &backup).await.map_err(|e| e.to_string())?;
-        if let Err(error) = tokio::fs::rename(&staging, &self.source_root).await {
-            let _ = tokio::fs::rename(&backup, &self.source_root).await;
-            return Err(error.to_string());
+        .await;
+        // A staging tree that never became src/ is nobody's: gone with the
+        // failure rather than left beside the workspace for good.
+        if swapped.is_err() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
         }
+        swapped?;
         let files = sources.iter().map(|file| self.project_file(&file.path, file.source.clone())).collect();
         self.commit(&mut snapshot, version, files)?;
         // The previous source tree remains recoverable on disk. In a scratch
@@ -419,7 +432,7 @@ impl Session {
     async fn atomic_write(&self, path: &str, source: &str) -> Result<(), String> {
         beneath::write(&self.root, &self.source_root.join(path), source, None)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("src/{path}: {e}"))
     }
 
     /// One file's new text: the keystroke path. The entry is replaced in
@@ -496,7 +509,7 @@ impl Session {
         self.assert_vacant(new_path, Some(path))?;
         beneath::rename(&self.root, &self.source_root.join(path), &self.source_root.join(new_path))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("rename src/{path} -> src/{new_path}: {e}"))?;
         let files: Vec<ProjectFile> = snapshot
             .files
             .iter()
@@ -525,7 +538,7 @@ impl Session {
         // directory swapped for a link out of the workspace) is not, and
         // the snapshot must not say otherwise.
         match beneath::remove_file(&self.root, &self.source_root.join(path)).await {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("src/{path}: {error}")),
             _ => {}
         }
         let files: Vec<ProjectFile> = snapshot
@@ -861,7 +874,7 @@ impl SessionManager {
             Some(workspace_id) => {
                 let dir = crate::domain::workspace::workspace_dir(workspace_id)
                     .ok_or("Invalid workspace id")?;
-                let meta = crate::domain::workspace::open_meta(&dir).await?;
+                let meta = crate::domain::workspace::open_meta(&dir).await.map_err(|error| error.to_string())?;
                 Some((dir, meta))
             }
             None => None,
@@ -1641,6 +1654,48 @@ mod file_conflict_tests {
         assert_eq!(std::fs::read_to_string(src.join("Util.zig")).unwrap(), "util");
         // And an ordinary create still works.
         session.create_file(next(), "lib/b.zig", "b").await.expect("create");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod store_error_tests {
+    use super::*;
+
+    /// Pre-fix every failed reset left its `.src-stage-*` behind for good.
+    #[tokio::test]
+    async fn a_failed_reset_leaves_no_staging_tree() {
+        let root = std::env::temp_dir().join(format!("atomis-store-stage-{}", random_hex(8)));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        // No src/ to move aside: the swap fails after staging was written.
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let sources = [crate::protocol::SourceFile { path: "main.zig".into(), source: "x".into() }];
+        assert!(session.replace_files(2, &sources).await.is_err());
+        let mut left = Vec::new();
+        let mut entries = tokio::fs::read_dir(&root).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            left.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        assert!(left.iter().all(|name| !name.starts_with(".src-stage-")), "{left:?}");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// Pre-fix the client read "Is a directory (os error 21)" and had to
+    /// guess which file it was about.
+    #[tokio::test]
+    async fn a_failed_write_names_the_file() {
+        let root = std::env::temp_dir().join(format!("atomis-store-error-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        tokio::fs::write(src.join("main.zig"), "main").await.unwrap();
+        tokio::fs::write(src.join("util.zig"), "util").await.unwrap();
+        let session = super::big_workspace_tests::workspace_session(&root, &[("main.zig", "main"), ("util.zig", "util")]);
+        // Behind the store's back, the file became a folder: the write's
+        // rename onto it fails.
+        tokio::fs::remove_file(src.join("util.zig")).await.unwrap();
+        tokio::fs::create_dir_all(src.join("util.zig").join("inner")).await.unwrap();
+        let error = session.update(2, "util.zig", "new".to_string()).await.unwrap_err();
+        assert!(error.starts_with("src/util.zig: "), "{error}");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }

@@ -190,7 +190,11 @@ pub const SERVER_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 /// by the minute, a forgotten tab must not keep one running all day.
 pub const SERVER_IDLE_MS: u64 = 15 * 60 * 1000;
 
-type LiveSender = tokio::sync::mpsc::UnboundedSender<crate::exec::supervisor::LiveInput>;
+type LiveSender = tokio::sync::mpsc::Sender<crate::exec::supervisor::LiveInput>;
+
+/// Typed input queued for a program that has not read it yet. A message is
+/// at most 64 KiB, so this bounds what one that never reads can pin.
+const LIVE_INPUT_BACKLOG: usize = 64;
 
 /// Whether a server last called at `last` (ms) has idled out by `now`.
 fn server_idle(last: u64, now: u64) -> bool {
@@ -381,20 +385,24 @@ impl RunScheduler {
 
     /// Hands typed input to the interactive run's program.
     pub async fn write_stdin(&self, input: crate::exec::supervisor::LiveInput) -> Result<(), String> {
+        use tokio::sync::mpsc::error::TrySendError;
         let mut inner = self.inner.lock().await;
         let eof = input == crate::exec::supervisor::LiveInput::Eof;
-        let sent = inner
-            .live_input
-            .as_ref()
-            .is_some_and(|sender| sender.send(input).is_ok());
+        let sent = match inner.live_input.as_ref() {
+            None => Err("No program is waiting for input"),
+            Some(sender) => match sender.try_send(input) {
+                Ok(()) => Ok(()),
+                // Dropping the sender below closes the pipe once the
+                // queue drains: the same end of file.
+                Err(TrySendError::Full(_)) if eof => Ok(()),
+                Err(TrySendError::Full(_)) => Err("The program is not reading its input: the input buffer is full"),
+                Err(TrySendError::Closed(_)) => Err("No program is waiting for input"),
+            },
+        };
         if eof {
             inner.live_input = None;
         }
-        if sent {
-            Ok(())
-        } else {
-            Err("No program is waiting for input".to_string())
-        }
+        sent.map_err(str::to_string)
     }
 
     /// Whether a run asked for at `stops` may still start.
@@ -457,7 +465,7 @@ impl RunScheduler {
         // Every run sets the slot, so a receiver left by an interactive run
         // cancelled before its program started cannot reach a later one.
         let (live_sender, live_receiver) = if interactive {
-            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (sender, receiver) = tokio::sync::mpsc::channel(LIVE_INPUT_BACKLOG);
             (Some(sender), Some(receiver))
         } else {
             (None, None)
@@ -1004,6 +1012,27 @@ pub(crate) mod tests {
             scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.is_err(),
             "after EOF there is nothing to write to"
         );
+    }
+
+    /// A program that never reads its stdin: pre-fix every message typed
+    /// at it queued in memory for as long as it ran, up to five minutes.
+    #[tokio::test]
+    async fn typed_input_a_program_never_reads_is_bounded() {
+        use crate::exec::supervisor::LiveInput;
+        let session = test_session(SessionSettings::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // Runs until the test ends, and never takes its input.
+        let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(std::future::pending()) as RunnerFuture);
+        let scheduler = RunScheduler::with_runner(session, tx, runner);
+        scheduler.run_interactive(1, Some(Language::Zig)).await;
+        for _ in 0..LIVE_INPUT_BACKLOG {
+            scheduler.write_stdin(LiveInput::Data(b"x\n".to_vec())).await.unwrap();
+        }
+        let refused = scheduler.write_stdin(LiveInput::Data(b"one too many\n".to_vec())).await;
+        assert!(refused.is_err_and(|error| error.contains("buffer is full")));
+        // End of file still ends it: the queue closes behind what it holds.
+        scheduler.write_stdin(LiveInput::Eof).await.unwrap();
+        assert!(scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.is_err());
     }
 
     #[tokio::test]

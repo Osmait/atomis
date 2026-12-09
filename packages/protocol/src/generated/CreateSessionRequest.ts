@@ -4,31 +4,31 @@ import type { SessionCredentials } from "./SessionCredentials";
 import type { SourceFile } from "./SourceFile";
 import type { WorkspaceScaffold } from "./WorkspaceScaffold";
 
-export type CreateSessionRequest = { language: Language | null, scaffold: WorkspaceScaffold | null, 
+export type CreateSessionRequest = { language?: Language, scaffold?: WorkspaceScaffold, 
 /**
  * Attach to a persistent workspace instead of a throwaway session.
  */
-workspace: string | null, 
+workspace?: string, 
 /**
  * Restore a local mirror into a NEW scratch session only.
  */
-files: Array<SourceFile> | null, 
+files?: Array<SourceFile>, 
 /**
  * The new scratch session's Input text (a demo's). Never a workspace's:
  * that one keeps its own.
  */
-input: string | null, 
+input?: string, 
 /**
  * Packages the new scratch session installs when its runtime socket
  * attaches, before its first run (a demo built on a framework). Each is
  * what the Dependencies view would take; `name[a,b]` asks Cargo for
  * features a and b.
  */
-dependencies: Array<string> | null, 
+dependencies?: Array<string>, 
 /**
  * The expired session of the same workspace this one replaces, with
  * its token as proof: the workspace's run of writes from that session
  * continues as this one's, so replaying edits whose acknowledgement
  * was lost is not mistaken for a conflict.
  */
-continues: SessionCredentials | null, };
+continues?: SessionCredentials, };
