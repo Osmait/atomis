@@ -1502,5 +1502,5 @@ test "slots of a managed list and a realloc through any receiver are not probed 
     for (result.probes) |probe| {
         if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
     }
-    try std.testing.expect(!lines[3] and !lines[5]);
+    try std.testing.expect(!lines[4] and !lines[6]);
 }

@@ -133,12 +133,28 @@ namespace __atomis {
 // `std::ios::sync_with_stdio(false)` std::cout keeps its own buffer, so the
 // text a marker follows would arrive after it; flushing first keeps the order
 // in both modes (printf output is already out by then).
+//
+// The flush must add nothing the program did not do before: no exception
+// (a stream with `exceptions(badbit)` whose sync fails keeps its badbit),
+// and no recursion (a custom streambuf whose sync() calls printf, which
+// is instrumented, would flush again from inside its own flush).
+inline void flush_quietly(std::ostream &stream) {
+	static thread_local bool flushing = false;
+	if (flushing) return;
+	flushing = true;
+	try {
+		stream.flush();
+	} catch (...) {
+	}
+	flushing = false;
+}
+
 inline std::FILE *marker_stream(int fd) {
 	if (fd == 1) {
-		std::cout.flush();
+		flush_quietly(std::cout);
 		return stdout;
 	}
-	std::cerr.flush();
+	flush_quietly(std::cerr);
 	return stderr;
 }
 

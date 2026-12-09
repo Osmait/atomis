@@ -594,6 +594,40 @@ int main() {
 	assert.equal(byName.padded.preview, "i");
 });
 
+test("C++: a marker's flush neither recurses into a printing streambuf nor throws", (t) => {
+	const source = `#include <cstdio>
+#include <iostream>
+#include <streambuf>
+struct Noisy : std::streambuf {
+	int sync() override {
+		printf("s");
+		return 0;
+	}
+};
+struct Failing : std::streambuf {
+	int sync() override { return -1; }
+};
+int main() {
+	Noisy noisy;
+	std::streambuf *original = std::cout.rdbuf(&noisy);
+	printf("a\\n");
+	std::cout.rdbuf(original);
+	Failing failing;
+	std::cout.rdbuf(&failing);
+	std::cout.exceptions(std::ios::badbit);
+	printf("b\\n");
+	std::cout.exceptions(std::ios::goodbit);
+	std::cout.clear();
+	std::cout.rdbuf(original);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.match(built.stdout, /a\n/);
+	assert.match(built.stdout, /b\n/);
+});
+
 test("volatile char arrays still compile and run, in C and C++", (t) => {
 	for (const [file, language] of [["main.c", "c"], ["main.cpp", "cpp"]]) {
 		const built = buildAndRun(t, {
