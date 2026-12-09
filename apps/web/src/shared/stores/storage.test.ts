@@ -401,6 +401,31 @@ describe("this tab's own saves coming back over the socket", () => {
 		expect(notified).toBe(0);
 	});
 
+	it("go out one at a time, so the server commits them in the order they were made", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		const sent: string[] = [];
+		const finish: Array<() => void> = [];
+		stubFetch((_url, init) => {
+			if (init?.method !== "PUT") return json({ preferences: {} });
+			sent.push(String(init.body));
+			return new Promise<Response>((resolve) => {
+				finish.push(() => resolve(json({})));
+			});
+		});
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(THEME, '{"theme":"frappe"}');
+		await vi.advanceTimersByTimeAsync(400);
+		// The second save waits for the first instead of racing it.
+		expect(sent).toHaveLength(1);
+		finish[0]?.();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sent).toHaveLength(2);
+		expect(sent[1]).toContain("frappe");
+		finish[1]?.();
+		await vi.runAllTimersAsync();
+	});
+
 	it("are skipped however many saves carried the same value", async () => {
 		const saves: Save[] = [];
 		recordSaves(saves, () => ({ [CHROME]: bothOn }));

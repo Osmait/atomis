@@ -54,6 +54,15 @@ const touch = (key: string): void => {
 };
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let consecutiveFailures = 0;
+/**
+ * One save of this tab at a time. The server commits saves in the order
+ * they reach it, not the order they were made, and this tab skips its own
+ * broadcasts: two saves of one key in flight together could land oldest
+ * last and leave the tab on a value the server no longer holds. A flush due
+ * while one is on its way runs as soon as that one ends.
+ */
+let flushing = false;
+let flushDueAfterCurrent = false;
 
 /**
  * This tab's id. Every save carries it, and the server hands it back with
@@ -133,6 +142,10 @@ export function writeStoredItem(key: string, value: string): void {
 
 async function flush(): Promise<void> {
 	flushTimer = undefined;
+	if (flushing) {
+		flushDueAfterCurrent = true;
+		return;
+	}
 	// A key another device moved past while ours sat queued (its newer value
 	// arrived over the socket and is in `remote`) is stale here: retrying it
 	// would overwrite their acknowledged value with our older one.
@@ -142,6 +155,7 @@ async function flush(): Promise<void> {
 	const sending = pending;
 	pending = new Map();
 	for (const key of sending.keys()) sendingKeys.add(key);
+	flushing = true;
 	try {
 		const response = await apiFetch(ENDPOINT, {
 			method: "PUT",
@@ -165,6 +179,12 @@ async function flush(): Promise<void> {
 		);
 	} finally {
 		for (const key of sending.keys()) sendingKeys.delete(key);
+		flushing = false;
+		if (flushDueAfterCurrent) {
+			flushDueAfterCurrent = false;
+			// A failure above already scheduled its own backed-off retry.
+			if (flushTimer === undefined) void flush();
+		}
 	}
 }
 
@@ -380,4 +400,6 @@ export function resetPreferencesForTest(): void {
 	sendingKeys.clear();
 	keyChanges.clear();
 	overtaken.clear();
+	flushing = false;
+	flushDueAfterCurrent = false;
 }
