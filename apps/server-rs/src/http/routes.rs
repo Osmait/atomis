@@ -430,11 +430,13 @@ pub(crate) async fn ws_lsp_route(
     {
         // Mirror the Node close(1011, …): accept the upgrade, close at once.
         return upgrade.on_upgrade(move |mut socket| async move {
-            let reason = if language == Language::Rust {
-                "rust-analyzer is required"
-            } else {
-                "ZLS 0.16.x is required"
-            };
+            let reason = format!(
+                "{} is required",
+                crate::languages::packs::pack(language)
+                    .lsp
+                    .as_ref()
+                    .map_or("A language server", |check| check.expected)
+            );
             let _ = socket
                 .send(axum::extract::ws::Message::Close(Some(
                     axum::extract::ws::CloseFrame {

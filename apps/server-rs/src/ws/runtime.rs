@@ -21,11 +21,10 @@ fn to_json(event: &ServerEvent) -> String {
 }
 
 fn run_disabled_message(language: Language) -> String {
-    if language == Language::Rust {
-        "Run is disabled: Rust 1.75+ is required. Run pnpm run doctor.".to_string()
-    } else {
-        "Run is disabled: Zig 0.16.x is required. Run pnpm run doctor.".to_string()
-    }
+    format!(
+        "Run is disabled: {} is required. Run pnpm run doctor.",
+        crate::languages::packs::pack(language).run.expected
+    )
 }
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
@@ -282,14 +281,13 @@ async fn serve_runtime(
         arrived: tokio_util::sync::CancellationToken::new(),
     };
     if pending_dependencies.is_empty() && !can_run {
-        let message = if session.language == Language::Rust {
-            "Rust 1.75+ is unavailable; Run is disabled. Run pnpm run doctor."
-        } else {
-            "Zig 0.16.x is unavailable; Run is disabled. Run pnpm run doctor."
-        };
+        let message = format!(
+            "{} is unavailable; Run is disabled. Run pnpm run doctor.",
+            crate::languages::packs::pack(session.language).run.expected
+        );
         let _ = outbox_tx.send(ServerEvent::ServerError {
             recoverable: true,
-            message: message.to_string(),
+            message,
             details: None,
         });
     }
@@ -651,7 +649,10 @@ async fn run_deps_command(
         error: None,
     });
 
-    let env = crate::languages::deps::command_env(support, installing);
+    // The toolchain's own environment, then what this command needs: a
+    // removal pins every package manager offline.
+    let mut env = crate::languages::packs::toolchain_env(language, &session.root);
+    env.extend(crate::languages::deps::command_env(support, installing));
 
     let stdout_events = outbox.clone();
     let stderr_events = outbox.clone();
@@ -704,10 +705,14 @@ async fn run_deps_command(
                     limits: crate::exec::supervisor::ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
                     cancel: cancel.clone(),
                     probe_fd: false,
-                    env: support
-                        .fetch_env
-                        .iter()
-                        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    env: crate::languages::packs::toolchain_env(language, &session.root)
+                        .into_iter()
+                        .chain(
+                            support
+                                .fetch_env
+                                .iter()
+                                .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+                        )
                         .collect(),
                     sandbox: sandbox.clone(),
                     callbacks: crate::exec::supervisor::StreamCallbacks {

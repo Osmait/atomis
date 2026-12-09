@@ -29,17 +29,84 @@ fn cargo_env(root: &std::path::Path) -> Vec<(String, String)> {
     cargo_env_in(root, "target")
 }
 
+/// Whether a workspace's lock file names crates that come from a registry
+/// or a git repository: ones the cargo cache must hold for an offline build.
+fn locks_downloaded_crates(lock: &str) -> bool {
+    lock.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("source = \"registry+") || line.starts_with("source = \"git+")
+    })
+}
+
+/// Fills the workspace's own cargo cache once, for a workspace that has
+/// dependencies its cache does not hold: one whose crates were fetched into
+/// the global cargo home before each workspace kept its own. Builds run
+/// offline, and only adding a dependency fetches, so without this such a
+/// workspace would never build again.
+///
+/// Done is a stamp written after a fetch succeeded, never the directory:
+/// an interrupted fetch (or the background test build) leaves it behind
+/// half full. The stamp holds the lock file it was written for, so a lock
+/// that changed since (a `cargo add` whose fetch failed) is checked again.
+/// An offline fetch first settles a cache that is complete without
+/// touching the network; only a failed one goes online, and only when the
+/// session allows network — otherwise the Dependencies install step is the
+/// way to fetch. A failure is left to the build, which reports the missing
+/// crate, and is retried on the next run.
+async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) {
+    let stamp = session.root.join(".cargo-home").join(".atomis-restored");
+    let Ok(lock) = crate::exec::beneath::read(&session.root, &session.root.join("Cargo.lock")).await else {
+        return;
+    };
+    if !locks_downloaded_crates(&String::from_utf8_lossy(&lock)) {
+        return;
+    }
+    if crate::exec::beneath::read(&session.root, &stamp).await.is_ok_and(|stamped| stamped == lock) {
+        return;
+    }
+    let args = vec!["fetch".to_string()];
+    let fetch = |offline: bool| {
+        let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, &session.root);
+        env.push(("CARGO_NET_OFFLINE".into(), offline.to_string()));
+        let sandbox = session.sandbox(settings);
+        supervisor::run(
+            "cargo",
+            &args,
+            RunOptions {
+                cwd: session.root.clone(),
+                limits: ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
+                cancel: cancel.clone(),
+                probe_fd: false,
+                env,
+                sandbox: if offline {
+                    sandbox
+                } else {
+                    sandbox.map(|policy| std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(&policy)))
+                },
+                callbacks: StreamCallbacks::default(),
+            },
+        )
+    };
+    let complete = fetch(true).await.exit_code == Some(0)
+        || (settings.network && !cancel.is_cancelled() && fetch(false).await.exit_code == Some(0));
+    if complete && !cancel.is_cancelled() {
+        let _ = crate::exec::beneath::write(&session.root, &stamp, &lock, None).await;
+    }
+}
+
 /// Cargo locks its target directory for the whole build, so two builds
 /// meant to overlap need one each.
 fn cargo_env_in(root: &std::path::Path, target: &str) -> Vec<(String, String)> {
-    vec![
+    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, root);
+    env.extend([
         ("CARGO_NET_OFFLINE".into(), "true".into()),
         (
             "CARGO_TARGET_DIR".into(),
             root.join(target).to_string_lossy().into_owned(),
         ),
         ("CARGO_TERM_COLOR".into(), "never".into()),
-    ]
+    ]);
+    env
 }
 
 /// The rustc invocation `cargo build --bin atomis-session` amounts to, for
@@ -527,6 +594,10 @@ pub async fn run(
     };
 
     emit(RunnerEvent::State(RunState::Instrumenting));
+    // Before either cargo build starts, the background test build included:
+    // one that raced the restore would fail offline and report no tests.
+    // A populated cache costs one stat here.
+    restore_cargo_cache(session, settings, &cancel).await;
     let test_catalog = discover_rust_tests(&snapshot.files);
     let mut test_build = (!test_catalog.is_empty()).then(|| start_test_build(session, settings, &cancel));
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
@@ -909,6 +980,18 @@ async fn run_tests(
         leaked: 0,
         duration_ms: execution.duration_ms,
     });
+}
+
+#[cfg(test)]
+mod cargo_cache_tests {
+    #[test]
+    fn only_registry_or_git_crates_need_the_cache() {
+        let local = "[[package]]\nname = \"atomis-session\"\nversion = \"0.1.0\"\n";
+        assert!(!super::locks_downloaded_crates(local));
+        let registry = "[[package]]\nname = \"rand\"\nversion = \"0.8.5\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        assert!(super::locks_downloaded_crates(registry));
+        assert!(super::locks_downloaded_crates("source = \"git+https://example.com/x#abc\""));
+    }
 }
 
 #[cfg(test)]

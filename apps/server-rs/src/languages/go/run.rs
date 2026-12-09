@@ -154,7 +154,8 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
 }
 
 fn go_env(root: &std::path::Path) -> Vec<(String, String)> {
-    vec![
+    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Go, root);
+    env.extend([
         ("GOCACHE".into(), go_cache(root).to_string_lossy().into_owned()),
         // Sessions can live below a parent Git worktree whose status is not
         // readable from the sandbox. Build metadata is irrelevant for these
@@ -163,7 +164,8 @@ fn go_env(root: &std::path::Path) -> Vec<(String, String)> {
         ("GOPROXY".into(), "off".into()),
         ("GO111MODULE".into(), "on".into()),
         ("CGO_ENABLED".into(), "0".into()),
-    ]
+    ]);
+    env
 }
 
 pub fn discover_go_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase> {

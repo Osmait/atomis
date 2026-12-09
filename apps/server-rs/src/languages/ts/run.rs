@@ -217,6 +217,42 @@ pub fn parse_tsc_diagnostics(output: &str) -> Vec<AppDiagnostic> {
     dedupe_diagnostics(diagnostics)
 }
 
+/// The type checker's diagnostics — and, when it failed without producing
+/// any about the user's files, one saying so. A tsc that could not start
+/// (a missing platform package) or that stopped at a global error (a
+/// `types` entry it cannot find) used to read as "no type errors".
+fn typecheck_diagnostics(result: &supervisor::ProcessResult) -> Vec<AppDiagnostic> {
+    let output = format!("{}\n{}", result.stdout, result.stderr);
+    let diagnostics = parse_tsc_diagnostics(&output);
+    if !diagnostics.is_empty() || result.exit_code == Some(0) {
+        return diagnostics;
+    }
+    let reason: String = if result.timed_out {
+        "it did not finish in time".to_string()
+    } else {
+        output
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("error TS"))
+            .or_else(|| output.lines().map(str::trim).find(|line| !line.is_empty()))
+            .unwrap_or("it exited without saying why")
+            .chars()
+            .take(400)
+            .collect()
+    };
+    vec![AppDiagnostic {
+        message: format!("Type checking failed: {reason}"),
+        path: None,
+        severity: Severity::Warning,
+        line: 1,
+        column: 1,
+        end_line: None,
+        end_column: None,
+        code: None,
+        source: Some("tsc".to_string()),
+    }]
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -331,10 +367,7 @@ pub async fn run(
     if !typecheck.cancelled && !cancel.is_cancelled() {
         emit(RunnerEvent::Diagnostic {
             owner: "compiler".to_string(),
-            diagnostics: parse_tsc_diagnostics(&format!(
-                "{}\n{}",
-                typecheck.stdout, typecheck.stderr
-            )),
+            diagnostics: typecheck_diagnostics(&typecheck),
         });
     }
     if let Some(outcome) = classify_execution(&mut metrics, &execution, &cancel) {
@@ -507,6 +540,26 @@ async fn run_tests(
         leaked: 0,
         duration_ms: execution.duration_ms,
     });
+}
+
+#[cfg(test)]
+mod typecheck_failure_tests {
+    #[test]
+    fn a_type_checker_that_fails_without_file_errors_says_so() {
+        let mut result = crate::exec::supervisor::ProcessResult {
+            exit_code: Some(2),
+            stdout: "error TS2688: Cannot find type definition file for 'node'.\n".into(),
+            ..Default::default()
+        };
+        let diagnostics = super::typecheck_diagnostics(&result);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("TS2688"), "{}", diagnostics[0].message);
+        result.stdout.clear();
+        result.stderr = "Error: Unable to resolve @typescript/typescript-linux-x64\n".into();
+        assert!(super::typecheck_diagnostics(&result)[0].message.contains("Unable to resolve"));
+        result.exit_code = Some(0);
+        assert!(super::typecheck_diagnostics(&result).is_empty());
+    }
 }
 
 #[cfg(test)]
