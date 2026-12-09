@@ -169,11 +169,14 @@ describe("useRuntimeSocket", () => {
 		act(() => socket()?.disconnects());
 		await act(() => vi.advanceTimersByTimeAsync(1000));
 		expect(recover).toHaveBeenCalledWith(["helper.zig"]);
+		// Typed while the replacement opens: newer than the replay.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 2, path: "helper.zig", source: "newer", baseRevision: 4}));
 		act(() => socket()?.opens());
 		const replayed = parsed(socket()).filter(m => m.type === "document.update");
-		expect(replayed).toEqual([expect.objectContaining({
-			sessionId: "n".repeat(32), version: 2, path: "helper.zig", source: "keep me", baseRevision: 4,
-		})]);
+		expect(replayed).toEqual([
+			expect.objectContaining({ sessionId: "n".repeat(32), version: 2, path: "helper.zig", source: "keep me", baseRevision: 4 }),
+			expect.objectContaining({ sessionId: "n".repeat(32), version: 3, path: "helper.zig", source: "newer" }),
+		]);
 	});
 
 	test("acknowledged edits do not require a recovery copy", async () => {
@@ -196,11 +199,17 @@ describe("useRuntimeSocket", () => {
 		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
 		act(() => socket()?.disconnects());
 		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "requests"}));
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "flask"}));
 		await act(() => vi.advanceTimersByTimeAsync(1000));
 		act(() => socket()?.opens());
-		const types = parsed(socket()).map(m => m.type);
-		expect(types).toContain("deps.list");
-		expect(types).toContain("deps.add");
+		const adds = () => parsed(socket()).filter(m => m.type === "deps.add").map(m => (m as {name?: string}).name);
+		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
+		// One at a time: the server refuses the next while one runs.
+		expect(adds()).toEqual(["requests"]);
+		act(() => socket()?.receives({type: "deps.state", state: "installing"}));
+		expect(adds()).toEqual(["requests"]);
+		act(() => socket()?.receives({type: "deps.state", state: "idle"}));
+		expect(adds()).toEqual(["requests", "flask"]);
 	});
 
 	test("a network failure retries instead of treating the session as expired", async () => {

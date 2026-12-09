@@ -164,6 +164,21 @@ describe("coming back after being away", () => {
 		expect(readStoredItem(SETTINGS)).toBe('{"autoRun":false}');
 		expect(seen).toEqual([THEME]);
 	});
+
+	it("keeps a change whose save is still on its way", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		const put = { finish: (): void => {} };
+		stubFetch((_url, init) => init?.method === "PUT"
+			? new Promise<Response>((resolve) => { put.finish = () => resolve(json({})); })
+			: json({ preferences: { [THEME]: '{"theme":"mocha"}' } }));
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		await vi.advanceTimersByTimeAsync(500);
+
+		await refreshPreferences();
+		put.finish();
+
+		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
+	});
 });
 
 describe("changes arriving live from another device", () => {

@@ -44,6 +44,14 @@ const HYDRATE_TIMEOUT_MS = 5000;
  */
 let remote: Map<string, string> | null = null;
 let pending = new Map<string, string>();
+/** Keys whose PUT is on its way. */
+const sendingKeys = new Set<string>();
+/** Bumped per key by every change, local or remote: a refresh that raced
+ * one must not apply what it read before it. */
+const keyChanges = new Map<string, number>();
+const touch = (key: string): void => {
+	keyChanges.set(key, (keyChanges.get(key) ?? 0) + 1);
+};
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let consecutiveFailures = 0;
 
@@ -86,6 +94,7 @@ export function writeStoredItem(key: string, value: string): void {
 	if (remote === null || !SYNCED_KEYS.has(key)) return;
 	remote.set(key, value);
 	pending.set(key, value);
+	touch(key);
 	scheduleFlush(FLUSH_DELAY_MS);
 }
 
@@ -99,6 +108,7 @@ async function flush(): Promise<void> {
 	if (pending.size === 0) return;
 	const sending = pending;
 	pending = new Map();
+	for (const key of sending.keys()) sendingKeys.add(key);
 	try {
 		const response = await apiFetch(ENDPOINT, {
 			method: "PUT",
@@ -120,6 +130,8 @@ async function flush(): Promise<void> {
 		scheduleFlush(
 			Math.min(FLUSH_DELAY_MS * 2 ** consecutiveFailures, MAX_RETRY_MS),
 		);
+	} finally {
+		for (const key of sending.keys()) sendingKeys.delete(key);
 	}
 }
 
@@ -263,6 +275,7 @@ export function applyRemotePreferences(
 			writeLocal(key, value);
 		}
 		changed.add(key);
+		touch(key);
 	}
 	if (changed.size === 0) return;
 	for (const listener of listeners) listener(changed);
@@ -272,10 +285,14 @@ export function applyRemotePreferences(
  * Re-reads the server's copy: changes made elsewhere while this tab was
  * asleep or disconnected never arrived as events, and each synced key is a
  * whole object, so the next local change would write the stale rest back
- * to every device. A key with a local change not yet sent keeps it.
+ * to every device. A key that changed here, or had a write queued or on
+ * its way, at any point during the request keeps what it has: the answer
+ * may predate it.
  */
 export async function refreshPreferences(): Promise<void> {
 	if (remote === null) return;
+	const busy = new Set([...pending.keys(), ...sendingKeys]);
+	const before = new Map(keyChanges);
 	try {
 		const response = await apiFetch(ENDPOINT);
 		if (!response.ok) return;
@@ -284,7 +301,9 @@ export async function refreshPreferences(): Promise<void> {
 		const incoming: Record<string, string> = {};
 		for (const key of SYNCED_KEYS) {
 			const value = served[key];
-			if (value !== undefined && !pending.has(key)) incoming[key] = value;
+			const raced = busy.has(key) || pending.has(key) || sendingKeys.has(key)
+				|| keyChanges.get(key) !== before.get(key);
+			if (value !== undefined && !raced) incoming[key] = value;
 		}
 		applyRemotePreferences(incoming);
 	} catch {
@@ -300,4 +319,6 @@ export function resetPreferencesForTest(): void {
 	flushTimer = undefined;
 	consecutiveFailures = 0;
 	listeners.clear();
+	sendingKeys.clear();
+	keyChanges.clear();
 }

@@ -258,7 +258,11 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 					body: JSON.stringify({
 						language: previous.language,
 						...(workspace
-							? { workspace }
+							// The expired session's credentials: the server lets
+							// this one continue its run of writes, so replaying
+							// an edit whose acknowledgement was lost is not
+							// taken for a conflict.
+							? { workspace, continues: { sessionId: previous.sessionId, authToken: previous.authToken } }
 							: { files, ...(input ? { input } : {}), ...(dependencies.length ? { dependencies } : {}) }),
 					}),
 				});

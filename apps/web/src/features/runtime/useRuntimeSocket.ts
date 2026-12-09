@@ -150,6 +150,13 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	/** Those operations, once the replacement is the same workspace: sent
 	 * when its socket opens. */
 	const replayRef = useRef<QueuedMessage[]>([]);
+	/** Installs and removals that waited out a reconnect: the server runs
+	 * one at a time and refuses the next while one runs, so they go one by
+	 * one, each after the previous finished. */
+	const depsQueueRef = useRef<QueuedMessage[]>([]);
+	/** Set by the first open of the page: every later one (a reconnect, a
+	 * recovered session) re-reads preferences. */
+	const openedRef = useRef(false);
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -253,23 +260,39 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// The server sends the dependency catalog only when asked, and
 			// a request sent before the socket opened was dropped.
 			sendRuntime({ type: "deps.list", sessionId: session.sessionId });
-			// Preferences changed elsewhere while this tab was away.
-			if (reattached) void refreshPreferences();
+			// Preferences changed elsewhere while this tab was away — a
+			// replacement session counts: it opens with a fresh retry count.
+			if (openedRef.current) void refreshPreferences();
+			openedRef.current = true;
 			// Everything that happened while the socket was away, in order:
 			// creates before the edits that need them, versions ascending.
-			const pending = pendingRef.current;
-			pendingRef.current = [];
-			for (const queued of pending) socket.send(JSON.stringify(queued));
-			// What the expired session never confirmed, renumbered for this
-			// one; each keeps the revision it was made on, so a file another
-			// device has since changed comes back as a conflict.
+			// What an expired session never confirmed goes first, before
+			// what was typed while its replacement opened, and the whole
+			// sequence is renumbered for this session so the newest edit
+			// stays last. Each keeps the revision it was made on, so a file
+			// another device has since changed comes back as a conflict.
 			const replay = replayRef.current;
 			replayRef.current = [];
-			for (const operation of replay) {
-				const version = Math.max(versionRef.current + 1, 2);
-				versionRef.current = version;
-				sendRuntime({ ...operation, sessionId: session.sessionId, version });
+			let pending = pendingRef.current;
+			pendingRef.current = [];
+			if (replay.length > 0) {
+				for (const queued of pending)
+					if (queued.version !== undefined) unacknowledgedRef.current.delete(queued.version);
+				let version = 1;
+				pending = [...replay, ...pending].flatMap((operation) => {
+					if (operation.version === undefined) return [operation];
+					// Refused locally before, for the same reason.
+					const source = operation.type === "document.update" ? operation.source ?? "" : "";
+					if (source.length > MAX_SOURCE_BYTES / 3 && new TextEncoder().encode(source).length > MAX_SOURCE_BYTES)
+						return [];
+					version += 1;
+					const renumbered = { ...operation, sessionId: session.sessionId, version };
+					unacknowledgedRef.current.set(version, renumbered);
+					return [renumbered];
+				});
+				versionRef.current = Math.max(versionRef.current, version);
 			}
+			for (const queued of pending) socket.send(JSON.stringify(queued));
 			const afterOpen = afterOpenRef.current;
 			afterOpenRef.current = {};
 			wakingRef.current = false;
@@ -306,7 +329,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// this one.
 			const here = (queued: QueuedMessage): string => JSON.stringify({ ...queued, sessionId: session.sessionId });
 			if (afterOpen.input) socket.send(here(afterOpen.input));
-			for (const action of afterOpen.deps ?? []) socket.send(here(action));
+			depsQueueRef.current = [...depsQueueRef.current, ...(afterOpen.deps ?? [])]
+				.map(action => ({ ...action, sessionId: session.sessionId }));
+			const firstAction = depsQueueRef.current.shift();
+			if (firstAction) socket.send(JSON.stringify(firstAction));
 			// The push above may have moved the version past the one the run
 			// was asked at, and the server refuses a run of a stale version.
 			if (afterOpen.run)
@@ -326,6 +352,11 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 							unacknowledgedRef.current.delete(version);
 					}
 					return;
+				}
+				// One deferred install or removal finished: the next one.
+				if (event.type === "deps.state" && (event.state === "idle" || event.state === "failed")) {
+					const next = depsQueueRef.current.shift();
+					if (next) socket.send(JSON.stringify(next));
 				}
 				// Refused (a conflict, or an error reported beside this): it
 				// will never be saved, and held here it would make every
@@ -496,6 +527,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		if (!inherits) {
 			wakingRef.current = false;
 			afterOpenRef.current = {};
+			depsQueueRef.current = [];
 		}
 		setPaused(false);
 	}, [session]);

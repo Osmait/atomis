@@ -273,6 +273,20 @@ pub struct CreateSessionRequest {
     /// what the Dependencies view would take; `name[a,b]` asks Cargo for
     /// features a and b.
     pub dependencies: Option<Vec<String>>,
+    /// The expired session of the same workspace this one replaces, with
+    /// its token as proof: the workspace's run of writes from that session
+    /// continues as this one's, so replaying edits whose acknowledgement
+    /// was lost is not mistaken for a conflict.
+    pub continues: Option<SessionCredentials>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../../packages/protocol/src/generated/"))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SessionCredentials {
+    pub session_id: String,
+    pub auth_token: String,
 }
 
 /// At most this many dependencies in a new session.

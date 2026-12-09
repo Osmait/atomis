@@ -443,8 +443,15 @@ impl Session {
     }
 }
 
+/// How many destroyed workspace sessions are remembered for a replacement
+/// to continue.
+const MAX_RETIRED: usize = 256;
+
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Workspace sessions destroyed lately: id → (token, workspace). A
+    /// replacement proves it continues one with the old token.
+    retired: std::sync::Mutex<std::collections::VecDeque<(String, String, String)>>,
     pub root: PathBuf,
     toolchain: tokio::sync::OnceCell<HashMap<String, String>>,
 }
@@ -528,6 +535,7 @@ impl SessionManager {
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
+            retired: std::sync::Mutex::new(std::collections::VecDeque::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
         }
@@ -874,12 +882,32 @@ impl SessionManager {
         if let Some(session) = session {
             crate::languages::go::direct::forget(&session.root).await;
             if let Some(workspace_id) = &session.workspace_id {
+                {
+                    let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if retired.len() >= MAX_RETIRED {
+                        retired.pop_front();
+                    }
+                    retired.push_back((session.id.clone(), session.token.clone(), workspace_id.clone()));
+                }
                 // Persistent: the files stay, only the in-memory session goes.
                 crate::domain::workspace::touch(workspace_id).await;
                 return;
             }
             let _ = tokio::fs::remove_dir_all(&session.root).await;
         }
+    }
+
+    /// Whether `credentials` name a destroyed session of `workspace`, which
+    /// is then forgotten: a continuation is claimed once.
+    pub fn claim_retired(&self, credentials: &crate::protocol::SessionCredentials, workspace: &str) -> bool {
+        let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(index) = retired.iter().position(|(id, token, owner)| {
+            *id == credentials.session_id && owner == workspace && timing_safe_eq(token, &credentials.auth_token)
+        }) else {
+            return false;
+        };
+        retired.remove(index);
+        true
     }
 
     pub async fn close(&self) {
