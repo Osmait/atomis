@@ -979,7 +979,7 @@ async fn run_tests(
             &[],
             RunOptions {
                 cwd: session.root.join("src"),
-                limits: ProcessLimits::new(settings.timeout_ms.max(3000), 512 * 1024, 512 * 1024),
+                limits: ProcessLimits::for_test_runner(settings.timeout_ms),
                 cancel: cancel.clone(),
                 probe_fd: true,
                 env: Vec::new(),
@@ -1021,9 +1021,15 @@ async fn run_tests(
     if execution.timed_out {
         state.counts.1 += crate::languages::common::report_timed_out_remainder(
             catalog,
-            &state.reported,
+            &mut state.reported,
             events,
         );
+    }
+    if let Some(limit) = execution.limit {
+        // Stopped at a limit: what the runner summed up so far is not the
+        // run's result.
+        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
+        state.summary = None;
     }
     if let Some(message) = read_error {
         let _ = events.send(RunnerEvent::Output {

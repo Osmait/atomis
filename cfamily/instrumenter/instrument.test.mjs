@@ -177,9 +177,9 @@ test("C: log markers use the comma operator and track loops", () => {
 	const result = run(C_SAMPLE, "c");
 	assert.match(
 		result.generated,
-		/printf\("iter %d\\n", i\), __atomis_log_loop\(1, 1, 11, \d+, 10, \d+, "i", i\)/,
+		/__atomis_printf_held\("iter %d\\n", i\), __atomis_log_loop_held\(1, 1, 11, \d+, 10, \d+, "i", i\)/,
 	);
-	assert.match(result.generated, /, __atomis_log\(2, 1, 13, \d+\)/);
+	assert.match(result.generated, /, __atomis_log_held\(2, 1, 13, \d+\)/);
 });
 
 test("C++: recovery keeps unknown-type declarations probed", () => {
@@ -329,8 +329,10 @@ const RUNTIME = {
 };
 
 /** Instruments every file, compiles them into one program the way the
- * server does (one clang call, runtime `-include`d), and runs it. */
-function buildAndRun(t, files, lang) {
+ * server does (one clang call, runtime `-include`d), and runs it.
+ * `flags` go to the compiler as well (a sanitizer); a `timeout` (ms) fails
+ * a run that hangs instead of waiting for it. */
+function buildAndRun(t, files, lang, flags = [], timeout = 0) {
 	const compiler = lang === "cpp" ? "clang++" : "clang";
 	if (spawnSync(compiler, ["--version"]).status !== 0) {
 		t.skip(`${compiler} is not installed`);
@@ -353,7 +355,7 @@ function buildAndRun(t, files, lang) {
 		const binary = join(dir, "main");
 		const compiled = spawnSync(compiler, [
 			lang === "cpp" ? "-std=c++20" : "-std=c17", "-Wall", "-Wextra", "-Werror",
-			"-Wno-unused-function", "-include", RUNTIME[lang], ...paths, "-o", binary,
+			"-Wno-unused-function", ...flags, "-include", RUNTIME[lang], ...paths, "-o", binary,
 		], { encoding: "utf8" });
 		const generated = Object.values(results).map((result) => result.generated).join("\n");
 		assert.equal(compiled.status, 0, `${compiled.stderr}\n${generated}`);
@@ -361,8 +363,9 @@ function buildAndRun(t, files, lang) {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe", "pipe"],
 			maxBuffer: 64 * 1024 * 1024,
+			timeout,
 		});
-		assert.equal(ran.status, 0, ran.stderr);
+		assert.equal(ran.status, 0, ran.signal ? `killed by ${ran.signal} (a hang)` : ran.stderr);
 		const probes = String(ran.output[3]).trim().split("\n").filter(Boolean)
 			.map((line) => JSON.parse(line));
 		return { results, stdout: ran.stdout, probes };
@@ -742,7 +745,9 @@ int main() {
 		// sent on the way.
 		const ticks = built.probes.filter((probe) => probe.name === "tick").map((probe) => probe.hits);
 		if (lang === "c") assert.deepEqual(ticks.slice(100), [128, 256, 512, 1024, 2048, 4096]);
-		else assert.ok(ticks.length > 102 && ticks.at(-1) > 101, `${ticks.slice(100)}`);
+		// A clock: how many ticks fit in the run depends on the machine;
+		// that one went out on the way does not.
+		else assert.ok(ticks.some((hits) => hits > 100), `${ticks.slice(100)}`);
 	});
 
 	test(`${label}: past the run-wide budget probes wait for the exit`, (t) => {
@@ -904,3 +909,384 @@ for (const lang of ["c", "cpp"]) {
 		assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 151]);
 	});
 }
+
+/** Whether this compiler can build and run a ThreadSanitizer program. */
+function threadSanitizerWorks(compiler) {
+	const dir = mkdtempSync(join(tmpdir(), "clive-tsan-"));
+	try {
+		const source = join(dir, "probe.c");
+		writeFileSync(source, "int main(void) { return 0; }\n");
+		const binary = join(dir, "probe");
+		const compiled = spawnSync(compiler, ["-x", "c", "-fsanitize=thread", source, "-o", binary]);
+		return compiled.status === 0 && spawnSync(binary).status === 0;
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const THREADED_PROBES = {
+	c: (rounds) => `#include <pthread.h>
+static int go = 0;
+static int step(int i) {
+	int shared = i;
+	return shared;
+}
+static void *work(void *arg) {
+	/* 5 is __ATOMIC_SEQ_CST: a macro there would keep the probes after
+	 * it out of the instrumenter's reach. */
+	while (!__atomic_load_n(&go, 5)) {
+	}
+	long sum = 0;
+	for (int i = 0; i < ${rounds}; i++) {
+		int mine = step(i);
+		sum += mine;
+	}
+	(void)sum;
+	return arg;
+}
+int main(void) {
+	pthread_t threads[8];
+	for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, work, NULL);
+	__atomic_store_n(&go, 1, 5);
+	for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`,
+	cpp: (rounds) => `#include <atomic>
+#include <thread>
+#include <vector>
+static std::atomic<bool> go{false};
+static int step(int i) {
+	int shared = i;
+	return shared;
+}
+static void work() {
+	while (!go.load()) {
+	}
+	long sum = 0;
+	for (int i = 0; i < ${rounds}; i++) {
+		int mine = step(i);
+		sum += mine;
+	}
+	(void)sum;
+}
+int main() {
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 8; i++) threads.emplace_back(work);
+	go.store(true);
+	for (auto &thread : threads) thread.join();
+	return 0;
+}
+`,
+};
+
+/** Each probe's records leave in hit order, the last with every hit. */
+function assertInHitOrder(probes, total) {
+	for (const name of ["shared", "mine"]) {
+		const hits = probes.filter((probe) => probe.name === name).map((probe) => probe.hits);
+		for (let index = 1; index < hits.length; index++)
+			assert.ok(hits[index] > hits[index - 1],
+				`${name}: hit ${hits[index]} arrived after ${hits[index - 1]}`);
+		assert.equal(hits.at(-1), total, `${name}: the last record is not the last hit`);
+	}
+}
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	// Eight threads on two probes: a hit that found another storing the
+	// value used to drop its own (the last record lost hits), two senders
+	// wrote in either order (an older hit arrived last), and a value was
+	// copied out while a hit wrote it (a data race).
+	test(`${label}: threads probing at once send each probe in hit order, ending on the last hit`, (t) => {
+		for (let run = 0; run < 2; run++) {
+			const built = buildAndRun(t, { [file]: THREADED_PROBES[lang](20_000) }, lang);
+			if (!built) return;
+			assertInHitOrder(built.probes, 8 * 20_000);
+		}
+	});
+
+	test(`${label}: threads probing at once race on nothing (ThreadSanitizer)`, (t) => {
+		const compiler = lang === "cpp" ? "clang++" : "clang";
+		if (spawnSync(compiler, ["--version"]).status !== 0 || !threadSanitizerWorks(compiler)) {
+			t.skip(`${compiler} cannot build with -fsanitize=thread here`);
+			return;
+		}
+		// A report makes the program exit 66, which buildAndRun refuses.
+		const built = buildAndRun(t, { [file]: THREADED_PROBES[lang](2_000) }, lang, ["-fsanitize=thread", "-g"]);
+		assert.doesNotMatch(built.stdout, /ThreadSanitizer/);
+		assertInHitOrder(built.probes, 8 * 2_000);
+	});
+}
+
+test("C: a plain print is rewritten to hold its stream until its marker is out", (t) => {
+	const source = `#include <stdio.h>
+int main(void) {
+	int x = 1;printf("x %d (%s)\\n", x, ")");
+	puts("p");
+	fprintf(stderr, "e\\n");
+	fprintf(stdout, "o\\n");
+	for (int k = 0; k < 2; k++) {
+		printf("k %d\\n", k);
+	}
+	int n = printf("n\\n");
+	printf("a"), puts("b");
+	fprintf(fopen("/dev/null", "w"), "f\\n");
+	return n - 2;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const lines = built.results["main.c"].generated.split("\n");
+	assert.equal(lines[2], `\tint x = 1; ${lines[2].slice(12, lines[2].indexOf(");") + 2)}__atomis_printf_held("x %d (%s)\\n", x, ")"), __atomis_log_held(1, 1, 3, 12);`);
+	assert.equal(lines[3], `\t__atomis_puts_held("p"), __atomis_log_held(1, 1, 4, 2);`);
+	assert.equal(lines[4], `\t__atomis_fprintf_held(stderr, "e\\n"), __atomis_log_held(2, 1, 5, 2);`);
+	assert.equal(lines[5], `\t__atomis_fprintf_held(stdout, "o\\n"), __atomis_log_held(1, 1, 6, 2);`);
+	assert.equal(lines[7], `\t\t__atomis_printf_held("k %d\\n", k), __atomis_log_loop_held(1, 1, 8, 3, 7, 2, "k", k);`);
+	// Not one print call on its own: the marker after it, as before.
+	assert.match(lines[9], /^\tint n = printf\("n\\n"\); __atomis_probe\(/);
+	assert.equal(lines[10], `\tprintf("a"), puts("b"), __atomis_log(1, 1, 11, 2);`);
+	assert.equal(lines[11], `\tfprintf(fopen("/dev/null", "w"), "f\\n");`);
+	// What a single thread writes is what it wrote before.
+	assert.equal(
+		built.stdout,
+		`x 1 ())\n${marker("1:3:12")}p\n${marker("1:4:2")}o\n${marker("1:6:2")}` +
+			`k 0\n${marker("1:8:3:7:2:k:0")}k 1\n${marker("1:8:3:7:2:k:1")}n\nab\n${marker("1:11:2")}`,
+	);
+});
+
+test("C: a print the program defines or declares itself keeps the marker after it", () => {
+	const defined = run(`#include <stdio.h>
+#define puts(s) fputs(s, stdout)
+static int printf(const char *format, ...) { return fputs(format, stdout); }
+int main(void) {
+	printf("a\\n");
+	puts("b\\n");
+	fprintf(stdout, "c\\n");
+	return 0;
+}
+`, "c").generated;
+	assert.match(defined, /\n\tprintf\("a\\n"\), __atomis_log\(1, 1, 5, 2\);\n/);
+	assert.doesNotMatch(defined, /__atomis_puts_held/);
+	assert.match(defined, /\n\t__atomis_fprintf_held\(stdout, "c\\n"\), __atomis_log_held\(1, 1, 7, 2\);\n/);
+});
+
+test("C++: plain prints are held; std::printf and a lambda's print are marked once", (t) => {
+	const source = `#include <cstdio>
+int main() {
+	std::printf("s\\n");
+	printf("p %d\\n", 1);
+	auto f = []() { puts("l"); };
+	f();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const generated = built.results["main.cpp"].generated;
+	assert.match(generated, /\n\tstd::printf\("s\\n"\);\n/);
+	assert.match(generated, /\n\t__atomis_printf_held\("p %d\\n", 1\), __atomis_log_held\(1, 1, 4, 2\);\n/);
+	assert.match(generated, /\{ __atomis_puts_held\("l"\), __atomis_log_held\(1, 1, 5, 18\); \}/);
+	assert.equal(built.stdout, `s\np 1\n${marker("1:4:2")}l\n${marker("1:5:18")}`);
+});
+
+const THREADED_PRINTS = {
+	c: `#include <pthread.h>
+#include <stdio.h>
+static void *work(void *arg) {
+	for (int k = 0; k < 200; k++) {
+		printf("worker %ld step %d\\n", (long)arg, k);
+	}
+	return NULL;
+}
+int main(void) {
+	pthread_t threads[8];
+	for (long i = 0; i < 8; i++) pthread_create(&threads[i], NULL, work, (void *)i);
+	for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`,
+	cpp: `#include <cstdio>
+#include <thread>
+#include <vector>
+static void work(int id) {
+	for (int k = 0; k < 200; k++) {
+		printf("worker %d step %d\\n", id, k);
+	}
+}
+int main() {
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 8; i++) threads.emplace_back(work, i);
+	for (auto &thread : threads) thread.join();
+	return 0;
+}
+`,
+};
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	// Eight threads printing at once: the line and its marker used to be two
+	// writes, and another thread's line could land between them, so the
+	// editor put each line on the wrong step (or the wrong statement).
+	test(`${label}: threads printing at once keep each line with its own marker`, (t) => {
+		const line = lang === "c" ? 5 : 6;
+		const frame = new RegExp(
+			`^worker \\d+ step (\\d+)\\n\\u001EATOMIS_LOG:1:${line}:3:${line - 1}:2:k:(\\d+)$`,
+		);
+		for (let run = 0; run < 3; run++) {
+			const built = buildAndRun(t, { [file]: THREADED_PRINTS[lang] }, lang, ["-pthread"]);
+			if (!built) return;
+			const frames = built.stdout.split("\u001F");
+			assert.equal(frames.pop(), "");
+			assert.equal(frames.length, 8 * 200);
+			for (const text of frames) {
+				const match = frame.exec(text);
+				assert.ok(match, `a line and its marker came apart: ${JSON.stringify(text.slice(0, 200))}`);
+				assert.equal(match[1], match[2], `a line carries another step's marker: ${JSON.stringify(text)}`);
+			}
+		}
+	});
+}
+
+test("C++: a held print flushes the program's std::cout buffer before it takes the stream", (t) => {
+	// A custom buffer whose sync() waits for a thread that prints: flushed
+	// with stdout already locked by the print, it waited for ever.
+	const source = `#include <atomic>
+#include <cstdio>
+#include <iostream>
+#include <thread>
+std::atomic<bool> armed{false};
+struct Buf : std::streambuf {
+	int sync() override {
+		if (armed.exchange(false)) {
+			std::thread worker([] { printf("w\\n"); });
+			worker.join();
+		}
+		return 0;
+	}
+};
+int main() {
+	Buf buf;
+	std::streambuf *previous = std::cout.rdbuf(&buf);
+	armed = true;
+	printf("x\\n");
+	std::cout.rdbuf(previous);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", [], 10_000);
+	if (!built) return;
+	assert.match(built.results["main.cpp"].generated, /__atomis_printf_held\("x\\n"\)/);
+	assert.ok(built.stdout.includes("w\n"), JSON.stringify(built.stdout));
+	assert.ok(built.stdout.includes(`x\n${marker("1:19:2")}`), JSON.stringify(built.stdout));
+});
+
+test("C++: a loop value's own operator<< runs with the stream let go", (t) => {
+	// The preview of a class value runs the program's operator<<; this one
+	// waits for a thread that prints. Previewed with stdout held, it hung.
+	const source = `#include <cstdio>
+#include <ostream>
+#include <thread>
+struct Item { int n; };
+std::ostream &operator<<(std::ostream &out, const Item &item) {
+	std::thread helper([] { printf("helper\\n"); });
+	helper.join();
+	return out << item.n;
+}
+int main() {
+	Item items[] = {{1}, {2}};
+	for (Item k : items) {
+		printf("step\\n");
+	}
+	int numbers[] = {7};
+	for (int n : numbers) {
+		printf("number\\n");
+	}
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", [], 10_000);
+	if (!built) return;
+	assert.match(built.results["main.cpp"].generated, /__atomis_log_loop_held\(1, 1, 13, 3, 12, 2, "k", k\)/);
+	assert.equal(built.stdout.split("step\n").length - 1, 2, JSON.stringify(built.stdout));
+	assert.ok(built.stdout.includes(marker("1:13:3:12:2:k:2")), JSON.stringify(built.stdout));
+	// A number's preview runs no code of the program's: it stays held.
+	assert.ok(built.stdout.endsWith(`number\n${marker("1:17:3:16:2:n:7")}`), JSON.stringify(built.stdout));
+});
+
+test("C++: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
+	// The fork handler's view of a slot another thread was storing when the
+	// program forked: version odd, fields half replaced. Its waiting hit
+	// must not leave with those fields; a whole waiting one still does.
+	const source = `int main() {
+	__atomis::slot &torn = *__atomis::slot_of("torn");
+	__atomis::store(torn, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
+	torn.version.store(torn.version.load() + 1);
+	torn.hit.store(2);
+	torn.preview[0].store(0x6e726f74);
+	__atomis::slot &whole = *__atomis::slot_of("whole");
+	__atomis::store(whole, 1, 1, 1, "w", "int", "kept", false, 4, 4, 32);
+	__atomis::after_fork();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
+		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["whole", "kept", 1]]);
+});
+
+test("C: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
+	const source = `int main(void) {
+	struct __atomis_slot *torn = __atomis_slot_of("torn");
+	__atomis_store(torn, 1, 1, 1, "v", "int", "first", 4, 4, 32);
+	__atomic_store_n(&torn->version, torn->version + 1, __ATOMIC_RELAXED);
+	__atomic_store_n(&torn->hit, 2, __ATOMIC_RELAXED);
+	__atomic_store_n(&torn->preview[0], 0x6e726f74ull, __ATOMIC_RELAXED);
+	struct __atomis_slot *whole = __atomis_slot_of("whole");
+	__atomis_store(whole, 1, 1, 1, "w", "int", "kept", 4, 4, 32);
+	__atomis_after_fork();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
+		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["whole", "kept", 1]]);
+});
+
+test("C++: a record that cannot be built lets the slot's sender token go", (t) => {
+	// Building a record allocates; a bad_alloc there used to leave the
+	// slot's token taken, and none of its later hits was ever sent.
+	const source = `#include <cstdlib>
+#include <new>
+bool failing = false;
+void *operator new(std::size_t size) {
+	if (failing) throw std::bad_alloc();
+	if (void *memory = std::malloc(size ? size : 1)) return memory;
+	throw std::bad_alloc();
+}
+void operator delete(void *memory) noexcept { std::free(memory); }
+void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
+int main() {
+	__atomis::slot &site = *__atomis::slot_of("site");
+	__atomis::store(site, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
+	failing = true;
+	try {
+		__atomis::drain(site, true);
+	} catch (const std::bad_alloc &) {
+	}
+	failing = false;
+	__atomis::store(site, 2, 1, 1, "v", "int", "second", false, 4, 4, 32);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const sent = built.probes.filter((probe) => probe.probeId === "site")
+		.map((probe) => [probe.preview, probe.hits]);
+	assert.deepEqual(sent, [["second", 2]]);
+});

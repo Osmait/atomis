@@ -222,37 +222,33 @@ class Collector(ast.NodeVisitor):
             and self._print_fd(call) is not None
         ):
             fd = self._print_fd(call)
-            end_line = node.end_lineno or node.lineno
-            end_col = node.end_col_offset or 0
             enclosing = self.loops[-1] if self.loops else None
+            # `print(a)` → `_atomis_print(print, 1, F, L, C)(a)`: the
+            # runtime's print writes the text and its marker in ONE write,
+            # under a lock. A marker written after the call raced every
+            # other thread's output, and a line took another's location.
+            # `print` is still looked up where the program wrote it, first,
+            # as the call did: a print of the program's own (a parameter, an
+            # import, a patched builtin) is the one called, and the runtime
+            # then writes the marker after it, as before.
             if enclosing and enclosing[2]:
                 loop_line, loop_col, variable = enclosing
-                self.insertions.append(
-                    (
-                        end_line,
-                        end_col,
-                        '; _atomis_log_loop(%d, %d, %d, %d, %d, %d, "%s", %s)'
-                        % (
-                            fd,
-                            self.file_id,
-                            node.lineno,
-                            node.col_offset + 1,
-                            loop_line,
-                            loop_col,
-                            variable,
-                            variable,
-                        ),
-                    )
+                prefix = "_atomis_print_loop("
+                suffix = ', %d, %d, %d, %d, %d, %d, "%s", %s)' % (
+                    fd,
+                    self.file_id,
+                    node.lineno,
+                    node.col_offset + 1,
+                    loop_line,
+                    loop_col,
+                    variable,
+                    variable,
                 )
             else:
-                self.insertions.append(
-                    (
-                        end_line,
-                        end_col,
-                        "; _atomis_log(%d, %d, %d, %d)"
-                        % (fd, self.file_id, node.lineno, node.col_offset + 1),
-                    )
-                )
+                prefix = "_atomis_print("
+                suffix = ", %d, %d, %d, %d)" % (fd, self.file_id, node.lineno, node.col_offset + 1)
+            self.insertions.append((call.func.lineno, call.func.col_offset, prefix))
+            self.insertions.append((call.func.end_lineno, call.func.end_col_offset, suffix))
         self.generic_visit(node)
 
 
@@ -269,7 +265,13 @@ def _editor_column(source, lineno, offset):
 
 
 def instrument(source, uri, auto_inspect, manual_ids, file_id):
-    if "; _atomis_probe(\"" in source or "; _atomis_log(" in source or "; _atomis_log_loop(" in source:
+    if (
+        "; _atomis_probe(\"" in source
+        or "; _atomis_log(" in source
+        or "; _atomis_log_loop(" in source
+        or "_atomis_print(print, " in source
+        or "_atomis_print_loop(print, " in source
+    ):
         return {"generated": source, "probes": [], "parseDiagnostics": []}
     try:
         tree = ast.parse(source)

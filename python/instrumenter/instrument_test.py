@@ -49,9 +49,9 @@ class InstrumentTests(unittest.TestCase):
         result = instrument(SAMPLE, "file:///main.py", True, [], 7)
         generated = result["generated"]
         self.assertIn(
-            '; _atomis_log_loop(1, 7, 11, 5, 10, 1, "i", i)', generated
+            '_atomis_print_loop(print, 1, 7, 11, 5, 10, 1, "i", i)("iter", i)', generated
         )
-        self.assertIn("; _atomis_log(1, 7, 14, 1)", generated)
+        self.assertIn('_atomis_print(print, 1, 7, 14, 1)("total:", total)', generated)
 
     def test_manual_mode_inserts_only_selected(self):
         everything = instrument(SAMPLE, "file:///main.py", True, [], 1)
@@ -103,6 +103,8 @@ class InstrumentTests(unittest.TestCase):
             "_atomis_probe": lambda *args: seen.append(args[3]),
             "_atomis_log": lambda *args: None,
             "_atomis_log_loop": lambda *args: None,
+            "_atomis_print": lambda printer, *args: printer,
+            "_atomis_print_loop": lambda printer, *args: printer,
         }
         import io
         from contextlib import redirect_stdout
@@ -121,6 +123,8 @@ class InstrumentTests(unittest.TestCase):
             "_atomis_probe": lambda *args: None,
             "_atomis_log": lambda *args: markers.append(args[0]),
             "_atomis_log_loop": lambda *args: markers.append(args[0]),
+            "_atomis_print": lambda printer, *args: markers.append(args[0]) or printer,
+            "_atomis_print_loop": lambda printer, *args: markers.append(args[0]) or printer,
         }
         import io
         from contextlib import redirect_stderr, redirect_stdout
@@ -155,7 +159,7 @@ class InstrumentTests(unittest.TestCase):
             "print('mine', file=buf)\n"
         )
         self.assertEqual(markers, [1, 2])
-        self.assertNotIn("_atomis_log(1, 1, 5", generated)
+        self.assertIn("print('mine', file=buf)\n", generated)
 
     def test_a_print_to_file_none_is_a_stdout_print(self):
         # `file=None` is print's default, not a file of the program's: it
@@ -166,8 +170,8 @@ class InstrumentTests(unittest.TestCase):
             "    print(i, file=None)\n"
         )
         self.assertEqual(markers, [1, 1, 1])
-        self.assertIn("_atomis_log(1, 1, 1, 1)", generated)
-        self.assertIn('_atomis_log_loop(1, 1, 3, 5, 2, 1, "i", i)', generated)
+        self.assertIn("_atomis_print(print, 1, 1, 1, 1)('value', file=None)", generated)
+        self.assertIn('_atomis_print_loop(print, 1, 1, 3, 5, 2, 1, "i", i)(i, file=None)', generated)
 
     def test_a_while_condition_names_its_leftmost_plain_name(self):
         generated, _, _ = self._run(
@@ -387,7 +391,7 @@ class InstrumentTests(unittest.TestCase):
             self.assertIn("error", answers[1])
 
 
-def _run_instrumented(source):
+def _run_instrumented(source, env=None, timeout=None):
     """Instruments `source` and runs it the way the server does: the real
     runtime on PYTHONPATH and fd 3 open for probe records. Returns stdout
     and the probe records."""
@@ -412,7 +416,7 @@ def _run_instrumented(source):
             process = subprocess.Popen(
                 [sys.executable, main],
                 cwd=directory,
-                env={**os.environ, "PYTHONPATH": directory},
+                env={**os.environ, "PYTHONPATH": directory, **(env or {})},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 # The pipe ends are close-on-exec; only the inheritable
@@ -421,11 +425,25 @@ def _run_instrumented(source):
                 preexec_fn=lambda: os.dup2(write_end, 3),
             )
             os.close(write_end)
-            records = probes.read()
-        stdout, stderr = process.communicate()
+            # Read on the side: a program that fills its stdout pipe first
+            # would wait for this one forever.
+            import threading
+
+            chunks = []
+            reader = threading.Thread(target=lambda: chunks.append(probes.read()))
+            reader.start()
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                reader.join()
+                raise AssertionError("the program hung") from None
+            reader.join()
+            records = chunks[0]
         if process.returncode != 0:
             raise AssertionError(stderr.decode())
-    return stdout.decode(), [json.loads(line) for line in records.splitlines()]
+    return stdout.decode(errors="replace"), [json.loads(line) for line in records.splitlines()]
 
 
 class RuntimeTests(unittest.TestCase):
@@ -526,6 +544,165 @@ class RuntimeTests(unittest.TestCase):
         last = [r for r in records if r["name"] == "v"][-1]
         # Hit 102 finished formatting after hit 103 was kept.
         self.assertEqual((last["preview"], last["hits"]), ("Slow(103)", 103))
+
+    def test_a_probes_records_leave_in_hit_order(self):
+        _, records = _run_instrumented(
+            "import threading\n"
+            "started, newer = threading.Event(), threading.Event()\n"
+            "class Slow:\n"
+            "    def __init__(self, n, wait):\n"
+            "        self.n, self.wait = n, wait\n"
+            "    def __repr__(self):\n"
+            "        if self.wait:\n"
+            "            started.set()\n"
+            "            newer.wait()\n"
+            "        return 'Slow(%d)' % self.n\n"
+            "def probe(s):\n"
+            "    v = s\n"
+            "for i in range(98):\n"
+            "    probe(Slow(i, False))\n"
+            "late = threading.Thread(target=probe, args=(Slow(-1, True),))\n"
+            "late.start()\n"
+            "started.wait()\n"
+            "probe(Slow(100, False))\n"
+            "newer.set()\n"
+            "late.join()\n"
+        )
+        hits = [r["hits"] for r in records if r["name"] == "v"]
+        # Hit 99 finished formatting after hit 100 was sent: sent after it,
+        # it was the value the editor kept.
+        self.assertEqual(hits, sorted(set(hits)))
+        last = [r for r in records if r["name"] == "v"][-1]
+        self.assertEqual((last["preview"], last["hits"]), ("Slow(100)", 100))
+
+    def test_threads_printing_at_once_keep_their_own_markers(self):
+        stdout, _ = _run_instrumented(
+            "import sys, threading\n"
+            "sys.setswitchinterval(1e-6)\n"
+            "def work(n):\n"
+            "    for k in range(300):\n"
+            "        print('worker', n, 'step', k)\n"
+            "threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]\n"
+            "for thread in threads:\n"
+            "    thread.start()\n"
+            "for thread in threads:\n"
+            "    thread.join()\n"
+        )
+        import re
+
+        frames = stdout[:-1].split("\x1f") if stdout.endswith("\x1f") else [stdout]
+        self.assertEqual(len(frames), 8 * 300)
+        frame = re.compile(r"worker \d+ step (\d+)\n\x1eATOMIS_LOG:0:5:9:4:5:k:(\d+)")
+        for text in frames:
+            match = frame.fullmatch(text)
+            # Text and marker written apart, another thread's line (or part
+            # of it: print writes each argument apart) came between them.
+            self.assertTrue(match and match[1] == match[2], repr(text))
+
+    def test_a_print_is_written_as_it_was(self):
+        stdout, _ = _run_instrumented(
+            "import builtins, sys\n"
+            "print('a', 1, sep='-', end='!', flush=True)\n"
+            "print('err', file=sys.stderr)\n"
+            "def shout(*args, **kwargs):\n"
+            "    sys.stdout.write('LOUD ')\n"
+            "def program(print):\n"
+            "    print('own')\n"
+            "program(shout)\n"
+            "saved = builtins.print\n"
+            "builtins.print = shout\n"
+            "print('patched')\n"
+            "builtins.print = saved\n"
+            "import io, contextlib\n"
+            "with contextlib.redirect_stdout(io.StringIO()) as captured:\n"
+            "    print('captured')\n"
+            "print(captured.getvalue(), end='')\n"
+        )
+        # The builtin's own text with its marker; the program's print called
+        # as written, its marker after it; a redirected stdout gets the text
+        # alone, as before.
+        self.assertEqual(
+            stdout,
+            "a-1!\x1eATOMIS_LOG:0:2:1\x1f"
+            "LOUD \x1eATOMIS_LOG:0:7:5\x1f"
+            "LOUD \x1eATOMIS_LOG:0:11:1\x1f"
+            "captured\n\x1eATOMIS_LOG:0:16:1\x1f",
+        )
+
+    def test_a_marker_the_stream_cannot_encode_never_fails_the_print(self):
+        # An ASCII stdout: the loop value's preview cannot be encoded, the
+        # program's own text can. The print happens; the marker is dropped.
+        stdout, _ = _run_instrumented(
+            "for s in ['\u00e9']:\n"
+            "    print('ok')\n"
+            "print('after')\n",
+            env={"PYTHONIOENCODING": "ascii"},
+        )
+        self.assertEqual(stdout, "ok\nafter\n\x1eATOMIS_LOG:0:3:1\x1f")
+
+    def test_a_print_running_the_programs_code_writes_as_it_did(self):
+        # __str__ is the program's code: what it prints itself comes after
+        # the text print had written, and a failure halfway leaves that
+        # text written, as print does.
+        stdout, _ = _run_instrumented(
+            "class Loud:\n"
+            "    def __str__(self):\n"
+            "        print('inner')\n"
+            "        return 'loud'\n"
+            "class Bad:\n"
+            "    def __str__(self):\n"
+            "        raise ValueError('no')\n"
+            "print('prefix', Loud(), flush=True)\n"
+            "try:\n"
+            "    print('before', Bad())\n"
+            "except ValueError:\n"
+            "    pass\n"
+            "print('a', end='')\n"
+            "print('b')\n"
+        )
+        self.assertEqual(
+            stdout,
+            "prefix inner\n\x1eATOMIS_LOG:0:3:9\x1floud\n\x1eATOMIS_LOG:0:8:1\x1f"
+            "before "
+            "a\x1eATOMIS_LOG:0:13:1\x1fb\n\x1eATOMIS_LOG:0:14:1\x1f",
+        )
+
+    def test_a_str_that_waits_on_a_printing_thread_does_not_hang(self):
+        # The program's __str__ waits for a thread that prints: run under
+        # the print lock, it would wait forever.
+        stdout, _ = _run_instrumented(
+            "import threading\n"
+            "class Waits:\n"
+            "    def __str__(self):\n"
+            "        worker = threading.Thread(target=lambda: print('worker'))\n"
+            "        worker.start()\n"
+            "        worker.join()\n"
+            "        return 'done'\n"
+            "print('value', Waits())\n",
+            timeout=20,
+        )
+        self.assertEqual(stdout, "value worker\ndone\n\x1eATOMIS_LOG:0:8:1\x1f")
+
+    def test_a_flush_flag_that_waits_on_a_printing_thread_does_not_hang(self):
+        # `flush=` of the program's own: its truthiness is its code, and it
+        # waits for a thread that prints. Run under the print lock, it
+        # would wait forever.
+        stdout, _ = _run_instrumented(
+            "import threading\n"
+            "def work():\n"
+            "    print('worker')\n"
+            "class Flag:\n"
+            "    def __bool__(self):\n"
+            "        worker = threading.Thread(target=work)\n"
+            "        worker.start()\n"
+            "        worker.join()\n"
+            "        return True\n"
+            "print('value', flush=Flag())\n",
+            timeout=20,
+        )
+        self.assertEqual(
+            stdout, "worker\n\x1eATOMIS_LOG:0:3:5\x1fvalue\n\x1eATOMIS_LOG:0:10:1\x1f"
+        )
 
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(
