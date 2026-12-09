@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { refreshPreferences } from "../../shared/stores/storage.js";
 import {
+	isDependencyName,
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
 	type Language,
@@ -196,8 +197,15 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				return;
 			}
 			// The panel already cleared the name it was typed into: an
-			// install or removal waits for any reopen, not only a wake-up.
+			// install or removal waits for any reopen, not only a wake-up —
+			// unless the server would refuse the name outright, which ends
+			// in no completion event and would stall the ones after it.
 			if (typed.type === "deps.add" || typed.type === "deps.remove") {
+				const name = (typed as { name?: string }).name ?? "";
+				if (!isDependencyName(name)) {
+					setStatus(`Not a package name: ${name}`);
+					return;
+				}
 				(afterOpenRef.current.deps ??= []).push(typed);
 				return;
 			}
@@ -281,16 +289,19 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				let version = 1;
 				pending = [...replay, ...pending].flatMap((operation) => {
 					if (operation.version === undefined) return [operation];
-					// Refused locally before, for the same reason.
+					version += 1;
+					const renumbered = { ...operation, sessionId: session.sessionId, version };
+					// Still unsaved work either way, so a later recovery keeps it.
+					unacknowledgedRef.current.set(version, renumbered);
+					// Refused locally before, for the same reason: never sent.
 					const source = operation.type === "document.update" ? operation.source ?? "" : "";
 					if (source.length > MAX_SOURCE_BYTES / 3 && new TextEncoder().encode(source).length > MAX_SOURCE_BYTES)
 						return [];
-					version += 1;
-					const renumbered = { ...operation, sessionId: session.sessionId, version };
-					unacknowledgedRef.current.set(version, renumbered);
 					return [renumbered];
 				});
-				versionRef.current = Math.max(versionRef.current, version);
+				// Exactly the last version used: a run is asked at the
+				// counter, and the server refuses one that is not current.
+				versionRef.current = version;
 			}
 			for (const queued of pending) socket.send(JSON.stringify(queued));
 			const afterOpen = afterOpenRef.current;

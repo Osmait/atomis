@@ -170,13 +170,16 @@ describe("useRuntimeSocket", () => {
 		await act(() => vi.advanceTimersByTimeAsync(1000));
 		expect(recover).toHaveBeenCalledWith(["helper.zig"]);
 		// Typed while the replacement opens: newer than the replay.
-		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 2, path: "helper.zig", source: "newer", baseRevision: 4}));
+		// Version 4: two earlier keystrokes were coalesced away.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "helper.zig", source: "newer", baseRevision: 4}));
 		act(() => socket()?.opens());
 		const replayed = parsed(socket()).filter(m => m.type === "document.update");
 		expect(replayed).toEqual([
 			expect.objectContaining({ sessionId: "n".repeat(32), version: 2, path: "helper.zig", source: "keep me", baseRevision: 4 }),
 			expect.objectContaining({ sessionId: "n".repeat(32), version: 3, path: "helper.zig", source: "newer" }),
 		]);
+		// The next run is asked at the server's current version.
+		expect(options.versionRef.current).toBe(3);
 	});
 
 	test("acknowledged edits do not require a recovery copy", async () => {
@@ -199,6 +202,8 @@ describe("useRuntimeSocket", () => {
 		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
 		act(() => socket()?.disconnects());
 		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "requests"}));
+		// Refused here: the server would answer with no completion event.
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "foo bar"}));
 		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "flask"}));
 		await act(() => vi.advanceTimersByTimeAsync(1000));
 		act(() => socket()?.opens());
