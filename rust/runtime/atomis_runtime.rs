@@ -213,7 +213,26 @@ pub fn emit_marked(fd: i32, marker: String, newline: bool, text: std::fmt::Argum
         bytes.push('\n');
     }
     bytes.push_str(&marker);
-    write_fd(fd, bytes.as_bytes());
+    write_marked(fd, bytes.as_bytes());
+}
+
+/// `write_fd` for a print's own text: a failed write panics the way
+/// `println!` does ("failed printing to stdout: …") — the program asked
+/// for that print, and quietly dropping it changed what it did. The flush
+/// only hurries the marker along: `print!` never surfaced its errors.
+fn write_marked(fd: i32, bytes: &[u8]) {
+    if fd == 2 {
+        if let Err(error) = std::io::stderr().lock().write_all(bytes) {
+            panic!("failed printing to stderr: {error}");
+        }
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = out.write_all(bytes) {
+        drop(out);
+        panic!("failed printing to stdout: {error}");
+    }
+    let _ = out.flush();
 }
 
 #[allow(clippy::too_many_arguments)]

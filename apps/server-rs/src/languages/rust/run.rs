@@ -421,6 +421,21 @@ fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
     })
 }
 
+/// Whether any file of the project defines a print macro of its own
+/// (`macro_rules! println`). Its textual scope reaches the modules declared
+/// after it, in other files: there the instrumenter, which sees one file,
+/// must keep every print as written (`--plain-prints`). Whitespace and
+/// comments may sit between the tokens; a match in a comment or string
+/// only costs the single-write marker.
+fn defines_print_macro(files: &[crate::protocol::ProjectFile]) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        let gap = r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*";
+        regex::Regex::new(&format!(r"\bmacro_rules{gap}!{gap}(?:r#)?e?print(?:ln)?\b")).expect("static regex")
+    });
+    files.iter().any(|file| file.path.ends_with(".rs") && re.is_match(&file.source))
+}
+
 #[cfg(test)]
 mod libtest_line_tests {
     #[test]
@@ -532,6 +547,7 @@ pub async fn run(
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(Language::Rust);
+    let plain_prints = defines_print_macro(&snapshot.files);
     let outcome = instrument_files(
         session,
         snapshot,
@@ -544,11 +560,14 @@ pub async fn run(
             command: instrumenter.to_string_lossy().into_owned(),
             command_prefix_args: Vec::new(),
             extra_args: &|path| {
+                let mut args = Vec::new();
                 if path == "main.rs" {
-                    vec!["--entry".to_string()]
-                } else {
-                    Vec::new()
+                    args.push("--entry".to_string());
                 }
+                if plain_prints {
+                    args.push("--plain-prints".to_string());
+                }
+                args
             },
             timeout_ms: 5000,
             worker: None,
@@ -935,5 +954,25 @@ not json
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "mismatched types");
         assert_eq!(diagnostics[0].line, 3);
+    }
+
+    #[test]
+    fn a_print_macro_defined_in_any_file_keeps_every_print_as_written() {
+        let file = |path: &str, source: &str| crate::protocol::ProjectFile {
+            path: path.to_string(),
+            uri: format!("file:///{path}"),
+            source: source.to_string(),
+        };
+        let plain = file("main.rs", "mod child;\nfn main() { println!(\"x\"); }\n");
+        assert!(!defines_print_macro(std::slice::from_ref(&plain)));
+        for definition in [
+            "macro_rules! println { ($($t:tt)*) => {} }",
+            "macro_rules!\n    eprint /* mine */ { () => {} }",
+            "macro_rules /* odd */ ! print { () => {} }",
+        ] {
+            let macros = file("macros.rs", definition);
+            assert!(defines_print_macro(&[plain.clone(), macros]), "{definition}");
+        }
+        assert!(!defines_print_macro(&[file("macros.rs", "macro_rules! printer { () => {} }")]));
     }
 }
