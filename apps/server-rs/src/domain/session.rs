@@ -608,6 +608,13 @@ impl SessionManager {
             None => self.root.join(&id),
         };
         let source_root = root.join("src");
+        // A scratch session's root does not exist yet, and everything below
+        // is checked against it: it is made first, under the sessions root.
+        if workspace_meta.is_none() {
+            beneath::create_dir_all(&self.root, &root)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         for dir in [
             &source_root,
             &root.join("generated"),
@@ -930,6 +937,26 @@ async fn write_input(root: &std::path::Path, text: &str) -> std::io::Result<()> 
         };
     }
     beneath::write(root, &path, text, None).await
+}
+
+#[cfg(test)]
+mod create_tests {
+    /// Every session starts here. A check against a root that did not
+    /// exist yet failed every scratch session, and only the browser tests
+    /// went through this path.
+    #[tokio::test]
+    async fn a_scratch_session_can_be_created_and_destroyed() {
+        let manager = super::SessionManager::new();
+        manager.initialize().await.expect("sessions root");
+        let created = manager
+            .create(crate::protocol::Language::Py, crate::protocol::WorkspaceScaffold::Minimal, None)
+            .await
+            .expect("a scratch session");
+        let root = manager.root.join(&created.session_id);
+        assert!(root.join("src").is_dir());
+        manager.destroy(&created.session_id).await;
+        assert!(!root.exists());
+    }
 }
 
 #[cfg(test)]
