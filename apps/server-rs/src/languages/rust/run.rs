@@ -590,6 +590,10 @@ pub async fn run(
     };
 
     emit(RunnerEvent::State(RunState::Instrumenting));
+    // Before either cargo build starts, the background test build included:
+    // one that raced the restore would fail offline and report no tests.
+    // A populated cache costs one stat here.
+    restore_cargo_cache(session, settings, &cancel).await;
     let test_catalog = discover_rust_tests(&snapshot.files);
     let mut test_build = (!test_catalog.is_empty()).then(|| start_test_build(session, settings, &cancel));
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
@@ -668,9 +672,6 @@ pub async fn run(
         }
         None => None,
     };
-    if direct.is_none() {
-        restore_cargo_cache(session, settings, &cancel).await;
-    }
     let compile = match direct {
         Some(compile) => compile,
         None => supervisor::run(
