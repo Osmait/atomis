@@ -177,9 +177,9 @@ test("C: log markers use the comma operator and track loops", () => {
 	const result = run(C_SAMPLE, "c");
 	assert.match(
 		result.generated,
-		/printf\("iter %d\\n", i\), __atomis_log_loop\(1, 1, 11, \d+, 10, \d+, "i", i\)/,
+		/__atomis_printf_held\("iter %d\\n", i\), __atomis_log_loop_held\(1, 1, 11, \d+, 10, \d+, "i", i\)/,
 	);
-	assert.match(result.generated, /, __atomis_log\(2, 1, 13, \d+\)/);
+	assert.match(result.generated, /, __atomis_log_held\(2, 1, 13, \d+\)/);
 });
 
 test("C++: recovery keeps unknown-type declarations probed", () => {
@@ -1014,5 +1014,135 @@ for (const lang of ["c", "cpp"]) {
 		const built = buildAndRun(t, { [file]: THREADED_PROBES[lang](2_000) }, lang, ["-fsanitize=thread", "-g"]);
 		assert.doesNotMatch(built.stdout, /ThreadSanitizer/);
 		assertInHitOrder(built.probes, 8 * 2_000);
+	});
+}
+
+test("C: a plain print is rewritten to hold its stream until its marker is out", (t) => {
+	const source = `#include <stdio.h>
+int main(void) {
+	int x = 1;printf("x %d (%s)\\n", x, ")");
+	puts("p");
+	fprintf(stderr, "e\\n");
+	fprintf(stdout, "o\\n");
+	for (int k = 0; k < 2; k++) {
+		printf("k %d\\n", k);
+	}
+	int n = printf("n\\n");
+	printf("a"), puts("b");
+	fprintf(fopen("/dev/null", "w"), "f\\n");
+	return n - 2;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const lines = built.results["main.c"].generated.split("\n");
+	assert.equal(lines[2], `\tint x = 1; ${lines[2].slice(12, lines[2].indexOf(");") + 2)}__atomis_printf_held("x %d (%s)\\n", x, ")"), __atomis_log_held(1, 1, 3, 12);`);
+	assert.equal(lines[3], `\t__atomis_puts_held("p"), __atomis_log_held(1, 1, 4, 2);`);
+	assert.equal(lines[4], `\t__atomis_fprintf_held(stderr, "e\\n"), __atomis_log_held(2, 1, 5, 2);`);
+	assert.equal(lines[5], `\t__atomis_fprintf_held(stdout, "o\\n"), __atomis_log_held(1, 1, 6, 2);`);
+	assert.equal(lines[7], `\t\t__atomis_printf_held("k %d\\n", k), __atomis_log_loop_held(1, 1, 8, 3, 7, 2, "k", k);`);
+	// Not one print call on its own: the marker after it, as before.
+	assert.match(lines[9], /^\tint n = printf\("n\\n"\); __atomis_probe\(/);
+	assert.equal(lines[10], `\tprintf("a"), puts("b"), __atomis_log(1, 1, 11, 2);`);
+	assert.equal(lines[11], `\tfprintf(fopen("/dev/null", "w"), "f\\n");`);
+	// What a single thread writes is what it wrote before.
+	assert.equal(
+		built.stdout,
+		`x 1 ())\n${marker("1:3:12")}p\n${marker("1:4:2")}o\n${marker("1:6:2")}` +
+			`k 0\n${marker("1:8:3:7:2:k:0")}k 1\n${marker("1:8:3:7:2:k:1")}n\nab\n${marker("1:11:2")}`,
+	);
+});
+
+test("C: a print the program defines or declares itself keeps the marker after it", () => {
+	const defined = run(`#include <stdio.h>
+#define puts(s) fputs(s, stdout)
+static int printf(const char *format, ...) { return fputs(format, stdout); }
+int main(void) {
+	printf("a\\n");
+	puts("b\\n");
+	fprintf(stdout, "c\\n");
+	return 0;
+}
+`, "c").generated;
+	assert.match(defined, /\n\tprintf\("a\\n"\), __atomis_log\(1, 1, 5, 2\);\n/);
+	assert.doesNotMatch(defined, /__atomis_puts_held/);
+	assert.match(defined, /\n\t__atomis_fprintf_held\(stdout, "c\\n"\), __atomis_log_held\(1, 1, 7, 2\);\n/);
+});
+
+test("C++: plain prints are held; std::printf and a lambda's print are marked once", (t) => {
+	const source = `#include <cstdio>
+int main() {
+	std::printf("s\\n");
+	printf("p %d\\n", 1);
+	auto f = []() { puts("l"); };
+	f();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const generated = built.results["main.cpp"].generated;
+	assert.match(generated, /\n\tstd::printf\("s\\n"\);\n/);
+	assert.match(generated, /\n\t__atomis_printf_held\("p %d\\n", 1\), __atomis_log_held\(1, 1, 4, 2\);\n/);
+	assert.match(generated, /\{ __atomis_puts_held\("l"\), __atomis_log_held\(1, 1, 5, 18\); \}/);
+	assert.equal(built.stdout, `s\np 1\n${marker("1:4:2")}l\n${marker("1:5:18")}`);
+});
+
+const THREADED_PRINTS = {
+	c: `#include <pthread.h>
+#include <stdio.h>
+static void *work(void *arg) {
+	for (int k = 0; k < 200; k++) {
+		printf("worker %ld step %d\\n", (long)arg, k);
+	}
+	return NULL;
+}
+int main(void) {
+	pthread_t threads[8];
+	for (long i = 0; i < 8; i++) pthread_create(&threads[i], NULL, work, (void *)i);
+	for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`,
+	cpp: `#include <cstdio>
+#include <thread>
+#include <vector>
+static void work(int id) {
+	for (int k = 0; k < 200; k++) {
+		printf("worker %d step %d\\n", id, k);
+	}
+}
+int main() {
+	std::vector<std::thread> threads;
+	for (int i = 0; i < 8; i++) threads.emplace_back(work, i);
+	for (auto &thread : threads) thread.join();
+	return 0;
+}
+`,
+};
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	// Eight threads printing at once: the line and its marker used to be two
+	// writes, and another thread's line could land between them, so the
+	// editor put each line on the wrong step (or the wrong statement).
+	test(`${label}: threads printing at once keep each line with its own marker`, (t) => {
+		const line = lang === "c" ? 5 : 6;
+		const frame = new RegExp(
+			`^worker \\d+ step (\\d+)\\n\\u001EATOMIS_LOG:1:${line}:3:${line - 1}:2:k:(\\d+)$`,
+		);
+		for (let run = 0; run < 3; run++) {
+			const built = buildAndRun(t, { [file]: THREADED_PRINTS[lang] }, lang, ["-pthread"]);
+			if (!built) return;
+			const frames = built.stdout.split("\u001F");
+			assert.equal(frames.pop(), "");
+			assert.equal(frames.length, 8 * 200);
+			for (const text of frames) {
+				const match = frame.exec(text);
+				assert.ok(match, `a line and its marker came apart: ${JSON.stringify(text.slice(0, 200))}`);
+				assert.equal(match[1], match[2], `a line carries another step's marker: ${JSON.stringify(text)}`);
+			}
+		}
 	});
 }

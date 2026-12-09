@@ -49,9 +49,9 @@ class InstrumentTests(unittest.TestCase):
         result = instrument(SAMPLE, "file:///main.py", True, [], 7)
         generated = result["generated"]
         self.assertIn(
-            '; _atomis_log_loop(1, 7, 11, 5, 10, 1, "i", i)', generated
+            '_atomis_print_loop(print, 1, 7, 11, 5, 10, 1, "i", i)("iter", i)', generated
         )
-        self.assertIn("; _atomis_log(1, 7, 14, 1)", generated)
+        self.assertIn('_atomis_print(print, 1, 7, 14, 1)("total:", total)', generated)
 
     def test_manual_mode_inserts_only_selected(self):
         everything = instrument(SAMPLE, "file:///main.py", True, [], 1)
@@ -103,6 +103,8 @@ class InstrumentTests(unittest.TestCase):
             "_atomis_probe": lambda *args: seen.append(args[3]),
             "_atomis_log": lambda *args: None,
             "_atomis_log_loop": lambda *args: None,
+            "_atomis_print": lambda printer, *args: printer,
+            "_atomis_print_loop": lambda printer, *args: printer,
         }
         import io
         from contextlib import redirect_stdout
@@ -121,6 +123,8 @@ class InstrumentTests(unittest.TestCase):
             "_atomis_probe": lambda *args: None,
             "_atomis_log": lambda *args: markers.append(args[0]),
             "_atomis_log_loop": lambda *args: markers.append(args[0]),
+            "_atomis_print": lambda printer, *args: markers.append(args[0]) or printer,
+            "_atomis_print_loop": lambda printer, *args: markers.append(args[0]) or printer,
         }
         import io
         from contextlib import redirect_stderr, redirect_stdout
@@ -155,7 +159,7 @@ class InstrumentTests(unittest.TestCase):
             "print('mine', file=buf)\n"
         )
         self.assertEqual(markers, [1, 2])
-        self.assertNotIn("_atomis_log(1, 1, 5", generated)
+        self.assertIn("print('mine', file=buf)\n", generated)
 
     def test_a_print_to_file_none_is_a_stdout_print(self):
         # `file=None` is print's default, not a file of the program's: it
@@ -166,8 +170,8 @@ class InstrumentTests(unittest.TestCase):
             "    print(i, file=None)\n"
         )
         self.assertEqual(markers, [1, 1, 1])
-        self.assertIn("_atomis_log(1, 1, 1, 1)", generated)
-        self.assertIn('_atomis_log_loop(1, 1, 3, 5, 2, 1, "i", i)', generated)
+        self.assertIn("_atomis_print(print, 1, 1, 1, 1)('value', file=None)", generated)
+        self.assertIn('_atomis_print_loop(print, 1, 1, 3, 5, 2, 1, "i", i)(i, file=None)', generated)
 
     def test_a_while_condition_names_its_leftmost_plain_name(self):
         generated, _, _ = self._run(
@@ -421,8 +425,16 @@ def _run_instrumented(source):
                 preexec_fn=lambda: os.dup2(write_end, 3),
             )
             os.close(write_end)
-            records = probes.read()
-        stdout, stderr = process.communicate()
+            # Read on the side: a program that fills its stdout pipe first
+            # would wait for this one forever.
+            import threading
+
+            chunks = []
+            reader = threading.Thread(target=lambda: chunks.append(probes.read()))
+            reader.start()
+            stdout, stderr = process.communicate()
+            reader.join()
+            records = chunks[0]
         if process.returncode != 0:
             raise AssertionError(stderr.decode())
     return stdout.decode(), [json.loads(line) for line in records.splitlines()]
@@ -556,6 +568,60 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(hits, sorted(set(hits)))
         last = [r for r in records if r["name"] == "v"][-1]
         self.assertEqual((last["preview"], last["hits"]), ("Slow(100)", 100))
+
+    def test_threads_printing_at_once_keep_their_own_markers(self):
+        stdout, _ = _run_instrumented(
+            "import sys, threading\n"
+            "sys.setswitchinterval(1e-6)\n"
+            "def work(n):\n"
+            "    for k in range(300):\n"
+            "        print('worker', n, 'step', k)\n"
+            "threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]\n"
+            "for thread in threads:\n"
+            "    thread.start()\n"
+            "for thread in threads:\n"
+            "    thread.join()\n"
+        )
+        import re
+
+        frames = stdout[:-1].split("\x1f") if stdout.endswith("\x1f") else [stdout]
+        self.assertEqual(len(frames), 8 * 300)
+        frame = re.compile(r"worker \d+ step (\d+)\n\x1eATOMIS_LOG:0:5:9:4:5:k:(\d+)")
+        for text in frames:
+            match = frame.fullmatch(text)
+            # Text and marker written apart, another thread's line (or part
+            # of it: print writes each argument apart) came between them.
+            self.assertTrue(match and match[1] == match[2], repr(text))
+
+    def test_a_print_is_written_as_it_was(self):
+        stdout, _ = _run_instrumented(
+            "import builtins, sys\n"
+            "print('a', 1, sep='-', end='!', flush=True)\n"
+            "print('err', file=sys.stderr)\n"
+            "def shout(*args, **kwargs):\n"
+            "    sys.stdout.write('LOUD ')\n"
+            "def program(print):\n"
+            "    print('own')\n"
+            "program(shout)\n"
+            "saved = builtins.print\n"
+            "builtins.print = shout\n"
+            "print('patched')\n"
+            "builtins.print = saved\n"
+            "import io, contextlib\n"
+            "with contextlib.redirect_stdout(io.StringIO()) as captured:\n"
+            "    print('captured')\n"
+            "print(captured.getvalue(), end='')\n"
+        )
+        # The builtin's own text with its marker; the program's print called
+        # as written, its marker after it; a redirected stdout gets the text
+        # alone, as before.
+        self.assertEqual(
+            stdout,
+            "a-1!\x1eATOMIS_LOG:0:2:1\x1f"
+            "LOUD \x1eATOMIS_LOG:0:7:5\x1f"
+            "LOUD \x1eATOMIS_LOG:0:11:1\x1f"
+            "captured\n\x1eATOMIS_LOG:0:16:1\x1f",
+        )
 
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(

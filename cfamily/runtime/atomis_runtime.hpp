@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -458,4 +459,66 @@ void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
 	std::fprintf(__atomis::marker_stream(fd),
 	             "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id, line,
 	             col, loop_line, loop_col, variable, preview.c_str());
+}
+
+// Prints a thread may share with others. An instrumented statement that is
+// exactly `printf(…)`, `puts(…)` or `fprintf(stdout|stderr, …)` becomes
+// `__atomis_printf_held(…), __atomis_log_held(…)`: the print takes the
+// stream's lock and returns still holding it, and the marker is written
+// under the same lock before it is released, so another thread's line can
+// never land between a line and its marker. The FILE lock is recursive, so
+// the print itself and the marker take it again freely. Arguments are all
+// evaluated before the call; only the loop variable a loop marker reads (and
+// previews) runs between the two, as it did before.
+//
+// `std::cout << …` keeps the plain marker: the stream writes each `<<` on
+// its own, so its lines interleave between threads with or without one.
+__attribute__((format(printf, 1, 2))) inline int
+__atomis_printf_held(const char *format, ...) {
+	flockfile(stdout);
+	va_list args;
+	va_start(args, format);
+	const int written = std::vprintf(format, args);
+	va_end(args);
+	return written;
+}
+
+inline int __atomis_puts_held(const char *text) {
+	flockfile(stdout);
+	return std::puts(text);
+}
+
+__attribute__((format(printf, 2, 3))) inline int
+__atomis_fprintf_held(std::FILE *stream, const char *format, ...) {
+	flockfile(stream);
+	va_list args;
+	va_start(args, format);
+	const int written = std::vfprintf(stream, format, args);
+	va_end(args);
+	return written;
+}
+
+namespace __atomis {
+
+// Releases the lock a held print took, even when the loop variable's
+// preview throws: a stream left locked would stop every other thread.
+struct HeldStream {
+	int fd;
+	~HeldStream() { funlockfile(fd == 1 ? stdout : stderr); }
+};
+
+} // namespace __atomis
+
+inline void __atomis_log_held(int fd, int file_id, int line, int col) {
+	const __atomis::HeldStream held{fd};
+	__atomis_log(fd, file_id, line, col);
+}
+
+template <class T>
+void __atomis_log_loop_held(int fd, int file_id, int line, int col,
+                             int loop_line, int loop_col,
+                             const char *variable, const T &value) {
+	const __atomis::HeldStream held{fd};
+	__atomis_log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
+	                  value);
 }

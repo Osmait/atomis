@@ -83,7 +83,9 @@ export function instrument(source, options) {
 		source.includes(' __atomis_probe_array("') ||
 		source.includes(' __atomis_probe_chars("') ||
 		source.includes(", __atomis_log(") ||
-		source.includes(", __atomis_log_loop(")
+		source.includes(", __atomis_log_loop(") ||
+		source.includes(", __atomis_log_held(") ||
+		source.includes(", __atomis_log_loop_held(")
 	)
 		return { generated: source, probes: [] };
 	// Clang's offsets are BYTES of the file; JavaScript strings index UTF-16
@@ -129,11 +131,19 @@ export function instrument(source, options) {
 		rmSync(stubDir, { recursive: true, force: true });
 	}
 
+	// Names the program gives its own meaning to: a print rewritten to the
+	// runtime's must be the library's. System headers are empty stubs here,
+	// so every declaration clang reports came from the program.
+	const programNames = programDeclaredNames(dump);
+	for (const match of source.matchAll(/^[ \t]*#[ \t]*define[ \t]+(\w+)/gm))
+		programNames.add(match[1]);
+
 	const probes = [];
 	const insertions = [];
 	const loops = [];
 	const loopRanges = [];
 	const markedLines = new Set();
+	const markedStatements = new Set();
 	const skipDeclStmts = new Set();
 	const state = { file: "", line: 0 };
 	// Inside a constexpr/consteval function (or a lambda declared so): the
@@ -389,14 +399,29 @@ export function instrument(source, options) {
 			if (/\bcerr\b/.test(text) || /fprintf\s*\(\s*stderr/.test(text))
 				fd = 2;
 			else if (/\bcout\b|\bprintf\s*\(|\bputs\s*\(/.test(text)) fd = 1;
-			if (fd) {
+			const held = heldPrint(text, programNames);
+			if (held) fd = held.fd;
+			// clang dumps a lambda's body twice (under the LambdaExpr and
+			// under its closure class): one marker per statement, and a held
+			// print's lock released once.
+			if (fd && !markedStatements.has(range.begin)) {
+				markedStatements.add(range.begin);
 				markedLines.add(range.beginLine);
 				const enclosing = loops.at(-1);
+				const suffix = held ? "_held" : "";
 				const marker =
 					enclosing?.variable
-						? `, __atomis_log_loop(${fd}, ${fileId}, ${range.beginLine}, ${range.beginCol}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
-						: `, __atomis_log(${fd}, ${fileId}, ${range.beginLine}, ${range.beginCol})`;
+						? `, __atomis_log_loop${suffix}(${fd}, ${fileId}, ${range.beginLine}, ${range.beginCol}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
+						: `, __atomis_log${suffix}(${fd}, ${fileId}, ${range.beginLine}, ${range.beginCol})`;
 				insertions.push({ offset: range.end, text: marker });
+				if (held) {
+					// `printf` → `__atomis_printf_held`, as two insertions
+					// around the name. The prefix goes in first, so anything
+					// else at the same offset (a probe closing the statement
+					// before) still lands ahead of it.
+					insertions.push({ offset: range.begin, text: "__atomis_", first: true });
+					insertions.push({ offset: range.begin + held.name.length, text: "_held" });
+				}
 			}
 		}
 
@@ -441,7 +466,13 @@ export function instrument(source, options) {
 		}
 	}
 
-	insertions.sort((left, right) => right.offset - left.offset);
+	// From the end back; at one offset the later text is spliced first and
+	// ends up after the rest, except a `first` one, which stays last.
+	insertions.sort(
+		(left, right) =>
+			right.offset - left.offset ||
+			Number(right.first ?? false) - Number(left.first ?? false),
+	);
 	let generatedBytes = sourceBytes;
 	for (const item of insertions)
 		if (item.offset <= generatedBytes.length)
@@ -455,6 +486,85 @@ export function instrument(source, options) {
 	if (newlines(source) !== newlines(generated))
 		return { generated: source, probes: [] };
 	return { generated, probes };
+}
+
+/** Every name the program declares (functions, variables, parameters,
+ * members), as clang reports them. */
+function programDeclaredNames(dump) {
+	const names = new Set();
+	const stack = [dump];
+	while (stack.length > 0) {
+		const node = stack.pop();
+		if (!node || typeof node !== "object") continue;
+		if (
+			typeof node.kind === "string" &&
+			node.kind.endsWith("Decl") &&
+			!node.isImplicit &&
+			typeof node.name === "string"
+		)
+			names.add(node.name);
+		for (const child of node.inner ?? []) stack.push(child);
+	}
+	return names;
+}
+
+const HELD_STREAMS = { stdout: 1, stderr: 2 };
+
+/** A statement that is exactly one library print call the runtime can make
+ * atomic with its marker: `printf(…)`, `puts(…)` or `fprintf(stdout|stderr,
+ * …)`, the call closing at the statement's end. Returns its name and fd, or
+ * undefined for anything else (`std::printf`, `x = printf(…)`, two prints
+ * joined by a comma, a name the program declares or `#define`s), which keeps
+ * the plain marker after it. */
+export function heldPrint(text, programNames = new Set()) {
+	const match = /^(printf|puts|fprintf)\s*\(/.exec(text);
+	if (!match || programNames.has(match[1])) return undefined;
+	const open = match[0].length - 1;
+	if (closingParen(text, open) !== text.length - 1) return undefined;
+	if (match[1] !== "fprintf") return { name: match[1], fd: 1 };
+	const stream = /^\(\s*(stdout|stderr)\s*,/.exec(text.slice(open));
+	if (!stream || programNames.has(stream[1])) return undefined;
+	return { name: match[1], fd: HELD_STREAMS[stream[1]] };
+}
+
+/** The index of the parenthesis closing the one at `open`, skipping string
+ * and character literals (raw strings too) and comments; -1 if none. */
+function closingParen(text, open) {
+	let depth = 0;
+	for (let index = open; index < text.length; index++) {
+		const char = text[index];
+		if (char === "(") depth += 1;
+		else if (char === ")") {
+			depth -= 1;
+			if (depth === 0) return index;
+		} else if (text.startsWith("//", index)) {
+			const end = text.indexOf("\n", index);
+			if (end < 0) return -1;
+			index = end;
+		} else if (text.startsWith("/*", index)) {
+			const end = text.indexOf("*/", index + 2);
+			if (end < 0) return -1;
+			index = end + 1;
+		} else if (char === '"' || char === "'") {
+			const raw =
+				char === '"' && text[index - 1] === "R"
+					? /^"([^ ()\\\t\v\f\n]{0,16})\(/.exec(text.slice(index))
+					: null;
+			if (raw) {
+				const end = text.indexOf(`)${raw[1]}"`, index + raw[0].length);
+				if (end < 0) return -1;
+				index = end + raw[1].length + 1;
+				continue;
+			}
+			index += 1;
+			while (index < text.length && text[index] !== char) {
+				if (text[index] === "\\") index += 1;
+				index += 1;
+			}
+			if (index >= text.length) return -1;
+		}
+	}
+	return -1;
 }
 
 // Which lines BEGIN inside a raw string, a regular string that a line

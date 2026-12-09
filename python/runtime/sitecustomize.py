@@ -8,6 +8,7 @@ log markers ride the same stream objects `print` uses so ordering is exact.
 
 import atexit
 import builtins
+import io
 import json
 import os
 import reprlib
@@ -196,11 +197,12 @@ atexit.register(_flush, True)
 
 
 def _after_fork_in_child():
-    global _send_lock
+    global _send_lock, _print_lock
     # A forked child must not send its parent's waiting values as its own,
-    # and another thread of the parent may have held the lock at the fork.
+    # and another thread of the parent may have held a lock at the fork.
     _pending.clear()
     _send_lock = _thread.RLock()
+    _print_lock = _thread.RLock()
 
 
 os.register_at_fork(after_in_child=_after_fork_in_child)
@@ -215,22 +217,20 @@ def _stream(fd):
     return sys.stderr if sys.stderr is sys.__stderr__ else None
 
 
-def _log(fd, file_id, line, column):
-    stream = _stream(fd)
-    if stream is None:
-        return
-    try:
-        stream.write(
-            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}"
-        )
-    except Exception:  # noqa: BLE001
-        pass
+# Held while a marker, or a print's text with its marker, is written: one
+# thread's text and marker are never split by another's. Reentrant: a
+# signal handler that prints runs on the thread holding it.
+_print_lock = _thread.RLock()
+# The builtin as it was at startup. A print that is not it (the program's
+# own, or a replacement: mock.patch, a logging shim) is called as written.
+_builtin_print = builtins.print
 
 
-def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
-    stream = _stream(fd)
-    if stream is None:
-        return
+def _marker(file_id, line, column):
+    return f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}"
+
+
+def _loop_marker(file_id, line, column, loop_line, loop_column, variable, value):
     preview = _preview_of(value)
     preview, _ = _truncate(preview)
     # The marker travels in-band on stdout: a preview carrying the marker's
@@ -241,15 +241,77 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
         .replace(_MARKER_END, "?")
         .replace("\n", "\\n")
     )
+    return (
+        f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
+        f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
+    )
+
+
+def _write_marker(fd, marker):
+    stream = _stream(fd)
+    if stream is None:
+        return
     try:
-        stream.write(
-            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
-            f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
-        )
+        with _print_lock:
+            stream.write(marker)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _log(fd, file_id, line, column):
+    _write_marker(fd, _marker(file_id, line, column))
+
+
+def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    if _stream(fd) is not None:
+        _write_marker(fd, _loop_marker(file_id, line, column, loop_line, loop_column, variable, value))
+
+
+def _marked(printer, fd, marker):
+    """The print the instrumented call makes. The builtin print, to the
+    stream the marker belongs on: its text is formatted first, by the
+    builtin itself, then written with the marker in ONE write under the
+    lock (print writes each argument, separator and ending apart). Any
+    other: called as written, the marker after it, as before. `marker()`
+    makes the marker once the text is formatted: a loop value's __repr__
+    runs after the arguments' __str__, as it did."""
+
+    def marked(*args, **kwargs):
+        stream = _stream(fd)
+        target = kwargs.get("file")
+        if target is None:
+            target = sys.stdout
+        if printer is not _builtin_print or stream is None or target is not stream:
+            result = printer(*args, **kwargs)
+            if _stream(fd) is not None:
+                _write_marker(fd, marker())
+            return result
+        text = io.StringIO()
+        _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
+        written = text.getvalue() + marker()
+        with _print_lock:
+            stream.write(written)
+            if kwargs.get("flush"):
+                stream.flush()
+        return None
+
+    return marked
+
+
+def _print(printer, fd, file_id, line, column):
+    return _marked(printer, fd, lambda: _marker(file_id, line, column))
+
+
+def _print_loop(printer, fd, file_id, line, column, loop_line, loop_column, variable, value):
+    return _marked(
+        printer,
+        fd,
+        lambda: _loop_marker(file_id, line, column, loop_line, loop_column, variable, value),
+    )
 
 
 builtins._atomis_probe = _probe
 builtins._atomis_log = _log
 builtins._atomis_log_loop = _log_loop
+builtins._atomis_print = _print
+builtins._atomis_print_loop = _print_loop

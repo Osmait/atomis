@@ -6,6 +6,7 @@
 #ifndef ATOMIS_RUNTIME_H
 #define ATOMIS_RUNTIME_H
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -503,5 +504,77 @@ static void __atomis_log_loop_any(int fd, int file_id, int line, int col,
 		unsigned int: __atomis_log_loop_long, \
 		unsigned long: __atomis_log_loop_long, \
 		default: __atomis_log_loop_any)(fd, file_id, line, col, lline, lcol, var, (v))
+
+/* Prints a thread may share with others. An instrumented statement that is
+ * exactly `printf(…)`, `puts(…)` or `fprintf(stdout|stderr, …)` becomes
+ * `__atomis_printf_held(…), __atomis_log_held(…)`: the print takes the
+ * stream's lock and returns still holding it, and the marker is written
+ * under the same lock before it is released, so another thread's line can
+ * never land between a line and its marker. The FILE lock is recursive, so
+ * the print itself and the marker take it again freely. Arguments are all
+ * evaluated before the call; only the loop variable a loop marker reads
+ * runs between the two, as it did before. Declared by hand: strict ISO C
+ * (`-std=c17`) leaves them out of <stdio.h>. */
+extern void flockfile(FILE *);
+extern void funlockfile(FILE *);
+
+__attribute__((format(printf, 1, 2)))
+static int __atomis_printf_held(const char *format, ...) {
+	flockfile(stdout);
+	va_list args;
+	va_start(args, format);
+	int written = vprintf(format, args);
+	va_end(args);
+	return written;
+}
+
+static int __atomis_puts_held(const char *text) {
+	flockfile(stdout);
+	return puts(text);
+}
+
+__attribute__((format(printf, 2, 3)))
+static int __atomis_fprintf_held(FILE *stream, const char *format, ...) {
+	flockfile(stream);
+	va_list args;
+	va_start(args, format);
+	int written = vfprintf(stream, format, args);
+	va_end(args);
+	return written;
+}
+
+static void __atomis_log_held(int fd, int file_id, int line, int col) {
+	__atomis_log(fd, file_id, line, col);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+static void __atomis_log_loop_long_held(int fd, int file_id, int line,
+                                        int col, int loop_line, int loop_col,
+                                        const char *variable, long value) {
+	__atomis_log_loop_long(fd, file_id, line, col, loop_line, loop_col,
+	                       variable, value);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+static void __atomis_log_loop_any_held(int fd, int file_id, int line, int col,
+                                       int loop_line, int loop_col,
+                                       const char *variable, ...) {
+	__atomis_log_loop_any(fd, file_id, line, col, loop_line, loop_col,
+	                      variable);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+#define __atomis_log_loop_held(fd, file_id, line, col, lline, lcol, var, v) \
+	_Generic((v), \
+		_Bool: __atomis_log_loop_long_held, char: __atomis_log_loop_long_held, \
+		short: __atomis_log_loop_long_held, int: __atomis_log_loop_long_held, \
+		long: __atomis_log_loop_long_held, \
+		long long: __atomis_log_loop_long_held, \
+		unsigned char: __atomis_log_loop_long_held, \
+		unsigned short: __atomis_log_loop_long_held, \
+		unsigned int: __atomis_log_loop_long_held, \
+		unsigned long: __atomis_log_loop_long_held, \
+		default: __atomis_log_loop_any_held)(fd, file_id, line, col, lline, \
+			lcol, var, (v))
 
 #endif /* ATOMIS_RUNTIME_H */

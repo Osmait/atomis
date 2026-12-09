@@ -51,6 +51,8 @@ type Output struct {
 type insertion struct {
 	offset int
 	text   string
+	// Bytes of the source the text replaces at offset (usually none).
+	remove int
 }
 
 type loopMeta struct {
@@ -87,6 +89,7 @@ var logTargets = map[string]int{
 }
 
 type collector struct {
+	source      string
 	fset        *token.FileSet
 	uri         string
 	fileID      int
@@ -99,6 +102,9 @@ type collector struct {
 	// Names the file's imports bind: `time` in `time.Since(t) < d` is a
 	// package, not a value to show.
 	packages map[string]bool
+	// `fmt` and `log` where the file imports the standard ones under
+	// their own names.
+	standard map[string]bool
 }
 
 func (c *collector) active(id string) bool {
@@ -190,9 +196,15 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 			return
 		}
 		position := c.fset.Position(node.Pos())
-		end := c.fset.Position(node.End()).Offset
+		var loop *loopMeta
 		if len(c.loops) > 0 && c.loops[len(c.loops)-1].variable != "" {
-			loop := c.loops[len(c.loops)-1]
+			loop = &c.loops[len(c.loops)-1]
+		}
+		if c.markedPrint(call, selector, pkg, fd, position, loop) {
+			return
+		}
+		end := c.fset.Position(node.End()).Offset
+		if loop != nil {
 			c.insertions = append(c.insertions, insertion{
 				offset: end,
 				text: fmt.Sprintf(
@@ -211,6 +223,70 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 			),
 		})
 	}
+}
+
+// markedPrint rewrites a standard print so the runtime writes its text
+// and its source marker in ONE write, under the runtime's lock: with the
+// marker written after the call, goroutines printing at once interleaved
+// texts and markers, and a line took another's location and loop value.
+// The arguments are formatted first, exactly as the call would, and the
+// call is left as it is wherever it may not be the standard one:
+//
+//	fmt.Println(a, b)  →  __atomis_print(1, F, L, C, fmt.Sprintln(a, b))
+//	log.Printf(f, a)   →  __atomis_logline(F, L, C, __atomis_sprintf(f, a), log.Default())
+//
+// `fmt.Sprintln` keeps the file's `fmt` import in use and takes whatever
+// the call took (`f()` with several results, `xs...`). The logger is
+// passed last, so the runtime looks at where it writes only after the
+// arguments ran (one may redirect it). The loop forms carry the loop
+// variable last, read after the arguments, as the marker after the call
+// read it.
+func (c *collector) markedPrint(call *ast.CallExpr, selector *ast.SelectorExpr, pkg *ast.Ident, fd int, position token.Position, loop *loopMeta) bool {
+	// The standard package: imported under its own name, and not a
+	// parameter or a local of that name (those resolve to an object).
+	if pkg.Obj != nil || !c.standard[pkg.Name] {
+		return false
+	}
+	name := selector.Sel.Name
+	where := fmt.Sprintf("%d, %d, %d", c.fileID, position.Line, position.Column)
+	loopArgs, loopValue := "", ""
+	if loop != nil {
+		loopArgs = fmt.Sprintf(", %d, %d, %q", loop.line, loop.column, loop.variable)
+		loopValue = ", " + loop.variable
+	}
+	suffix := "_loop"
+	if loop == nil {
+		suffix = ""
+	}
+	closing := c.fset.Position(call.Rparen).Offset + 1
+	if pkg.Name == "fmt" {
+		c.insertions = append(c.insertions,
+			insertion{
+				offset: c.fset.Position(call.Fun.Pos()).Offset,
+				text:   fmt.Sprintf("__atomis_print%s(%d, %s%s, ", suffix, fd, where, loopArgs),
+			},
+			// Print → Sprint.
+			insertion{offset: c.fset.Position(selector.Sel.Pos()).Offset, remove: 1, text: "Sp"},
+			insertion{offset: closing, text: loopValue + ")"},
+		)
+		return true
+	}
+	// `log.Println` gives way to the runtime's formatter, so its span is
+	// replaced: never across a line break, which would join two lines.
+	from := c.fset.Position(call.Fun.Pos()).Offset
+	to := c.fset.Position(call.Fun.End()).Offset
+	if strings.Contains(c.source[from:to], "\n") {
+		return false
+	}
+	c.insertions = append(c.insertions,
+		insertion{
+			offset: from,
+			remove: to - from,
+			text:   fmt.Sprintf("__atomis_logline%s(%s%s, __atomis_s%s", suffix, where, loopArgs, strings.ToLower(name[:1])+name[1:]),
+		},
+		insertion{offset: closing, text: loopValue + ", log.Default())"},
+	)
+	return true
 }
 
 // Go's predeclared names: none of them is a variable to show. `len` in
@@ -236,6 +312,18 @@ func initNames(init ast.Stmt) map[string]bool {
 			if ident, ok := lhs.(*ast.Ident); ok {
 				names[ident.Name] = true
 			}
+		}
+	}
+	return names
+}
+
+// The print packages the file imports under their own name.
+func standardPrintImports(file *ast.File) map[string]bool {
+	names := map[string]bool{}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, "`\"")
+		if (path == "fmt" || path == "log") && (spec.Name == nil || spec.Name.Name == path) {
+			names[path] = true
 		}
 	}
 	return names
@@ -370,13 +458,18 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	// other instrumenters match them. Any mention used to do — a comment
 	// naming `__atomis_log` turned the whole file's instrumentation off.
 	// The flush is generated right after main's opening brace.
-	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();"} {
+	for _, form := range []string{
+		"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();",
+		"__atomis_print(1, ", "__atomis_print_loop(1, ", "__atomis_logline(", "__atomis_logline_loop(",
+	} {
 		if strings.Contains(source, form) {
 			return Output{Generated: source, HasGenerated: true}
 		}
 	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "input.go", source, parser.SkipObjectResolution)
+	// With objects resolved: a `fmt` that is a parameter or a local has an
+	// Obj, the imported package none (see markedPrint).
+	file, err := parser.ParseFile(fset, "input.go", source, 0)
 	if err != nil {
 		var diagnostics []ParseDiagnostic
 		if list, ok := err.(scanner.ErrorList); ok {
@@ -399,6 +492,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		manual[id] = true
 	}
 	c := &collector{
+		source:      source,
 		fset:        fset,
 		uri:         uri,
 		fileID:      fileID,
@@ -406,6 +500,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		manualIDs:   manual,
 		initStmts:   map[ast.Stmt]bool{},
 		packages:    importedNames(file),
+		standard:    standardPrintImports(file),
 	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -422,13 +517,21 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 			})
 		}
 	}
-	sort.Slice(c.insertions, func(a, b int) bool {
-		return c.insertions[a].offset > c.insertions[b].offset
+	// Back to front, so an edit never moves the offsets of the ones left.
+	// At one offset, a replacement goes first, then the insertions in the
+	// order they were made: each lands before the text already there
+	// (main's flush before a print rewritten right after its brace).
+	sort.SliceStable(c.insertions, func(a, b int) bool {
+		left, right := c.insertions[a], c.insertions[b]
+		if left.offset != right.offset {
+			return left.offset > right.offset
+		}
+		return left.remove > right.remove
 	})
 	generated := source
 	for _, item := range c.insertions {
-		if item.offset <= len(generated) {
-			generated = generated[:item.offset] + item.text + generated[item.offset:]
+		if item.offset+item.remove <= len(generated) {
+			generated = generated[:item.offset] + item.text + generated[item.offset+item.remove:]
 		}
 	}
 	if strings.Count(source, "\n") != strings.Count(generated, "\n") {

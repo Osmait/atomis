@@ -12,8 +12,9 @@ import (
 	"sync/atomic"
 
 	// Named so they cannot collide: this file shares package main with the
-	// program, and a program's own top-level `time` or `strconv` would
-	// clash with a plain import of the same name.
+	// program, and a program's own top-level `time`, `strconv` or `log`
+	// would clash with a plain import of the same name.
+	__atomisLog "log"
 	__atomisStrconv "strconv"
 	__atomisTime "time"
 )
@@ -596,22 +597,104 @@ func __atomisMarkerTarget(fd int) *os.File {
 }
 
 func __atomis_log(fd int, fileID int, line int, column int) {
-	marker := fmt.Sprintf("\x1eATOMIS_LOG:%d:%d:%d\x1f", fileID, line, column)
+	marker := __atomisMarker(fileID, line, column)
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
 	_, _ = __atomisMarkerTarget(fd).WriteString(marker)
 }
 
-func __atomis_log_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) {
+func __atomisMarker(fileID int, line int, column int) string {
+	return fmt.Sprintf("\x1eATOMIS_LOG:%d:%d:%d\x1f", fileID, line, column)
+}
+
+func __atomisLoopMarker(fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) string {
 	preview, _ := __atomisTruncate(__atomisPreview(value))
 	// The marker travels in-band: its own delimiters (or a newline) inside
 	// the preview would cut the frame short.
 	preview = strings.NewReplacer("\x1e", "?", "\x1f", "?", "\n", "\\n").Replace(preview)
-	marker := fmt.Sprintf(
+	return fmt.Sprintf(
 		"\x1eATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f",
 		fileID, line, column, loopLine, loopColumn, variable, preview,
 	)
+}
+
+// __atomis_log and __atomis_log_loop write a marker on its own, after a
+// print the instrumenter could not rewrite (see markedPrint there).
+func __atomis_log_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) {
+	marker := __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value)
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
 	_, _ = __atomisMarkerTarget(fd).WriteString(marker)
+}
+
+// __atomis_print is `fmt.Print*` with its text formatted by the call's own
+// `fmt.Sprint*`: the text and its marker go out in ONE write, under the
+// lock. Written apart (the print, then the marker), goroutines printing
+// at once interleaved them, and lines took each other's locations.
+func __atomis_print(fd int, fileID int, line int, column int, text string) {
+	__atomisWriteMarked(fd, text, __atomisMarker(fileID, line, column))
+}
+
+func __atomis_print_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, text string, value any) {
+	__atomisWriteMarked(fd, text, __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value))
+}
+
+func __atomisWriteMarked(fd int, text string, marker string) {
+	// Where the print writes: os.Stdout as it is now, as fmt reads it.
+	target := os.Stdout
+	if fd == 2 {
+		target = os.Stderr
+	}
+	stream := __atomisMarkerTarget(fd)
+	if target != stream {
+		// os.Stdout swapped by the program: the text goes where it sent
+		// it, the marker to the stream, as before.
+		_, _ = target.WriteString(text)
+		__atomisLock.Lock()
+		defer __atomisLock.Unlock()
+		_, _ = stream.WriteString(marker)
+		return
+	}
+	__atomisLock.Lock()
+	defer __atomisLock.Unlock()
+	_, _ = stream.WriteString(text + marker)
+}
+
+// What `log.Print*` formats its arguments with; a file that logs need not
+// import fmt.
+func __atomis_sprint(a ...any) string                 { return fmt.Sprint(a...) }
+func __atomis_sprintln(a ...any) string               { return fmt.Sprintln(a...) }
+func __atomis_sprintf(format string, a ...any) string { return fmt.Sprintf(format, a...) }
+
+// __atomis_logline is `log.Print*`: the standard logger's line (its
+// prefix, flags, time and caller, by a logger made like it) and the marker
+// in ONE write to stderr. A logger the program redirected
+// (`log.SetOutput(&buffer)`) writes the line itself, under its own lock,
+// and the marker follows on stderr as before: the program's writer sees
+// exactly what it did, serialized as it was.
+func __atomis_logline(fileID int, line int, column int, text string, std *__atomisLog.Logger) {
+	__atomisWriteLogged(text, __atomisMarker(fileID, line, column), std)
+}
+
+func __atomis_logline_loop(fileID int, line int, column int, loopLine int, loopColumn int, variable string, text string, value any, std *__atomisLog.Logger) {
+	__atomisWriteLogged(text, __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value), std)
+}
+
+// The program's caller, for Lshortfile: above this function and the
+// __atomis_logline that called it.
+const __atomisLogCallDepth = 3
+
+func __atomisWriteLogged(text string, marker string, std *__atomisLog.Logger) {
+	if out, ok := std.Writer().(*os.File); !ok || out != __atomisFd2 {
+		_ = std.Output(__atomisLogCallDepth, text)
+		__atomisLock.Lock()
+		defer __atomisLock.Unlock()
+		_, _ = __atomisFd2.WriteString(marker)
+		return
+	}
+	var formatted strings.Builder
+	_ = __atomisLog.New(&formatted, std.Prefix(), std.Flags()).Output(__atomisLogCallDepth, text)
+	__atomisLock.Lock()
+	defer __atomisLock.Unlock()
+	_, _ = __atomisFd2.WriteString(formatted.String() + marker)
 }
