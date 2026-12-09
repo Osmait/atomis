@@ -63,6 +63,7 @@ describe("preferences shared across devices", () => {
 		expect(calls).toHaveLength(1);
 		expect(JSON.parse(String(calls[0]?.body))).toEqual({
 			preferences: { [THEME]: '{"theme":"crust"}' },
+			origin: expect.stringMatching(/^[\w-]{1,64}$/),
 		});
 	});
 
@@ -345,13 +346,39 @@ describe("a setting changed just before the page goes away", () => {
 	});
 });
 
-describe("the echo of our own earlier save", () => {
-	const CHROME = "atomis.chrome.v1";
+interface Save {
+	preferences: Record<string, string>;
+	origin?: string;
+}
+
+/** Records every save's body; GETs answer with `served()`. */
+function recordSaves(
+	saves: Save[],
+	served: () => Record<string, string>,
+	keepalive: boolean[] = [],
+): void {
+	stubFetch((_url, init) => {
+		if (init?.method !== "PUT") return json({ preferences: served() });
+		saves.push(JSON.parse(String(init.body)) as Save);
+		keepalive.push(init.keepalive === true);
+		return json({});
+	});
+}
+
+const CHROME = "atomis.chrome.v1";
+const SETTINGS = "atomis.settings.v1";
+const confined = '{"sandbox":true,"network":false}';
+const open = '{"sandbox":false,"network":true}';
+
+describe("this tab's own saves coming back over the socket", () => {
+	const bothOn = '{"toolbar":true,"statusBar":true}';
 	const statusOff = '{"toolbar":true,"statusBar":false}';
 	const bothOff = '{"toolbar":false,"statusBar":false}';
 
-	it("never undoes a newer write of ours", async () => {
-		await hydrated({ [CHROME]: '{"toolbar":true,"statusBar":true}' });
+	it("never undo a newer write, and the newer save is still sent", async () => {
+		const saves: Save[] = [];
+		recordSaves(saves, () => ({ [CHROME]: bothOn }));
+		await hydratePreferences();
 		let notified = 0;
 		subscribeToPreferences(() => {
 			notified += 1;
@@ -359,92 +386,157 @@ describe("the echo of our own earlier save", () => {
 		// Status bar off, saved; then the toolbar off a moment later…
 		writeStoredItem(CHROME, statusOff);
 		await vi.advanceTimersByTimeAsync(400);
+		expect(saves).toHaveLength(1);
 		writeStoredItem(CHROME, bothOff);
-		// …and only now does the first save's echo come back.
-		applyRemotePreferences({ [CHROME]: statusOff });
+		// …and only now does the first save come back.
+		applyRemotePreferences({ [CHROME]: statusOff }, saves[0]?.origin);
 
 		expect(readStoredItem(CHROME)).toBe(bothOff);
 		expect(notified).toBe(0);
-		// The second save's own echo changes nothing either.
-		await vi.advanceTimersByTimeAsync(400);
-		applyRemotePreferences({ [CHROME]: bothOff });
+		await vi.runAllTimersAsync();
+		expect(saves.map((save) => save.preferences[CHROME])).toEqual([statusOff, bothOff]);
+		// The second save coming back changes nothing either.
+		applyRemotePreferences({ [CHROME]: bothOff }, saves[1]?.origin);
 		expect(readStoredItem(CHROME)).toBe(bothOff);
 		expect(notified).toBe(0);
 	});
 
-	it("still lands when another device's save came in between", async () => {
-		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+	it("are skipped however many saves carried the same value", async () => {
+		const saves: Save[] = [];
+		recordSaves(saves, () => ({ [CHROME]: bothOn }));
+		await hydratePreferences();
+		// On, off, on: two saves of the same value with another in between.
+		writeStoredItem(CHROME, statusOff);
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(CHROME, bothOn);
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(CHROME, statusOff);
+		await vi.advanceTimersByTimeAsync(400);
+		expect(saves).toHaveLength(3);
+		for (const save of saves) applyRemotePreferences(save.preferences, save.origin);
+		expect(readStoredItem(CHROME)).toBe(statusOff);
+	});
+
+	it("land when another device's save came in between", async () => {
+		const saves: Save[] = [];
+		recordSaves(saves, () => ({ [THEME]: '{"theme":"mocha"}' }));
+		await hydratePreferences();
 		writeStoredItem(THEME, '{"theme":"latte"}');
 		await vi.advanceTimersByTimeAsync(400);
 		// The server took theirs first, then ours: ours is the last word.
-		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' });
+		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' }, "another-tab");
 		expect(readStoredItem(THEME)).toBe('{"theme":"crust"}');
-		applyRemotePreferences({ [THEME]: '{"theme":"latte"}' });
+		applyRemotePreferences({ [THEME]: '{"theme":"latte"}' }, saves[0]?.origin);
 		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
-	});
-
-	it("does not hide another device's change that matches nothing we wrote", async () => {
-		await hydrated({ [THEME]: '{"theme":"mocha"}' });
-		writeStoredItem(THEME, '{"theme":"latte"}');
+		// Until this tab writes the key again: then its older saves are
+		// behind what it holds once more.
 		writeStoredItem(THEME, '{"theme":"frappe"}');
-		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' });
-		expect(readStoredItem(THEME)).toBe('{"theme":"crust"}');
+		applyRemotePreferences({ [THEME]: '{"theme":"latte"}' }, saves[0]?.origin);
+		expect(readStoredItem(THEME)).toBe('{"theme":"frappe"}');
 	});
 });
 
-describe("echo history after batching and reconnects", () => {
-	const VIM = "atomis.vim-mode.v1";
-	const SETTINGS = "atomis.settings.v1";
-
-	it("forgets values a burst replaced before they were sent", async () => {
-		let puts = 0;
-		stubFetch((_url, init) => {
-			if (init?.method === "PUT") puts += 1;
-			return json({ preferences: { [VIM]: "true" } });
-		});
+describe("another device's change", () => {
+	it("is applied and notifies, whether tagged with another origin or none", async () => {
+		const saves: Save[] = [];
+		recordSaves(saves, () => ({ [THEME]: '{"theme":"mocha"}' }));
 		await hydratePreferences();
 		const seen: string[] = [];
 		subscribeToPreferences((changed) => seen.push(...changed));
-		// Off, on, off inside one debounce: only the last "false" is sent.
-		writeStoredItem(VIM, "false");
-		writeStoredItem(VIM, "true");
-		writeStoredItem(VIM, "false");
-		await vi.advanceTimersByTimeAsync(400);
-		expect(puts).toBe(1);
-		applyRemotePreferences({ [VIM]: "false" });
-		expect(seen).toEqual([]);
-		// Another device turns it on: a real change, not an echo of ours.
-		applyRemotePreferences({ [VIM]: "true" });
-		expect(readStoredItem(VIM)).toBe("true");
-		expect(seen).toEqual([VIM]);
+
+		applyRemotePreferences({ [THEME]: '{"theme":"latte"}' }, "another-tab");
+		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
+		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' });
+		expect(readStoredItem(THEME)).toBe('{"theme":"crust"}');
+		expect(seen).toEqual([THEME, THEME]);
 	});
 
-	it("takes the server's snapshot on reconnect over echoes that never came", async () => {
-		const confined = '{"sandbox":true,"network":false}';
-		const open = '{"sandbox":false,"network":true}';
-		let served: Record<string, string> = { [SETTINGS]: confined };
-		stubFetch((_url, init) => (init?.method === "PUT" ? json({}) : json({ preferences: served })));
+	it("restores confinement even when it equals a value this tab once sent", async () => {
+		const saves: Save[] = [];
+		recordSaves(saves, () => ({ [SETTINGS]: open }));
 		await hydratePreferences();
-		// Two saves whose echoes went to a socket that then dropped.
-		writeStoredItem(SETTINGS, open);
-		await vi.advanceTimersByTimeAsync(400);
+		const seen: string[] = [];
+		subscribeToPreferences((changed) => seen.push(...changed));
+		// This tab confines runs, then opens them again; neither save's
+		// broadcast ever reaches it.
 		writeStoredItem(SETTINGS, confined);
 		await vi.advanceTimersByTimeAsync(400);
 		writeStoredItem(SETTINGS, open);
 		await vi.advanceTimersByTimeAsync(400);
-		// Meanwhile another device confined runs again.
-		served = { [SETTINGS]: confined };
+		expect(saves).toHaveLength(2);
+
+		// Another device confines them again: the same value as our first
+		// save, and still not ours.
+		applyRemotePreferences({ [SETTINGS]: confined }, "another-tab");
+
+		expect(readStoredItem(SETTINGS)).toBe(confined);
+		expect(seen).toEqual([SETTINGS]);
+	});
+});
+
+describe("the snapshot read on reconnect", () => {
+	it("is applied even over values this tab sent, except keys still queued or on their way", async () => {
+		const VIM = "atomis.vim-mode.v1";
+		let served: Record<string, string> = { [SETTINGS]: confined, [THEME]: "a", [VIM]: "true" };
+		const put = { finish: (): void => {}, started: false };
+		stubFetch((_url, init) => {
+			if (init?.method !== "PUT") return json({ preferences: served });
+			// The first save goes through; the next one hangs until told.
+			if (!put.started) {
+				put.started = true;
+				return json({});
+			}
+			return new Promise<Response>((resolve) => {
+				put.finish = () => resolve(json({}));
+			});
+		});
+		await hydratePreferences();
+		// Saved, but the broadcast went to the socket that then dropped.
+		writeStoredItem(SETTINGS, open);
+		await vi.advanceTimersByTimeAsync(400);
+		// On its way when the socket comes back.
+		writeStoredItem(VIM, "false");
+		await vi.advanceTimersByTimeAsync(400);
+		// Queued.
+		writeStoredItem(THEME, "b");
+		// Meanwhile another device confined runs again, and moved the rest.
+		served = { [SETTINGS]: confined, [THEME]: "c", [VIM]: "true" };
 		const seen: string[] = [];
 		subscribeToPreferences((changed) => seen.push(...changed));
 
 		await refreshPreferences();
+		put.finish();
 
 		expect(readStoredItem(SETTINGS)).toBe(confined);
+		expect(readStoredItem(VIM)).toBe("false");
+		expect(readStoredItem(THEME)).toBe("b");
 		expect(seen).toEqual([SETTINGS]);
-		// And the stale history is gone: a later broadcast of a value we once
-		// sent is another device's change, not an echo of ours.
-		applyRemotePreferences({ [SETTINGS]: open });
+		// A later broadcast of a value this tab once sent is another device's.
+		applyRemotePreferences({ [SETTINGS]: open }, "another-tab");
 		expect(readStoredItem(SETTINGS)).toBe(open);
+	});
+});
+
+describe("the origin on every save", () => {
+	it("is this tab's own id, on debounced and keepalive saves alike", async () => {
+		const saves: Save[] = [];
+		const keepalive: boolean[] = [];
+		recordSaves(saves, () => ({}), keepalive);
+		await hydratePreferences();
+
+		writeStoredItem(THEME, "a");
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(THEME, "b");
+		flushPreferencesNow();
+
+		expect(keepalive).toEqual([false, true]);
+		const [debounced, beforeUnload] = saves;
+		expect(debounced?.origin).toMatch(/^[\w-]{1,64}$/);
+		expect(beforeUnload?.origin).toBe(debounced?.origin);
+		// Which is what makes the keepalive save's broadcast our own.
+		writeStoredItem(THEME, "c");
+		applyRemotePreferences({ [THEME]: "b" }, beforeUnload?.origin);
+		expect(readStoredItem(THEME)).toBe("c");
 	});
 });
 

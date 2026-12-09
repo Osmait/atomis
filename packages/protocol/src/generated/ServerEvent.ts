@@ -18,7 +18,12 @@ export type ServerEvent = { "type": "document.saved", documentVersion: number, }
 /**
  * Only the keys that changed; a null value means the key was removed.
  */
-preferences: { [key in string]: string | null }, } | { "type": "project.files", documentVersion: number, files: Array<ProjectFile>, } | { "type": "deps.catalog", language: Language, 
+preferences: { [key in string]: string | null }, 
+/**
+ * The id the saving tab sent with its save, so that tab knows the
+ * change for its own; absent when the save carried none.
+ */
+origin?: string, } | { "type": "project.files", documentVersion: number, files: Array<ProjectFile>, } | { "type": "deps.catalog", language: Language, 
 /**
  * None when the language has no package manager Atomis drives.
  */

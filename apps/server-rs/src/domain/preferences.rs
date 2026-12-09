@@ -21,6 +21,30 @@ const MAX_VALUE_BYTES: usize = 16 * 1024;
 
 pub use crate::protocol::{Preferences, PreferencesPatch};
 
+/// A saved patch on its way to every open runtime socket, tagged with the
+/// tab that saved it: that tab recognises its own change by the tag, not by
+/// comparing values, which two saves of the same value or another device's
+/// equal value would confuse.
+#[derive(Clone, Debug)]
+pub struct PreferenceChange {
+    pub origin: Option<String>,
+    pub preferences: PreferencesPatch,
+}
+
+/// Longest origin a client may tag a save with; a tab sends a UUID.
+const MAX_ORIGIN_BYTES: usize = 64;
+
+/// The client's origin tag if it is one: a short id of `[A-Za-z0-9_-]`.
+/// Anything else is dropped rather than refused, and the save is broadcast
+/// untagged, the same as one from a client that sends no tag at all.
+pub fn valid_origin(origin: Option<String>) -> Option<String> {
+    origin.filter(|origin| {
+        !origin.is_empty()
+            && origin.len() <= MAX_ORIGIN_BYTES
+            && origin.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
 /// Overridable with ATOMIS_PREFERENCES for tests and packaged builds.
 pub fn path() -> PathBuf {
     if let Some(explicit) = std::env::var_os("ATOMIS_PREFERENCES") {
@@ -173,6 +197,20 @@ mod tests {
         assert!(merge_at(&prefs.0, patch(&[("", Some("x"))])).await.is_err());
         // Nothing was written by the refused calls.
         assert!(read_at(&prefs.0).await.is_empty());
+    }
+
+    #[test]
+    fn an_origin_is_kept_only_when_it_is_a_short_plain_id() {
+        let kept = |origin: &str| valid_origin(Some(origin.to_string()));
+        assert_eq!(kept("0b5e1c2a-9f3d-4c1e-8a7b-6d5e4f3a2b1c").as_deref(), Some("0b5e1c2a-9f3d-4c1e-8a7b-6d5e4f3a2b1c"));
+        assert_eq!(kept("tab_1").as_deref(), Some("tab_1"));
+        assert_eq!(kept(&"a".repeat(MAX_ORIGIN_BYTES)).map(|o| o.len()), Some(MAX_ORIGIN_BYTES));
+        assert_eq!(kept(&"a".repeat(MAX_ORIGIN_BYTES + 1)), None);
+        assert_eq!(kept(""), None);
+        assert_eq!(kept("has space"), None);
+        assert_eq!(kept("tab/1"), None);
+        assert_eq!(kept("t\u{e9}l\u{e9}"), None);
+        assert_eq!(valid_origin(None), None);
     }
 
     #[tokio::test]

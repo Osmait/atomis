@@ -328,6 +328,10 @@ pub(crate) async fn delete_workspace(
 #[derive(serde::Deserialize)]
 pub(crate) struct PreferencesRequest {
     preferences: crate::domain::preferences::PreferencesPatch,
+    /// The saving tab's id, handed back with the broadcast so that tab can
+    /// tell its own change from another device's. Dropped when malformed.
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 /// Settings shared by every device that opens this server, so the same
@@ -357,16 +361,32 @@ pub(crate) async fn put_preferences(
         )
             .into_response();
     };
-    let patch = request.preferences.clone();
-    match crate::domain::preferences::merge(request.preferences).await {
-        Ok(stored) => {
-            // Only after the write succeeded, and only the keys that moved.
-            // Errs when no tab is listening, which is not a failure.
-            let _ = state.preference_changes.send(patch);
-            Json(json!({ "preferences": stored })).into_response()
-        }
+    match save_preferences(&state, request, crate::domain::preferences::merge).await {
+        Ok(stored) => Json(json!({ "preferences": stored })).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
     }
+}
+
+/// Merges the patch with `merge`, then tells every open socket — tagged
+/// with the saving tab's origin, when it sent a valid one.
+async fn save_preferences<Merge, Merged>(
+    state: &AppState,
+    request: PreferencesRequest,
+    merge: Merge,
+) -> Result<crate::domain::preferences::Preferences, String>
+where
+    Merge: FnOnce(crate::domain::preferences::PreferencesPatch) -> Merged,
+    Merged: std::future::Future<Output = Result<crate::domain::preferences::Preferences, String>>,
+{
+    let change = crate::domain::preferences::PreferenceChange {
+        origin: crate::domain::preferences::valid_origin(request.origin),
+        preferences: request.preferences.clone(),
+    };
+    let stored = merge(request.preferences).await?;
+    // Only after the write succeeded, and only the keys that moved.
+    // Errs when no tab is listening, which is not a failure.
+    let _ = state.preference_changes.send(change);
+    Ok(stored)
 }
 
 fn workspaces_dir_for(id: &str) -> std::path::PathBuf {
@@ -488,4 +508,75 @@ pub(crate) async fn ws_lsp_route(
         }
         state.lsp_registry.attach(session, language, socket, attachment).await;
     })
+}
+
+#[cfg(test)]
+mod preferences_tests {
+    use super::*;
+    use crate::domain::preferences::{Preferences, PreferencesPatch};
+
+    fn request(body: serde_json::Value) -> PreferencesRequest {
+        serde_json::from_value(body).expect("a valid request")
+    }
+
+    async fn stored(patch: PreferencesPatch) -> Result<Preferences, String> {
+        Ok(patch.into_iter().filter_map(|(key, value)| Some((key, value?))).collect())
+    }
+
+    async fn refused(_: PreferencesPatch) -> Result<Preferences, String> {
+        Err("disk full".into())
+    }
+
+    #[tokio::test]
+    async fn the_broadcast_carries_the_saving_tabs_origin() {
+        let state = AppState::new(None);
+        let mut changes = state.preference_changes.subscribe();
+        let body = json!({ "preferences": { "atomis.chrome.v1": "on" }, "origin": "tab-1_A" });
+        save_preferences(&state, request(body), stored).await.expect("saved");
+        let change = changes.try_recv().expect("broadcast");
+        assert_eq!(change.origin.as_deref(), Some("tab-1_A"));
+        assert_eq!(change.preferences.get("atomis.chrome.v1"), Some(&Some("on".to_string())));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_or_missing_origin_is_broadcast_untagged() {
+        let state = AppState::new(None);
+        let mut changes = state.preference_changes.subscribe();
+        for origin in [json!("not a valid id!"), json!("x".repeat(65)), json!(null)] {
+            let body = json!({ "preferences": { "atomis.vim-mode.v1": "true" }, "origin": origin });
+            save_preferences(&state, request(body), stored).await.expect("saved");
+            assert_eq!(changes.try_recv().expect("broadcast").origin, None, "{origin}");
+        }
+        let body = json!({ "preferences": { "atomis.vim-mode.v1": "true" } });
+        save_preferences(&state, request(body), stored).await.expect("saved");
+        assert_eq!(changes.try_recv().expect("broadcast").origin, None);
+    }
+
+    #[test]
+    fn the_socket_event_names_the_origin_only_when_there_is_one() {
+        let event = |origin: Option<&str>| {
+            serde_json::to_value(protocol::ServerEvent::PreferencesChanged {
+                preferences: PreferencesPatch::from([("atomis.chrome.v1".to_string(), None)]),
+                origin: origin.map(str::to_string),
+            })
+            .expect("serializes")
+        };
+        assert_eq!(
+            event(Some("tab-1")),
+            json!({ "type": "preferences.changed", "preferences": { "atomis.chrome.v1": null }, "origin": "tab-1" })
+        );
+        assert_eq!(
+            event(None),
+            json!({ "type": "preferences.changed", "preferences": { "atomis.chrome.v1": null } })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_broadcasts_nothing() {
+        let state = AppState::new(None);
+        let mut changes = state.preference_changes.subscribe();
+        let body = json!({ "preferences": { "atomis.vim-mode.v1": "true" }, "origin": "tab-1" });
+        assert!(save_preferences(&state, request(body), refused).await.is_err());
+        assert!(changes.try_recv().is_err());
+    }
 }

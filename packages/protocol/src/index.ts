@@ -451,12 +451,15 @@ export type RuntimeServerEvent =
 	/** A write was refused: the workspace moved on underneath it. */
 	| { type: "document.conflict"; path: string; revision: number }
 	/**
-	 * A setting changed on another device sharing this server. Carries only
-	 * the keys that moved; a null value means the key was removed.
+	 * A setting changed on a device sharing this server. Carries only the
+	 * keys that moved; a null value means the key was removed. `origin` is
+	 * the id the saving tab sent with its save, so that tab can tell its own
+	 * change from another device's; absent when the save carried none.
 	 */
 	| {
 			type: "preferences.changed";
 			preferences: Record<string, string | null>;
+			origin?: string;
 	  }
 	| {
 			type: "run.state";

@@ -853,11 +853,16 @@ pub enum ServerEvent {
         #[cfg_attr(test, ts(type = "number"))]
         revision: u64,
     },
-    /// A setting changed on some other device sharing this server.
+    /// A setting changed on some device sharing this server.
     #[serde(rename = "preferences.changed", rename_all = "camelCase")]
     PreferencesChanged {
         /// Only the keys that changed; a null value means the key was removed.
         preferences: PreferencesPatch,
+        /// The id the saving tab sent with its save, so that tab knows the
+        /// change for its own; absent when the save carried none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        origin: Option<String>,
     },
     #[serde(rename = "project.files", rename_all = "camelCase")]
     ProjectFiles {

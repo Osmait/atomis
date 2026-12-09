@@ -237,16 +237,19 @@ async fn serve_runtime(
 
     // Preferences are not session state, so they arrive out of band: every
     // open socket gets the same fan-out, and the tab that made the change
-    // recognises its own values and ignores the echo.
+    // recognises its own save by the origin it tagged it with.
     let preferences = {
         let mut changes = state.preference_changes.subscribe();
         let outbox_tx = outbox_tx.clone();
         tokio::spawn(async move {
             loop {
                 match changes.recv().await {
-                    Ok(patch) => {
+                    Ok(change) => {
                         if outbox_tx
-                            .send(ServerEvent::PreferencesChanged { preferences: patch })
+                            .send(ServerEvent::PreferencesChanged {
+                                preferences: change.preferences,
+                                origin: change.origin,
+                            })
                             .is_err()
                         {
                             break;

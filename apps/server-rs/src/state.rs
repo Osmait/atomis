@@ -1,7 +1,7 @@
 //! Shared server state.
 
 use crate::domain::collab::Collab;
-use crate::domain::preferences::PreferencesPatch;
+use crate::domain::preferences::PreferenceChange;
 use crate::domain::session::SessionManager;
 use crate::ws::lsp::LspRegistry;
 
@@ -15,7 +15,7 @@ pub struct AppState {
     pub port: std::sync::atomic::AtomicU16,
     /// Fans a preferences change out to every open runtime socket, so a
     /// setting changed on one device lands on the others without a reload.
-    pub preference_changes: tokio::sync::broadcast::Sender<PreferencesPatch>,
+    pub preference_changes: tokio::sync::broadcast::Sender<PreferenceChange>,
     /// Read once at startup: an empty value means no token is required.
     pub access_token: Option<String>,
     /// The origins and hosts the guards accept, read once at startup.
