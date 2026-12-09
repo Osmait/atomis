@@ -323,9 +323,13 @@ describe("useRuntimeSocket", () => {
 		const fetch = vi.fn();
 		vi.stubGlobal("fetch", fetch);
 		const setStatus = vi.fn();
-		const { socket } = mount(vi.fn().mockResolvedValue(undefined), { setStatus });
+		const handleRuntimeEvent = vi.fn();
+		const { socket, options } = mount(vi.fn().mockResolvedValue(undefined), { setStatus, handleRuntimeEvent });
+		options.versionRef.current = 7;
 		act(() => socket()?.opens());
 		act(() => socket()?.disconnects(RUNTIME_REPLACED_CLOSE_CODE));
+		// Its run was stopped with it: the tab must not go on showing it.
+		expect(handleRuntimeEvent).toHaveBeenCalledWith({ type: "run.state", documentVersion: options.versionRef.current, state: "cancelled" });
 		await act(() => vi.advanceTimersByTimeAsync(60_000));
 		expect(FakeWebSocket.instances).toHaveLength(1);
 		expect(fetch).not.toHaveBeenCalled();

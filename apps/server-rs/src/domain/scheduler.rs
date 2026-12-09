@@ -76,7 +76,9 @@ impl RootLock {
     }
 
     /// Waits for the root, asking a long-running holder to yield it.
-    /// `None` when `cancel` fires first.
+    /// `None` when `cancel` fires first — or had already fired: a run
+    /// stopped before its task first ran must not stop another tab's
+    /// server for a root it will never use.
     async fn acquire(self: &Arc<Self>, cancel: &CancellationToken) -> Option<RootHold> {
         struct Waiting<'a>(&'a RootLock);
         impl Drop for Waiting<'_> {
@@ -86,6 +88,9 @@ impl RootLock {
         }
         let waiting = {
             let mut state = self.state();
+            if cancel.is_cancelled() {
+                return None;
+            }
             state.waiting += 1;
             if let Some(yield_holder) = state.yield_holder.take() {
                 yield_holder();
@@ -93,8 +98,9 @@ impl RootLock {
             Waiting(self)
         };
         let guard = tokio::select! {
-            guard = Arc::clone(&self.run).lock_owned() => guard,
+            biased;
             () = cancel.cancelled() => return None,
+            guard = Arc::clone(&self.run).lock_owned() => guard,
         };
         drop(waiting);
         Some(RootHold { lock: Arc::clone(self), _guard: guard })
@@ -429,7 +435,9 @@ impl RunScheduler {
         // — its processes dying, its runner short of its next check — and it
         // shares generated/ with this one: started alongside it, this run had
         // its freshly written sources deleted by the old run's reset.
-        let previous = self.inner.lock().await.finished.take();
+        // Cloned, not taken: a close() meanwhile must still find the run
+        // it has to wait for.
+        let previous = self.inner.lock().await.finished.clone();
         if let Some(previous) = previous {
             if tokio::time::timeout(SUPERSEDED_GRACE, previous.cancelled())
                 .await
@@ -1339,6 +1347,71 @@ pub(crate) mod tests {
         for scheduler in [&neighbour, &scratch] {
             scheduler.cancel().await;
         }
+    }
+
+    /// A run stopped before its task first polled never needs the root, so
+    /// it must not stop the server holding it.
+    #[tokio::test]
+    async fn a_run_already_cancelled_does_not_stop_the_server_holding_the_root() {
+        let root = root_lock(&shared_root());
+        let server = root.acquire(&CancellationToken::new()).await.expect("a free root");
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stopped);
+        server.yield_when_wanted(Box::new(move || flag.store(true, Ordering::SeqCst)));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(root.acquire(&cancelled).await.is_none());
+        assert!(!stopped.load(Ordering::SeqCst), "the server keeps running");
+
+        // A live request still has it yield.
+        let live = CancellationToken::new();
+        let waiter = {
+            let root = Arc::clone(&root);
+            tokio::spawn(async move { root.acquire(&live).await.is_some() })
+        };
+        until("the server is asked to stop", || stopped.load(Ordering::SeqCst)).await;
+        drop(server);
+        assert!(waiter.await.unwrap());
+    }
+
+    /// close() while a debounced run waits for the run it superseded: the
+    /// superseded run is still going, and close must wait for it, or the
+    /// session goes to the next connection with it still running.
+    #[tokio::test]
+    async fn close_waits_for_a_run_superseded_by_a_waiting_start() {
+        let settings = SessionSettings {
+            debounce_ms: 30,
+            ..SessionSettings::default()
+        };
+        let session = test_session(settings);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner: Runner = {
+            let log = Arc::clone(&log);
+            Arc::new(move |_, _, _, _, cancel: CancellationToken, _| {
+                let log = Arc::clone(&log);
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        log.lock().unwrap().push("first started");
+                        cancel.cancelled().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                        log.lock().unwrap().push("first ended");
+                    }
+                    None
+                }) as RunnerFuture
+            })
+        };
+        let scheduler = RunScheduler::with_runner(session, tx, runner);
+        scheduler.run(1, Some(Language::Zig)).await;
+        until("the first run starts", || log.lock().unwrap().len() == 1).await;
+        scheduler.document_updated(None).await;
+        // The debounce has fired and its start waits for the first run.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        scheduler.close().await;
+        assert_eq!(*log.lock().unwrap(), ["first started", "first ended"]);
     }
 
     #[tokio::test]

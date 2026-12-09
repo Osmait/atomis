@@ -482,6 +482,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
 				replacedRef.current = true;
 				setReplaced(true);
+				// The server stopped this connection's run without a word,
+				// and nothing will come to say so: a tab left on "running"
+				// would go on treating a dead program as serving.
+				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
 				setStatus("Runtime taken over by another connection to this session — reload to reconnect");
 				return;
 			}
