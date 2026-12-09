@@ -271,11 +271,11 @@ impl RunScheduler {
     pub async fn document_updated(self: &Arc<Self>, language: Option<Language>) {
         self.cancel_internal().await;
         let (version, debounce_ms, auto_run, target) = {
-            let snapshot = self.session.current().await;
+            let version = self.session.version().await;
             let settings = self.session.settings.lock().await;
             let inner = self.inner.lock().await;
             (
-                snapshot.version,
+                version,
                 settings.debounce_ms,
                 settings.auto_run,
                 language.unwrap_or(inner.last_language),
@@ -447,7 +447,7 @@ impl RunScheduler {
             }
             // The wait may have outlasted the edit this run was for, or a
             // Stop may have arrived while nothing was registered to cancel.
-            if self.session.current().await.version != version || !self.may_start(stops) {
+            if self.session.version().await != version || !self.may_start(stops) {
                 return;
             }
         }
@@ -522,7 +522,7 @@ impl RunScheduler {
                         let inner = forward_scheduler.inner.lock().await;
                         !forward_token.is_cancelled()
                             && inner.active_run.as_deref() == Some(forward_run.as_str())
-                    } && forward_session.current().await.version == version;
+                    } && forward_session.version().await == version;
                     if !current {
                         continue;
                     }
@@ -603,7 +603,7 @@ impl RunScheduler {
             let current = {
                 let inner = scheduler.inner.lock().await;
                 !token.is_cancelled() && inner.active_run.as_deref() == Some(run_id.as_str())
-            } && session.current().await.version == version;
+            } && session.version().await == version;
             if let Some(outcome) = outcome {
                 if current {
                     scheduler.send(ServerEvent::RunStateEvent {

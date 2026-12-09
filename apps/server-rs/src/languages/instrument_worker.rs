@@ -10,7 +10,9 @@
 //! * Shared (TypeScript, Python): one process per interpreter and script for
 //!   every session. It is given source text and returns generated text,
 //!   never opening a file, so it needs no sandbox: the files are read and
-//!   written here, as the session would have.
+//!   written here, as the session would have. Stopped after `IDLE` without
+//!   a request, like the per-session ones: a live interpreter keeps its
+//!   pages resident, which the page cache release counts on being gone.
 //! * Per session (C/C++): its instrumenter runs clang on the session's file,
 //!   and clang follows #include lines, so the worker runs inside that
 //!   session's sandbox (inherited by clang), is stopped with the session,
@@ -19,7 +21,9 @@
 //! Any failure — a crash, a malformed answer, a timeout — drops the worker
 //! and returns `None`, and the caller instruments the classic way; the next
 //! request starts a fresh worker. Each worker has its own lock, so sessions
-//! with workers of their own never wait on each other.
+//! with workers of their own never wait on each other; a request that
+//! waits too long for a shared one (another session's parse hung, say)
+//! uses the CLI rather than queueing behind it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -36,8 +40,13 @@ use crate::exec::sandbox::SandboxPolicy;
 /// Far above a normal answer (single-digit ms, a clang AST dump for C); a
 /// stuck parse is dropped.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a per-session worker may sit unused before it is stopped.
+/// How long a worker may sit unused before it is stopped. Starting the
+/// shared ones again costs ~170 ms, once, after this long.
 pub const IDLE: Duration = Duration::from_secs(600);
+/// How long a request waits for a worker busy with someone else's before
+/// it uses the CLI instead. Answers take milliseconds; a stuck one holds
+/// the worker up to `ANSWER_TIMEOUT`.
+const SLOT_WAIT: Duration = Duration::from_secs(1);
 
 /// Which worker to use for an instrumenter.
 #[derive(Clone, Debug)]
@@ -137,7 +146,10 @@ async fn instrument_inner(
         let mut workers = WORKERS.lock().await;
         Arc::clone(workers.entry((spec.program.clone(), spec.script.clone(), scope)).or_default())
     };
-    let mut slot = slot.lock().await;
+    let Ok(mut slot) = tokio::time::timeout(SLOT_WAIT, slot.lock()).await else {
+        tracing::warn!("instrumenter worker busy; using the CLI");
+        return None;
+    };
     if slot.as_ref().is_some_and(|worker| worker.confinement != confinement) {
         *slot = None;
     }
@@ -174,16 +186,10 @@ pub async fn forget(session: &str) {
     workers.retain(|(_, _, scope), _| scope != session);
 }
 
-/// Stops per-session workers unused for `idle`; shared ones stay. One busy
-/// with a request is not idle and is skipped.
+/// Stops workers unused for `idle`, shared ones included: the next request
+/// starts a fresh one. One busy with a request is not idle and is skipped.
 pub async fn reap_idle(idle: Duration) -> usize {
-    let slots: Vec<Slot> = WORKERS
-        .lock()
-        .await
-        .iter()
-        .filter(|((_, _, scope), _)| !scope.is_empty())
-        .map(|(_, slot)| Arc::clone(slot))
-        .collect();
+    let slots: Vec<Slot> = WORKERS.lock().await.values().map(Arc::clone).collect();
     let mut stopped = 0;
     for slot in slots {
         let Ok(mut slot) = slot.try_lock() else { continue };
@@ -269,4 +275,70 @@ async fn exchange(worker: &mut Worker, request: &Request<'_>) -> Result<Answer, 
         json: wire.json.ok_or("answer without json")?,
         generated: wire.generated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A worker that starts and then waits on its stdin, answering nothing:
+    /// enough to occupy a slot. Its own script, so its key is no other
+    /// test's.
+    fn idle_script() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atomis-worker-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("worker.sh");
+        std::fs::write(&script, "cat >/dev/null\n").expect("script");
+        script
+    }
+
+    async fn shared_slot(script: &Path) -> Slot {
+        let mut workers = WORKERS.lock().await;
+        Arc::clone(workers.entry(("sh".to_string(), script.to_path_buf(), String::new())).or_default())
+    }
+
+    fn request() -> Request<'static> {
+        Request {
+            source: "",
+            input_path: "",
+            lang: None,
+            uri: "",
+            version: 1,
+            file_id: 0,
+            auto_inspect: true,
+            manual: &[],
+            output: "",
+            source_map: "",
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_shared_worker_is_stopped_too() {
+        let script = idle_script();
+        let slot = shared_slot(&script).await;
+        *slot.lock().await = Some(spawn("sh", &script, None, String::new()).expect("worker"));
+        // Every other idle worker in the process goes as well; that is
+        // what a reap is for, and they start again on their next request.
+        reap_idle(Duration::ZERO).await;
+        assert!(slot.lock().await.is_none(), "the shared worker outlived its idle time");
+        let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
+    }
+
+    #[tokio::test]
+    async fn a_request_behind_a_hung_worker_falls_back_to_the_cli() {
+        let script = idle_script();
+        let slot = shared_slot(&script).await;
+        // Another session's request, stuck mid-parse.
+        let _busy = slot.lock().await;
+        let spec = WorkerSpec { program: "sh".to_string(), script: script.clone(), per_session: false, lang: None };
+        let started = Instant::now();
+        let answer = tokio::time::timeout(
+            SLOT_WAIT + Duration::from_secs(4),
+            instrument(&spec, "session", None, &request()),
+        )
+        .await;
+        assert!(matches!(answer, Ok(None)), "the request queued behind the hung worker");
+        assert!(started.elapsed() >= SLOT_WAIT);
+        let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
+    }
 }

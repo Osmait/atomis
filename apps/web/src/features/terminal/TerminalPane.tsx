@@ -1,4 +1,5 @@
 import type React from "react";
+import { useMemo } from "react";
 import type { Language } from "@atomis/protocol";
 
 import { DepsPanel } from "./DepsPanel.js";
@@ -161,7 +162,12 @@ export function TerminalPane(props: TerminalPaneProps): React.JSX.Element {
 	const failingCount = totalFails(failsByFile);
 	const testsDone = !busy && testSummary !== undefined;
 
-	const outputRows = groupOutput(output, { loops: input === "" });
+	// Not again on every keystroke: the shell re-renders this panel for each.
+	const loops = input === "";
+	const outputRows = useMemo(
+		() => groupOutput(output, { loops }),
+		[output, loops],
+	);
 	const tone = {
 		tests: testsTone({ testsDone, testCount: tests.length, failingCount }),
 		term: termTone({
