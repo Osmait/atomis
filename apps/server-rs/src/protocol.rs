@@ -768,7 +768,7 @@ pub struct WorkspaceMeta {
 }
 
 /// One entry of a workspace's dependency manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../../packages/protocol/src/generated/"))]
 #[serde(rename_all = "camelCase")]
@@ -776,6 +776,11 @@ pub struct Dependency {
     pub name: String,
     /// Version as declared; empty when the manifest does not pin one.
     pub version: String,
+    /// Required only through another module, as far as the manifest says
+    /// (Go's `// indirect`). Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub indirect: Option<bool>,
 }
 
 /// The UI settings shared across devices, and a patch against them where a

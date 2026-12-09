@@ -277,7 +277,10 @@ async fn fast_compile(
     cancel: &CancellationToken,
 ) -> Option<Result<(std::path::PathBuf, std::path::PathBuf), String>> {
     use compile_server::{Kind, Update};
-    let sandbox = session.sandbox(settings);
+    // The compiler needs none of what Network or Serve widen, and a policy
+    // that changed with them restarted both servers (and their warm cache)
+    // on every toggle.
+    let sandbox = settings.sandbox.then(|| std::sync::Arc::clone(&session.sandbox_policy));
     let program = compile_server::update(&session.id, Kind::Program, &session.root, sandbox.as_ref(), cancel);
     let tests = async {
         if has_tests {
