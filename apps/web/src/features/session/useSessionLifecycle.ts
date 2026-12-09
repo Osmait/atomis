@@ -65,8 +65,8 @@ interface SessionLifecycleOptions {
 
 /**
  * What the create-session handler says when the workspace asked for does
- * not exist (session.rs `create`). It answers 500 with this error rather
- * than a 404, so the error text is what tells "gone" from "failed".
+ * not exist (session.rs `create`). It answers 404 with it; the text is
+ * also read, for a server from before that.
  */
 const GONE_WORKSPACE_ERRORS: ReadonlySet<string> = new Set([
 	"Unknown workspace",
@@ -90,7 +90,7 @@ export async function sessionFailure(
 		// No JSON body (a proxy's error page): nothing more to say.
 	}
 	return {
-		gone: error !== undefined && GONE_WORKSPACE_ERRORS.has(error),
+		gone: response.status === 404 || (error !== undefined && GONE_WORKSPACE_ERRORS.has(error)),
 		message: `Session creation failed (${response.status})${error ? `: ${error}` : ""}`,
 	};
 }
