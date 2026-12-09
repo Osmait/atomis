@@ -22,7 +22,7 @@ describe("useActiveFileInLsp", () => {
 		const openInLsp = vi.fn();
 		const main = { path: "main.py", uri: "file:///ws/src/main.py", source: "a" };
 		const rendered = renderHook(
-			({ file }) => useActiveFileInLsp(file, monacoRef, openInLsp),
+			({ file }) => useActiveFileInLsp(file, monacoRef, openInLsp, "s1"),
 			{ initialProps: { file: main } },
 		);
 		vi.runAllTimers();
@@ -41,5 +41,23 @@ describe("useActiveFileInLsp", () => {
 		vi.runAllTimers();
 		expect(openInLsp).toHaveBeenCalledTimes(2);
 		expect(openInLsp.mock.calls[1]?.[0]).toBe("util.py");
+	});
+
+	it("opens the file again in a new session that kept it", () => {
+		vi.useFakeTimers();
+		const openInLsp = vi.fn();
+		const main = { path: "main.py", uri: "file:///ws/src/main.py" };
+		const rendered = renderHook(
+			({ sessionId }) => useActiveFileInLsp(main, monacoRef, openInLsp, sessionId),
+			{ initialProps: { sessionId: "s1" } },
+		);
+		vi.runAllTimers();
+		expect(openInLsp).toHaveBeenCalledTimes(1);
+		// A failed switch away and back: a new session, the same file and
+		// URI, and the last session's language clients disposed.
+		rendered.rerender({ sessionId: "s2" });
+		vi.runAllTimers();
+		expect(openInLsp).toHaveBeenCalledTimes(2);
+		expect(openInLsp.mock.calls[1]?.[0]).toBe("main.py");
 	});
 });

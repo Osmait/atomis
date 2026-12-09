@@ -941,7 +941,7 @@ export function App(): React.JSX.Element {
 	);
 
 	const activeFile = files.find((file) => file.path === activePath) ?? files[0];
-	useActiveFileInLsp(activeFile, monacoRef, openInLsp);
+	useActiveFileInLsp(activeFile, monacoRef, openInLsp, session?.sessionId);
 
 	const onChange = useCallback(
 		(source: string | undefined): void => {
