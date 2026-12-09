@@ -660,6 +660,7 @@ async fn run_deps_command(
                     });
                 })),
                 probe: None,
+                probe_capped: None,
                 quiet: None,
             },
         },

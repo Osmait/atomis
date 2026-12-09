@@ -204,6 +204,34 @@ const runWithRuntime = (source) => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 };
+const perName = (records) => {
+	const counts = {};
+	for (const record of records) counts[record.name] = (counts[record.name] ?? 0) + 1;
+	return counts;
+};
+
+test("runtime: a probe-heavy loop reports the first hundred hits of each probe", () => {
+	const run = runWithRuntime(`
+function f(n) { const y = n * 2; return y; }
+let last = 0;
+for (let i = 0; i < 20000; i++) { const x = f(i); last = x; }
+console.log(last);
+`);
+	assert.match(run.stdout, /^39998\n/);
+	// 40,000 hits used to be 40,000 records the server cut off mid-run.
+	assert.deepEqual(perName(run.records), { last: 1, y: 100, x: 100 });
+	assert.deepEqual(run.records.map((record) => record.sequence), [...Array(201).keys()]);
+});
+
+test("runtime: past the run-wide budget no probe reports anything", () => {
+	const functions = Array.from({ length: 150 }, (_, n) => `function f${n}(i) { const v${n} = i; return v${n}; }`);
+	const run = runWithRuntime(`${functions.join("\n")}
+const fs = [${functions.map((_, n) => `f${n}`).join(", ")}];
+for (let i = 0; i < 100; i++) for (const f of fs) f(i);
+`);
+	assert.equal(run.records.length, 10_000);
+});
+
 test("runtime: a plain object with many keys is previewed from its first keys", () => {
 	const run = runWithRuntime(`
 const wide = {};

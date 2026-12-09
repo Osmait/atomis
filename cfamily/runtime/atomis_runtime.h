@@ -43,6 +43,45 @@ static void __atomis_json_escape(char *out, size_t cap, const char *in) {
  * Threads probing at once share it too, so it only moves atomically. */
 __attribute__((weak)) int __atomis_sequence = 0;
 
+/* A probe in a hot loop must stop costing the program anything once nobody
+ * will see it: the editor shows the first values of each probe, and the
+ * server keeps a bounded number per run. Past either bound a probe returns
+ * before formatting anything. The run-wide count is shared like the
+ * sequence. */
+#define __ATOMIS_MAX_HITS_PER_PROBE 100
+#define __ATOMIS_MAX_RECORDS 10000
+#define __ATOMIS_PROBE_SLOTS 4096
+__attribute__((weak)) int __atomis_records = 0;
+
+/* Whether this hit of probe `id` is still sent. Each probe site passes its
+ * own string literal, so the literal's address names the site: a lock-free
+ * table (atomics only, safe from threads and signal handlers alike) finds
+ * its counter without reading the string. */
+static int __atomis_admit(const char *id) {
+	static const char *ids[__ATOMIS_PROBE_SLOTS];
+	static int hits[__ATOMIS_PROBE_SLOTS];
+	if (__atomic_load_n(&__atomis_records, __ATOMIC_RELAXED) >= __ATOMIS_MAX_RECORDS)
+		return 0;
+	unsigned long long start =
+		((unsigned long long)(__UINTPTR_TYPE__)id * 0x9E3779B97F4A7C15ull) >> 52;
+	for (unsigned step = 0; step < __ATOMIS_PROBE_SLOTS; step++) {
+		unsigned slot = (unsigned)(start + step) & (__ATOMIS_PROBE_SLOTS - 1);
+		const char *owner = __atomic_load_n(&ids[slot], __ATOMIC_ACQUIRE);
+		if (owner == NULL) {
+			const char *expected = NULL;
+			owner = __atomic_compare_exchange_n(&ids[slot], &expected, id, 0,
+				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? id : expected;
+		}
+		if (owner != id) continue;
+		if (__atomic_load_n(&hits[slot], __ATOMIC_RELAXED) >= __ATOMIS_MAX_HITS_PER_PROBE ||
+		    __atomic_fetch_add(&hits[slot], 1, __ATOMIC_RELAXED) >= __ATOMIS_MAX_HITS_PER_PROBE)
+			return 0;
+		break;
+	}
+	/* (A full table leaves only the run-wide bound.) */
+	return __atomic_fetch_add(&__atomis_records, 1, __ATOMIC_RELAXED) < __ATOMIS_MAX_RECORDS;
+}
+
 /* size/align describe the declared type at the probe site (the macro passes
  * sizeof/_Alignof before _Generic widens the value); bits > 0 marks integer
  * probes so the editor can re-format them in hex/bin/oct. */
@@ -123,8 +162,8 @@ static void __atomis_probe_char_array(const char *id, int line, int col,
 /* The instrumenter only emits this for `char[N]` and passes the declared
  * type; sizeof still sees the whole array. */
 #define __atomis_probe_chars(id, line, col, name, type, v) \
-	__atomis_probe_char_array(id, line, col, name, type, (int)sizeof(v), \
-		(int)_Alignof(__typeof__(v)), (v))
+	(__atomis_admit(id) ? __atomis_probe_char_array(id, line, col, name, type, \
+		(int)sizeof(v), (int)_Alignof(__typeof__(v)), (v)) : (void)0)
 
 static void __atomis_probe_ptr(const char *id, int line, int col,
                                 const char *name, const char *type,
@@ -176,6 +215,7 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
  * declared type, which the value no longer carries; sizeof still sees the
  * whole array, so the count is the declared one. */
 #define __atomis_probe_array(id, line, col, name, type, v) do { \
+	if (!__atomis_admit(id)) break; \
 	char __atomis_preview[__ATOMIS_MAX_PREVIEW] = "{"; \
 	size_t __atomis_used = 1; \
 	int __atomis_complete = 1; \
@@ -211,7 +251,8 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
 	void *: "void*", \
 	default: "?")
 
-#define __atomis_probe(id, line, col, name, v) _Generic((v), \
+#define __atomis_probe(id, line, col, name, v) (!__atomis_admit(id) ? (void)0 : \
+	_Generic((v), \
 	_Bool: __atomis_probe_long, \
 	char: __atomis_probe_long, signed char: __atomis_probe_long, \
 	short: __atomis_probe_long, int: __atomis_probe_long, \
@@ -224,7 +265,7 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
 	void *: __atomis_probe_ptr, \
 	default: __atomis_probe_any)(id, line, col, name, \
 		__atomis_typename(v), (int)sizeof(v), \
-		(int)_Alignof(__typeof__(v)), (v))
+		(int)_Alignof(__typeof__(v)), (v)))
 
 static void __atomis_log(int fd, int file_id, int line, int col) {
 	fprintf(fd == 1 ? stdout : stderr, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",

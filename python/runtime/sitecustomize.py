@@ -17,6 +17,16 @@ _MARKER_START = "\x1e"
 _MARKER_END = "\x1f"
 _sequence = 0
 
+# A probe in a hot loop must stop costing the program anything once nobody
+# will see it: the editor shows the first values of each probe, and the
+# server keeps a bounded number per run. Past either bound a probe returns
+# before formatting anything.
+_MAX_HITS_PER_PROBE = 100
+_MAX_RECORDS = 10_000
+_hits = {}
+_records = 0
+
+
 class _BoundedRepr(reprlib.Repr):
     """reprlib has no handler for bytes or bytearray, so its fallback built
     the full repr() of a 50 MB buffer before cutting it to 512 characters.
@@ -60,8 +70,24 @@ def _preview_of(value):
         return "<preview unavailable>"
 
 
+def _admit(probe_id):
+    """Whether this hit of `probe_id` is still reported. Threads may race
+    past a bound by a few records; that is all a race can do here."""
+    global _records
+    if _records >= _MAX_RECORDS:
+        return False
+    hits = _hits.get(probe_id, 0)
+    if hits >= _MAX_HITS_PER_PROBE:
+        return False
+    _hits[probe_id] = hits + 1
+    _records += 1
+    return True
+
+
 def _probe(probe_id, line, column, name, value):
     global _sequence
+    if not _admit(probe_id):
+        return
     preview = _preview_of(value)
     preview, truncated = _truncate(preview)
     record = {

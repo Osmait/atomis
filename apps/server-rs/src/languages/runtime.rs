@@ -172,6 +172,27 @@ pub async fn run_language(
     Some((pack.execute)(session, snapshot, settings, cancel, events).await)
 }
 
+/// The notice a run gets, once, when its inline values were cut short:
+/// more probe records than a run keeps (by count or by bytes). The program
+/// itself ran on; this is not an error, and it is not the program's output.
+/// Its own owner, which the client clears when the next run starts.
+pub fn probes_truncated_notice() -> RunnerEvent {
+    RunnerEvent::Diagnostic {
+        owner: "probes".to_string(),
+        diagnostics: vec![AppDiagnostic {
+            message: "Inline values truncated: the program produced more probe values than a run keeps, so later values are not shown. The program itself ran on.".to_string(),
+            path: None,
+            severity: crate::protocol::Severity::Information,
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("probes".to_string()),
+        }],
+    }
+}
+
 /// Streaming probe forwarder shared by every runner: counts per probe id and
 /// resolves the file path from the catalog.
 pub struct ProbeForwarder {

@@ -20,3 +20,15 @@ test("a queued older peer edit cannot roll back a newer catalog revision", () =>
   expect(setProjectFiles).toHaveBeenCalledTimes(1);
   expect(setProjectFiles).toHaveBeenCalledWith(files);
 });
+
+test("the inline-values truncation notice is cleared when the next run starts", () => {
+  const options={versionRef:{current:1},filesRef:{current:[]},setProjectFiles:vi.fn(),
+    monacoRef:{current:undefined},entryRef:{current:"main.py"},pinnedLogLocationRef:{current:undefined},
+    logSourceDecorationsRef:{current:undefined},setStatus:vi.fn()};
+  const {result}=renderHook(()=>useRuntimeEvents(options));
+  const notice={message:"Inline values truncated",severity:"information" as const,line:1,column:1,source:"probes"};
+  act(()=>result.current.handleRuntimeEvent({type:"diagnostics",documentVersion:1,owner:"probes",diagnostics:[notice]}));
+  expect(result.current.diagnostics.probes).toEqual([notice]);
+  act(()=>result.current.handleRuntimeEvent({type:"run.state",documentVersion:1,runId:"r",state:"instrumenting"}));
+  expect(result.current.diagnostics.probes).toEqual([]);
+});

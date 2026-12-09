@@ -151,7 +151,11 @@ int main(void) {
 		const compiled = spawnSync("clang", ["-std=c17", "-Wall", "-Wextra", "-Werror",
 			"-Wno-unused-function", "-include", header, generated, "-o", binary], { encoding: "utf8" });
 		assert.equal(compiled.status, 0, compiled.stderr);
-		const ran = spawnSync(binary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"] });
+		const ran = spawnSync(binary, [], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe", "pipe"],
+			maxBuffer: 64 * 1024 * 1024,
+		});
 		assert.equal(ran.status, 0, ran.stderr);
 		const previews = Object.fromEntries(String(ran.output[3]).trim().split("\n")
 			.map((line) => JSON.parse(line)).map((probe) => [probe.name, probe]));
@@ -353,7 +357,11 @@ function buildAndRun(t, files, lang) {
 		], { encoding: "utf8" });
 		const generated = Object.values(results).map((result) => result.generated).join("\n");
 		assert.equal(compiled.status, 0, `${compiled.stderr}\n${generated}`);
-		const ran = spawnSync(binary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"] });
+		const ran = spawnSync(binary, [], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe", "pipe"],
+			maxBuffer: 64 * 1024 * 1024,
+		});
 		assert.equal(ran.status, 0, ran.stderr);
 		const probes = String(ran.output[3]).trim().split("\n").filter(Boolean)
 			.map((line) => JSON.parse(line));
@@ -563,7 +571,9 @@ int main(void) {
 	}, "c");
 	if (!built) return;
 	const sequences = built.probes.map((probe) => probe.sequence).toSorted((a, b) => a - b);
-	assert.equal(sequences.length, 4 * 500 + 4);
+	// `value` stops at its first hundred hits, racing threads or not; only
+	// what is sent takes a sequence number.
+	assert.equal(sequences.length, 100 + 4);
 	assert.deepEqual(sequences, sequences.map((_, index) => index));
 });
 
@@ -641,3 +651,66 @@ test("volatile char arrays still compile and run, in C and C++", (t) => {
 		assert.ok(built.probes.some((probe) => probe.name === "text"));
 	}
 });
+
+const perName = (probes) => {
+	const counts = {};
+	for (const probe of probes) counts[probe.name] = (counts[probe.name] ?? 0) + 1;
+	return counts;
+};
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	test(`${label}: a probe-heavy loop reports the first hundred hits of each probe`, (t) => {
+		const source = `#include <stdio.h>
+#include <pthread.h>
+static int f(int n) {
+	int y = n * 2;
+	return y;
+}
+static void *work(void *arg) {
+	for (int i = 0; i < 1000; i++) {
+		int z = f(i);
+		(void)z;
+	}
+	return arg;
+}
+int main(void) {
+	int last = 0;
+	for (int i = 0; i < 20000; i++) {
+		int x = f(i);
+		last = x;
+	}
+	printf("%d\\n", last);
+	pthread_t threads[8];
+	for (int i = 0; i < 8; i++) pthread_create(&threads[i], NULL, work, NULL);
+	for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang);
+		if (!built) return;
+		assert.match(built.stdout, /^39998\n/);
+		// 40,000 hits used to be 40,000 records; threads racing on one
+		// probe still stop at the bound.
+		const counts = perName(built.probes);
+		assert.equal(counts.x, 100);
+		assert.equal(counts.y, 100);
+		assert.equal(counts.z, 100);
+	});
+
+	test(`${label}: past the run-wide budget no probe reports anything`, (t) => {
+		const functions = Array.from({ length: 150 }, (_, n) =>
+			`static int f${n}(int i) {\n\tint v = i;\n\treturn v;\n}\n`).join("");
+		const source = `${functions}int main(void) {
+	int (*fs[150])(int) = {${Array.from({ length: 150 }, (_, n) => `f${n}`).join(", ")}};
+	for (int i = 0; i < 100; i++)
+		for (int k = 0; k < 150; k++) fs[k](i);
+	return 0;
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang);
+		if (!built) return;
+		assert.equal(built.probes.length, 10_000);
+	});
+}

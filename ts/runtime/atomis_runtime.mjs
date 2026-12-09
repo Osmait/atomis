@@ -10,6 +10,24 @@ const MARKER_START = "\u001e";
 const MARKER_END = "\u001f";
 let sequence = 0;
 
+// A probe in a hot loop must stop costing the program anything once nobody
+// will see it: the editor shows the first values of each probe, and the
+// server keeps a bounded number per run. Past either bound a probe returns
+// before formatting anything.
+const MAX_HITS_PER_PROBE = 100;
+const MAX_RECORDS = 10_000;
+const hits = new Map();
+let records = 0;
+
+function admit(probeId) {
+	if (records >= MAX_RECORDS) return false;
+	const seen = hits.get(probeId) ?? 0;
+	if (seen >= MAX_HITS_PER_PROBE) return false;
+	hits.set(probeId, seen + 1);
+	records++;
+	return true;
+}
+
 // Taken now, before any user module runs: a program that replaces these
 // globals must not change what (or whether) a preview runs.
 const { create, defineProperty, getOwnPropertyDescriptor, getPrototypeOf, keys } = Object;
@@ -118,6 +136,7 @@ function typeName(value) {
 }
 
 globalThis.__atomis_probe = (probeId, line, column, name, value) => {
+	if (!admit(probeId)) return;
 	const { preview, truncated } = truncate(renderPreview(value));
 	const record = {
 		protocolVersion: 1,

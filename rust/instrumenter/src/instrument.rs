@@ -782,6 +782,80 @@ mod tests {
         );
     }
 
+    /// Builds the instrumented entry with the real runtime and runs it the
+    /// way a session does, probe records on fd 3. Returns stdout and the
+    /// records, one JSON line each.
+    fn run_with_runtime(name: &str, source: &str) -> (String, Vec<String>) {
+        let output = instrument(source, "file:///main.rs", true, &[], 1, true);
+        let generated = output.generated.expect("generated");
+        let dir = std::env::temp_dir().join(format!("rustlive-run-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), &generated).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/atomis_runtime.rs"),
+            dir.join("atomis_runtime.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-O", "-o"])
+            .arg(dir.join("program"))
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc");
+        assert!(
+            compiled.status.success(),
+            "instrumented program does not compile:\n{}\n{generated}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = std::process::Command::new("sh")
+            .args(["-c", "exec \"$0\" 3>\"$1\""])
+            .arg(dir.join("program"))
+            .arg(dir.join("probes.ndjson"))
+            .output()
+            .expect("run");
+        let records = std::fs::read_to_string(dir.join("probes.ndjson")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        (
+            String::from_utf8_lossy(&ran.stdout).into_owned(),
+            records.lines().map(str::to_string).collect(),
+        )
+    }
+
+    fn count_named(records: &[String], name: &str) -> usize {
+        let needle = format!("\"name\":\"{name}\"");
+        records.iter().filter(|record| record.contains(&needle)).count()
+    }
+
+    #[test]
+    fn a_probe_heavy_loop_reports_the_first_hundred_hits_of_each_probe() {
+        let (stdout, records) = run_with_runtime(
+            "loop",
+            "fn f(n: u64) -> u64 {\n    let y = n * 2;\n    y\n}\nfn main() {\n    let mut last = 0;\n    for i in 0..20000 {\n        let x = f(i);\n        last = x;\n    }\n    println!(\"{last}\");\n    let threads: Vec<_> = (0..8)\n        .map(|_| std::thread::spawn(|| for i in 0..1000 { let z = f(i); std::hint::black_box(z); }))\n        .collect();\n    for thread in threads { thread.join().unwrap(); }\n}\n",
+        );
+        assert!(stdout.starts_with("39998\n"), "{stdout:?}");
+        // 40,000 hits used to be 40,000 records; threads racing on one
+        // probe still stop at the bound.
+        assert_eq!(count_named(&records, "y"), 100);
+        assert_eq!(count_named(&records, "x"), 100);
+        assert_eq!(count_named(&records, "z"), 100);
+    }
+
+    #[test]
+    fn past_the_run_wide_budget_no_probe_reports_anything() {
+        let functions: String = (0..150)
+            .map(|n| format!("fn f{n}(i: u32) -> u32 {{\n    let v = i;\n    v\n}}\n"))
+            .collect();
+        let calls: String = (0..150).map(|n| format!("f{n}, ")).collect();
+        let (_, records) = run_with_runtime(
+            "budget",
+            &format!(
+                "{functions}fn main() {{\n    let fs: [fn(u32) -> u32; 150] = [{calls}];\n    for i in 0..100 {{\n        for f in fs {{\n            f(i);\n        }}\n    }}\n}}\n"
+            ),
+        );
+        assert_eq!(records.len(), 10_000);
+    }
+
     #[test]
     fn cfg_gated_statements_keep_their_cfg() {
         must_compile(

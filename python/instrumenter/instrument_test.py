@@ -424,6 +424,30 @@ def _run_instrumented(source):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_a_probe_heavy_loop_finishes_with_its_probes_throttled(self):
+        stdout, records = _run_instrumented(
+            "def f(n): y=n*2; return y\n"
+            "for i in range(20000): x = f(i)\n"
+            "print(x)\n"
+        )
+        # The program's own output is untouched (the marker is the log's).
+        self.assertTrue(stdout.startswith("39998\n"), stdout)
+        by_probe = {}
+        for record in records:
+            by_probe[record["name"]] = by_probe.get(record["name"], 0) + 1
+        # 40,000 hits used to be 40,000 records (8 MB): the first hundred of
+        # each probe are what the editor can use.
+        self.assertEqual(by_probe, {"y": 100, "x": 100})
+        self.assertEqual([r["sequence"] for r in records], list(range(200)))
+
+    def test_the_run_wide_budget_stops_every_probe(self):
+        _, records = _run_instrumented(
+            "".join(f"def f{n}(i): v{n} = i; return v{n}\n" for n in range(150))
+            + "fs = [" + ", ".join(f"f{n}" for n in range(150)) + "]\n"
+            + "for i in range(100):\n    for f in fs: f(i)\n"
+        )
+        self.assertEqual(len(records), 10_000)
+
     def test_bytes_previews_slice_before_repr(self):
         stdout, records = _run_instrumented(
             "import time\n"

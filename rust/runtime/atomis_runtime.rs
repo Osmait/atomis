@@ -6,13 +6,34 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_PREVIEW: usize = 512;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOCK: Mutex<()> = Mutex::new(());
+
+/// A probe in a hot loop must stop costing the program anything once nobody
+/// will see it: the editor shows the first values of each probe, and the
+/// server keeps a bounded number per run. Past either bound a probe returns
+/// before formatting anything.
+const MAX_HITS_PER_PROBE: u32 = 100;
+const MAX_RECORDS: u32 = 10_000;
+static RECORDS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether this hit of a probe is still sent. `hits` is the probe site's
+/// own counter (a static in its `atomis_probe!` expansion), so there is no
+/// lookup; once a bound is reached a hit costs two relaxed loads.
+pub fn admit(hits: &AtomicU32) -> bool {
+    if RECORDS.load(Ordering::Relaxed) >= MAX_RECORDS
+        || hits.load(Ordering::Relaxed) >= MAX_HITS_PER_PROBE
+    {
+        return false;
+    }
+    hits.fetch_add(1, Ordering::Relaxed) < MAX_HITS_PER_PROBE
+        && RECORDS.fetch_add(1, Ordering::Relaxed) < MAX_RECORDS
+}
 
 /// No `unsafe` anywhere in here: this module becomes part of the user's
 /// crate, and `#![forbid(unsafe_code)]` there would refuse it. The probe
@@ -203,20 +224,26 @@ pub fn emit_log_loop(
 #[macro_export]
 macro_rules! atomis_probe {
     ($id:expr, $line:expr, $col:expr, $name:expr, $val:expr) => {{
-        #[allow(unused_imports)]
-        use $crate::__atomis_runtime::{DebugProbe as _, FallbackProbe as _};
-        let (preview, type_name) =
-            (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
-        $crate::__atomis_runtime::emit_probe(
-            $id,
-            $name,
-            $line,
-            $col,
-            preview,
-            &type_name,
-            ::std::mem::size_of_val($val),
-            ::std::mem::align_of_val($val),
-        );
+        // One counter per probe site. A static inside a generic function is
+        // still one item, shared by every instantiation, like the site.
+        static __ATOMIS_HITS: ::std::sync::atomic::AtomicU32 =
+            ::std::sync::atomic::AtomicU32::new(0);
+        if $crate::__atomis_runtime::admit(&__ATOMIS_HITS) {
+            #[allow(unused_imports)]
+            use $crate::__atomis_runtime::{DebugProbe as _, FallbackProbe as _};
+            let (preview, type_name) =
+                (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
+            $crate::__atomis_runtime::emit_probe(
+                $id,
+                $name,
+                $line,
+                $col,
+                preview,
+                &type_name,
+                ::std::mem::size_of_val($val),
+                ::std::mem::align_of_val($val),
+            );
+        }
     }};
 }
 

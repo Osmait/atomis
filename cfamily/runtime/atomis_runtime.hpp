@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <sstream>
@@ -48,6 +49,47 @@ inline void json_escape(std::string &out, std::string_view in) {
 			} else out += static_cast<char>(ch);
 		}
 	}
+}
+
+// A probe in a hot loop must stop costing the program anything once nobody
+// will see it: the editor shows the first values of each probe, and the
+// server keeps a bounded number per run. Past either bound a probe returns
+// before formatting anything.
+constexpr int max_hits_per_probe = 100;
+constexpr int max_records = 10000;
+constexpr std::size_t probe_slots = 4096;
+
+// Whether this hit of probe `id` is still sent. Each probe site passes its
+// own string literal, so the literal's address names the site: a lock-free
+// table (atomics only, safe from threads and signal handlers alike) finds
+// its counter without reading the string. Inline, so every translation
+// unit shares one table and one run-wide count.
+inline bool admit(const char *id) {
+	static std::atomic<const char *> ids[probe_slots];
+	static std::atomic<int> hits[probe_slots];
+	static std::atomic<int> records{0};
+	if (records.load(std::memory_order_relaxed) >= max_records) return false;
+	const auto start = static_cast<std::size_t>(
+	    (static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(id)) *
+	     0x9E3779B97F4A7C15ull) >> 52);
+	for (std::size_t step = 0; step < probe_slots; ++step) {
+		const std::size_t slot = (start + step) & (probe_slots - 1);
+		const char *owner = ids[slot].load(std::memory_order_acquire);
+		if (owner == nullptr) {
+			const char *expected = nullptr;
+			owner = ids[slot].compare_exchange_strong(expected, id,
+			                                          std::memory_order_acq_rel)
+			            ? id
+			            : expected;
+		}
+		if (owner != id) continue;
+		if (hits[slot].load(std::memory_order_relaxed) >= max_hits_per_probe ||
+		    hits[slot].fetch_add(1, std::memory_order_relaxed) >= max_hits_per_probe)
+			return false;
+		break;
+	}
+	// (A full table leaves only the run-wide bound.)
+	return records.fetch_add(1, std::memory_order_relaxed) < max_records;
 }
 
 inline void emit(const char *id, int line, int col, const char *name,
@@ -119,6 +161,7 @@ template <class T> std::string preview_of(const T &value, bool &truncated) {
 template <class T>
 void __atomis_probe(const char *id, int line, int col, const char *name,
                      const T &value) {
+	if (!__atomis::admit(id)) return;
 	bool truncated = false;
 	const std::string preview = __atomis::preview_of(value, truncated);
 	constexpr int bits =

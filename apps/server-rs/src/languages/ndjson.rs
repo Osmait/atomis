@@ -39,6 +39,9 @@ pub struct ProbeReader<'a> {
     events: u32,
     max_events: u32,
     on_event: Box<dyn FnMut(RawProbeEvent) + Send + 'a>,
+    /// Told once, when the run's records stop being kept.
+    on_truncated: Option<Box<dyn FnMut() + Send + 'a>>,
+    truncated: bool,
     pub error: Option<String>,
 }
 
@@ -50,12 +53,39 @@ impl<'a> ProbeReader<'a> {
             events: 0,
             max_events: 10_000,
             on_event,
+            on_truncated: None,
+            truncated: false,
             error: None,
         }
     }
 
+    /// What to do, once, when records start being dropped (see `truncate`).
+    pub fn on_truncated(mut self, notice: Box<dyn FnMut() + Send + 'a>) -> Self {
+        self.on_truncated = Some(notice);
+        self
+    }
+
+    /// Stops keeping records: whatever arrives from here on, including a
+    /// line already half read, is dropped unread. A program that probes
+    /// more than a run keeps is still a correct program — the cap ends
+    /// what it reports, never the program, and is no error.
+    pub fn truncate(&mut self) {
+        if self.truncated {
+            return;
+        }
+        self.truncated = true;
+        self.buffer = String::new();
+        if let Some(notice) = self.on_truncated.as_mut() {
+            notice();
+        }
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
     pub fn push(&mut self, chunk: &[u8]) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.truncated {
             return;
         }
         // Chunk boundaries land wherever the pipe cuts them; a multibyte
@@ -72,7 +102,7 @@ impl<'a> ProbeReader<'a> {
             if !line.is_empty() {
                 self.parse(line.to_string());
             }
-            if self.error.is_some() {
+            if self.error.is_some() || self.truncated {
                 return;
             }
         }
@@ -84,7 +114,7 @@ impl<'a> ProbeReader<'a> {
     fn parse(&mut self, line: String) {
         self.events += 1;
         if self.events > self.max_events {
-            self.error = Some("Probe event count exceeds run limit".into());
+            self.truncate();
             return;
         }
         match serde_json::from_str::<RawProbeEvent>(&line) {
@@ -97,6 +127,9 @@ impl<'a> ProbeReader<'a> {
     }
 
     pub fn end(&mut self) {
+        if self.truncated {
+            return;
+        }
         self.buffer.push_str(&self.decoder.finish());
         if self.error.is_none() && !self.buffer.trim().is_empty() {
             self.error = Some("Probe channel ended with partial NDJSON".into());
@@ -246,6 +279,35 @@ mod tests {
         reader.end();
         assert_eq!(reader.error, None);
         assert_eq!(seen.lock().expect("seen").as_slice(), ["señor 🎉"]);
+    }
+
+    #[test]
+    fn past_the_event_cap_records_are_dropped_without_an_error() {
+        let kept = Arc::new(Mutex::new(0u32));
+        let notices = Arc::new(Mutex::new(0u32));
+        let (kept_out, notices_out) = (Arc::clone(&kept), Arc::clone(&notices));
+        let mut reader = ProbeReader::new(Box::new(move |_| *kept_out.lock().expect("kept") += 1))
+            .on_truncated(Box::new(move || *notices_out.lock().expect("notices") += 1));
+        let line = probe_line("x");
+        for _ in 0..10_050 {
+            reader.push(line.as_bytes());
+        }
+        // A line cut in half by the end of the run is dropped too.
+        reader.push(&line.as_bytes()[..20]);
+        reader.end();
+        assert_eq!(reader.error, None);
+        assert!(reader.truncated());
+        assert_eq!(*kept.lock().expect("kept"), 10_000);
+        assert_eq!(*notices.lock().expect("notices"), 1);
+    }
+
+    #[test]
+    fn a_truncated_reader_forgets_a_half_read_line() {
+        let mut reader = ProbeReader::new(Box::new(|_| {}));
+        reader.push(&probe_line("x").as_bytes()[..20]);
+        reader.truncate();
+        reader.end();
+        assert_eq!(reader.error, None);
     }
 
     #[test]

@@ -56,6 +56,12 @@ pub struct StreamCallbacks<'a> {
     pub stdout: Option<TextSink<'a>>,
     pub stderr: Option<TextSink<'a>>,
     pub probe: Option<BytesSink<'a>>,
+    /// Called once when fd 3 passes `ProcessLimits::probe_bytes`. From then
+    /// on its bytes are read and dropped, and `probe` hears nothing more:
+    /// a program that probes more than a run keeps is still a correct
+    /// program, and runs on. Without it (a test runner's channel) the cap
+    /// ends the run as the `probes` limit.
+    pub probe_capped: Option<QuietSink<'a>>,
     /// Called once each time stdout/stderr go quiet for `QUIET_MS` after
     /// output arrived: a program waiting on typed input has stopped
     /// writing, and whatever is held back for a marker should show now.
@@ -591,8 +597,12 @@ async fn run_inner(
                             }
                             if probe_bytes > options.limits.probe_bytes {
                                 probe_capped = true;
-                                result.limit = Some("probes");
-                                terminate(&mut terminating, &mut backstop);
+                                if let Some(cb) = callbacks.probe_capped.as_mut() {
+                                    cb();
+                                } else {
+                                    result.limit = Some("probes");
+                                    terminate(&mut terminating, &mut backstop);
+                                }
                             }
                         }
                     }
@@ -933,6 +943,45 @@ mod tests {
             "kept {} bytes for a 10000-byte limit",
             result.stdout.len()
         );
+    }
+
+    /// Writes 3 MB to fd 3 (three times the cap), then says so on stdout.
+    const PROBE_FLOOD: &str = "yes 0123456789abcdef0123456789abcdef | head -c 3000000 >&3; echo done";
+
+    #[tokio::test]
+    async fn past_the_probe_cap_the_program_runs_on_and_fd3_keeps_draining() {
+        let forwarded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let capped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (forwarded_in, capped_in) = (std::sync::Arc::clone(&forwarded), std::sync::Arc::clone(&capped));
+        let mut options = options(10_000, 1024);
+        options.probe_fd = true;
+        options.callbacks.probe = Some(Box::new(move |chunk: &[u8]| {
+            forwarded_in.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+        }));
+        options.callbacks.probe_capped = Some(Box::new(move || {
+            capped_in.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let result = run("sh", &["-c".into(), PROBE_FLOOD.into()], options).await;
+        // Not ended, not an error: the writer blocked on a pipe nobody read
+        // would never have reached its `echo`.
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.limit, None);
+        assert!(!result.timed_out);
+        assert_eq!(result.stdout, "done\n");
+        assert_eq!(capped.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let kept = forwarded.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(kept <= 1024 * 1024 + 16 * 1024, "forwarded {kept} bytes past the cap");
+    }
+
+    #[tokio::test]
+    async fn without_a_cap_handler_the_probe_cap_still_ends_the_run() {
+        // A test runner's channel: its records are its results, and a cut
+        // one would be a wrong report rather than fewer values.
+        let mut options = options(10_000, 1024);
+        options.probe_fd = true;
+        options.callbacks.probe = Some(Box::new(|_: &[u8]| {}));
+        let result = run("sh", &["-c".into(), PROBE_FLOOD.into()], options).await;
+        assert_eq!(result.limit, Some("probes"));
     }
 
     #[tokio::test]

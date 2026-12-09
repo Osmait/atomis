@@ -15,13 +15,42 @@ import (
 
 const __atomisMaxPreview = 512
 
+// A probe in a hot loop must stop costing the program anything once nobody
+// will see it: the editor shows the first values of each probe, and the
+// server keeps a bounded number per run. Past either bound a probe returns
+// before formatting anything.
+const (
+	__atomisMaxHitsPerProbe = 100
+	__atomisMaxRecords      = 10_000
+)
+
 var (
 	__atomisSequence atomic.Uint64
 	__atomisLock     sync.Mutex
 	__atomisFd1      = os.Stdout
 	__atomisFd2      = os.Stderr
 	__atomisFd3      = os.NewFile(3, "atomis-probes")
+	// probe id -> *atomic.Int32. Goroutines probe at once; after the first
+	// hit of an id its counter is a lock-free load away.
+	__atomisHits    sync.Map
+	__atomisRecords atomic.Int64
 )
+
+// __atomisAdmit reports whether this hit of probeID is still sent.
+func __atomisAdmit(probeID string) bool {
+	if __atomisRecords.Load() >= __atomisMaxRecords {
+		return false
+	}
+	counter, ok := __atomisHits.Load(probeID)
+	if !ok {
+		counter, _ = __atomisHits.LoadOrStore(probeID, new(atomic.Int32))
+	}
+	hits := counter.(*atomic.Int32)
+	if hits.Load() >= __atomisMaxHitsPerProbe || hits.Add(1) > __atomisMaxHitsPerProbe {
+		return false
+	}
+	return __atomisRecords.Add(1) <= __atomisMaxRecords
+}
 
 func __atomisEscape(builder *strings.Builder, value string) {
 	for _, r := range value {
@@ -365,6 +394,9 @@ func __atomisLayout(value any) string {
 }
 
 func __atomis_probe(probeID string, line int, column int, name string, value any) {
+	if !__atomisAdmit(probeID) {
+		return
+	}
 	sequence := __atomisSequence.Add(1) - 1
 	preview, truncated := __atomisTruncate(__atomisPreview(value))
 	typeName := fmt.Sprintf("%T", value)

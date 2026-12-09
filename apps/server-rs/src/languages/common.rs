@@ -298,6 +298,27 @@ pub(crate) fn lock_parser<'m, 'p>(parser: &'m std::sync::Mutex<MarkerParser<'p>>
     parser.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A run's probe reader: fed by the fd-3 callback, and truncated by the one
+/// the supervisor calls when fd 3 passes its byte cap — hence the lock.
+/// Either cap, by bytes or by count, sends the truncation notice once.
+pub(crate) fn probe_reader<'a>(
+    forwarder: &'a mut ProbeForwarder,
+    events: &Events,
+) -> std::sync::Mutex<ProbeReader<'a>> {
+    let notice = events.clone();
+    std::sync::Mutex::new(
+        ProbeReader::new(Box::new(move |event| forwarder.forward(event))).on_truncated(Box::new(
+            move || {
+                let _ = notice.send(crate::languages::runtime::probes_truncated_notice());
+            },
+        )),
+    )
+}
+
+pub(crate) fn lock_reader<'m, 'p>(reader: &'m std::sync::Mutex<ProbeReader<'p>>) -> std::sync::MutexGuard<'m, ProbeReader<'p>> {
+    reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub struct ExecuteConfig {
     pub command: String,
     pub sandbox: Option<std::sync::Arc<crate::exec::sandbox::SandboxPolicy>>,
@@ -362,11 +383,10 @@ pub async fn execute_program(
     let stderr_parser = std::sync::Mutex::new(stderr_parser);
     let interactive = matches!(config.stdin, supervisor::Stdin::Live(_));
     let (result, probe_error) = {
-        let forwarder = &mut forwarder;
-        let mut probe_reader = ProbeReader::new(Box::new(move |event| forwarder.forward(event)));
+        let probe_reader = probe_reader(&mut forwarder, events);
         let stdout_ref = &stdout_parser;
         let stderr_ref = &stderr_parser;
-        let reader_ref = &mut probe_reader;
+        let reader_ref = &probe_reader;
         let parse_stdout = config.parse_stdout_markers;
         let result = supervisor::run_with_stdin(
             &config.command,
@@ -392,7 +412,8 @@ pub async fn execute_program(
                         }
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock_parser(stderr_ref).push(chunk))),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
+                    probe: Some(Box::new(move |chunk: &[u8]| lock_reader(reader_ref).push(chunk))),
+                    probe_capped: Some(Box::new(move || lock_reader(reader_ref).truncate())),
                     quiet: interactive.then(|| -> supervisor::QuietSink<'_> {
                         Box::new(move || {
                             lock_parser(stdout_ref).release();
@@ -404,6 +425,7 @@ pub async fn execute_program(
             config.stdin,
         )
         .await;
+        let mut probe_reader = lock_reader(&probe_reader);
         probe_reader.end();
         (result, probe_reader.error.clone())
     };
@@ -625,5 +647,121 @@ mod aborted_message_tests {
         let message = aborted_message("", &whole).expect("a message");
         assert!(message.ends_with("Assertion failed at the end."), "{message}");
         assert_eq!(message.chars().count(), 1200);
+    }
+}
+
+#[cfg(test)]
+mod probe_cap_tests {
+    use super::*;
+
+    struct Ran {
+        outcome: Option<crate::languages::runtime::RunnerOutcome>,
+        probe_error: Option<String>,
+        stdout: String,
+        probes: usize,
+        notices: Vec<AppDiagnostic>,
+    }
+
+    /// Runs `command` the way every runner runs a program, and sorts what
+    /// it reported.
+    async fn execute(command: &str, args: Vec<String>, env: Vec<(String, String)>) -> Ran {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let execution = execute_program(
+            &[],
+            &HashMap::new(),
+            &cancel,
+            &events,
+            ExecuteConfig {
+                command: command.to_string(),
+                sandbox: None,
+                args,
+                cwd: std::env::temp_dir(),
+                env,
+                timeout_ms: 30_000,
+                parse_stdout_markers: true,
+                stdin: supervisor::Stdin::Null,
+            },
+        )
+        .await;
+        let mut metrics = RunResult::default();
+        let outcome = classify_execution(&mut metrics, &execution, &cancel);
+        drop(events);
+        let mut ran = Ran {
+            outcome,
+            probe_error: execution.probe_error,
+            stdout: String::new(),
+            probes: 0,
+            notices: Vec::new(),
+        };
+        while let Some(event) = received.recv().await {
+            match event {
+                RunnerEvent::Probe { .. } => ran.probes += 1,
+                RunnerEvent::Output { stream: Stream::Stdout, chunk, .. } => ran.stdout.push_str(&chunk),
+                RunnerEvent::Diagnostic { owner, diagnostics } if owner == "probes" => {
+                    ran.notices.extend(diagnostics);
+                }
+                _ => {}
+            }
+        }
+        ran
+    }
+
+    #[tokio::test]
+    async fn a_run_past_the_probe_caps_finishes_normally_with_one_notice() {
+        // Three times the bytes a run keeps, in valid records: what an
+        // unthrottled runtime in a hot loop used to send. The run was killed
+        // and shown as a runtime error ("probes limit exceeded").
+        let line = r#"{"protocolVersion":1,"kind":"probe_value","probeId":"p","name":"x","line":1,"column":1,"typeName":"int","preview":"1","truncated":false,"sequence":0}"#;
+        let script = format!("yes '{line}' | head -n 20000 >&3; echo done");
+        let ran = execute("sh", vec!["-c".into(), script], Vec::new()).await;
+        assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
+        assert_eq!(ran.probe_error, None);
+        assert_eq!(ran.stdout, "done\n");
+        assert!(ran.probes > 0 && ran.probes < 20_000, "{} probes kept", ran.probes);
+        assert_eq!(ran.notices.len(), 1);
+        assert_eq!(ran.notices[0].severity, Severity::Information);
+        assert!(ran.notices[0].message.starts_with("Inline values truncated"));
+    }
+
+    /// The issue's repro, through the real Python instrumenter and runtime:
+    /// 40,000 probe hits were killed around iteration 2,500.
+    #[tokio::test]
+    async fn the_python_probe_heavy_loop_prints_and_succeeds() {
+        let have_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !have_python {
+            return;
+        }
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = std::env::temp_dir().join(format!("atomis-probe-cap-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("source.py"),
+            "def f(n): y=n*2; return y\nfor i in range(20000): x = f(i)\nprint(x)\n",
+        )
+        .unwrap();
+        let instrumented = std::process::Command::new("python3")
+            .arg(repo.join("python/instrumenter/pylive_instrument.py"))
+            .args(["--input", "source.py", "--output", "main.py", "--source-map", "map.json"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(instrumented.status.success(), "{}", String::from_utf8_lossy(&instrumented.stderr));
+        std::fs::copy(repo.join("python/runtime/sitecustomize.py"), dir.join("sitecustomize.py")).unwrap();
+        let ran = execute(
+            "python3",
+            vec![dir.join("main.py").to_string_lossy().into_owned()],
+            vec![("PYTHONPATH".into(), dir.to_string_lossy().into_owned())],
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
+        assert_eq!(ran.probe_error, None);
+        assert_eq!(ran.stdout, "39998\n");
+        // The first hundred values of each of the two probes.
+        assert_eq!(ran.probes, 200);
     }
 }

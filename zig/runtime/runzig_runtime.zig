@@ -26,6 +26,31 @@ const MAX_EVENT = 64 * 1024;
 var lock: std.atomic.Mutex = .unlocked;
 var sequence: std.atomic.Value(u64) = .init(0);
 
+// A probe in a hot loop must stop costing the program anything once nobody
+// will see it: the editor shows the first values of each probe, and the
+// server keeps a bounded number per run. Past either bound a probe returns
+// before formatting anything.
+const MAX_HITS_PER_PROBE = 100;
+const MAX_RECORDS = 10_000;
+var records: std.atomic.Value(u32) = .init(0);
+
+/// One counter per probe id, which is comptime: no lookup at run time. The
+/// struct captures the id, so each id is its own type with its own `hits`.
+fn ProbeHits(comptime probe_id: []const u8) type {
+    return struct {
+        const id = probe_id;
+        var hits: std.atomic.Value(u32) = .init(0);
+    };
+}
+
+/// Whether this hit of `probe_id` is still sent. Threads may race here;
+/// the atomics keep both bounds.
+fn admit(comptime probe_id: []const u8) bool {
+    const hits = &ProbeHits(probe_id).hits;
+    if (records.load(.monotonic) >= MAX_RECORDS or hits.load(.monotonic) >= MAX_HITS_PER_PROBE) return false;
+    return hits.fetchAdd(1, .monotonic) < MAX_HITS_PER_PROBE and records.fetchAdd(1, .monotonic) < MAX_RECORDS;
+}
+
 extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
 
 /// One write(2). On Linux without libc, straight to the kernel: the
@@ -264,6 +289,7 @@ fn appendLayout(event_writer: *std.Io.Writer, value_ptr: anytype) !void {
 }
 
 fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
+    if (!admit(probe_id)) return;
     var preview_buffer: [MAX_PREVIEW]u8 = undefined;
     var preview_writer: std.Io.Writer = .fixed(preview_buffer[0 .. MAX_PREVIEW - 8]);
     var truncated = false;
@@ -414,4 +440,25 @@ test "comptime integers past 128 bits compile and observe nothing" {
     var emit_marker = false;
     _ = &emit_marker;
     if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "big" }, big);
+}
+
+test "each probe sends its first hundred hits, and a run its first ten thousand" {
+    var first: u32 = 0;
+    for (0..150) |_| {
+        if (admit("probe-a")) first += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 100), first);
+    // Another id has a counter of its own.
+    try std.testing.expect(admit("probe-b"));
+    // A hundred and one more ids of a hundred hits each overrun the run.
+    @setEvalBranchQuota(100_000);
+    var admitted: u32 = 0;
+    inline for (0..101) |n| {
+        for (0..MAX_HITS_PER_PROBE) |_| {
+            if (admit(std.fmt.comptimePrint("budget-{d}", .{n}))) admitted += 1;
+        }
+    }
+    try std.testing.expect(admitted < 101 * MAX_HITS_PER_PROBE);
+    try std.testing.expect(records.load(.monotonic) >= MAX_RECORDS);
+    try std.testing.expect(!admit("probe-c"));
 }

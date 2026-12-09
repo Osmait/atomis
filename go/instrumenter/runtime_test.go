@@ -89,6 +89,74 @@ func previewsByName(records []probeRecord) map[string]probeRecord {
 	return byName
 }
 
+func TestRuntimeThrottlesAProbeHeavyLoop(t *testing.T) {
+	stdout, records := runWithRuntime(t, `package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func f(n int) int {
+	y := n * 2
+	return y
+}
+
+func main() {
+	last := 0
+	for i := 0; i < 20000; i++ {
+		x := f(i)
+		last = x
+	}
+	fmt.Println(last)
+	var group sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for i := 0; i < 1000; i++ {
+				z := f(i)
+				_ = z
+			}
+		}()
+	}
+	group.Wait()
+}
+`)
+	if !strings.HasPrefix(stdout, "39998\n") {
+		t.Fatalf("program output changed: %q", stdout)
+	}
+	counts := map[string]int{}
+	for _, record := range records {
+		counts[record.Name]++
+	}
+	// 40,000 hits used to be 40,000 records; goroutines racing on one
+	// probe still stop at the bound.
+	for name, want := range map[string]int{"x": 100, "y": 100, "z": 100, "last": 1} {
+		if counts[name] != want {
+			t.Fatalf("%s: %d records, want %d (%v)", name, counts[name], want, counts)
+		}
+	}
+}
+
+func TestRuntimeRunWideBudgetStopsEveryProbe(t *testing.T) {
+	var source strings.Builder
+	source.WriteString("package main\n\n")
+	for n := 0; n < 150; n++ {
+		source.WriteString("func f" + strconv.Itoa(n) + "(i int) int {\n\tv := i\n\treturn v\n}\n\n")
+	}
+	source.WriteString("func main() {\n\tfs := []func(int) int{")
+	for n := 0; n < 150; n++ {
+		source.WriteString("f" + strconv.Itoa(n) + ", ")
+	}
+	source.WriteString("}\n\tfor i := 0; i < 100; i++ {\n\t\tfor _, f := range fs {\n\t\t\tf(i)\n\t\t}\n\t}\n}\n")
+	_, records := runWithRuntime(t, source.String())
+	// fs itself, then ten thousand values of the 15,000 hits of v.
+	if len(records) != 10_000 {
+		t.Fatalf("%d records, want 10000", len(records))
+	}
+}
+
 func TestRuntimePreviewsAreBounded(t *testing.T) {
 	stdout, records := runWithRuntime(t, `package main
 
