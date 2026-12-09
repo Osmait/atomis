@@ -357,8 +357,71 @@ pub fn instrumenter_path(language: Language) -> PathBuf {
     project_root().join(pack(language).instrumenter)
 }
 
+/// Variables every process of a `language` session needs, sandboxed or
+/// not: the runner, dependency commands and the language server alike, so
+/// they agree on where things are.
+///
+/// * Go never switches toolchains. A module that wants a newer Go made
+///   `go get` download one into the workspace and rewrite go.mod's `go`
+///   line; every later build (offline) then asked for a toolchain it could
+///   not fetch, and the workspace stayed broken. With `local` the add fails
+///   instead, saying which Go the module needs.
+/// * Cargo keeps its registry in the workspace. The image's CARGO_HOME is
+///   root-owned, and the sandbox already redirected it here: without the
+///   sandbox `cargo fetch` failed on it, and rust-analyzer (which did not
+///   get the redirect) could not load any workspace with a dependency.
+pub fn toolchain_env(language: Language, root: &Path) -> Vec<(String, String)> {
+    match language {
+        Language::Go => vec![("GOTOOLCHAIN".into(), "local".into())],
+        Language::Rust => vec![(
+            "CARGO_HOME".into(),
+            root.join(".cargo-home").to_string_lossy().into_owned(),
+        )],
+        _ => Vec::new(),
+    }
+}
+
 pub fn lsp_args(language: Language, root: &Path) -> Vec<String> {
     (pack(language).lsp_args)(root)
+}
+
+/// The template's `requires-python` floor, exactly as shipped.
+const TEMPLATE_PYTHON_FLOOR: &str = "requires-python = \">=3.9\"";
+
+/// `text` with the template floor raised to `version` ("3.13"), or `None`
+/// when the line is not the template's any more (the user's to keep).
+fn with_python_floor(text: &str, version: &str) -> Option<String> {
+    let floor = format!("requires-python = \">={version}\"");
+    if floor == TEMPLATE_PYTHON_FLOOR || !text.lines().any(|line| line.trim() == TEMPLATE_PYTHON_FLOOR) {
+        return None;
+    }
+    Some(
+        text.lines()
+            .map(|line| if line.trim() == TEMPLATE_PYTHON_FLOOR { floor.as_str() } else { line })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if text.ends_with('\n') { "\n" } else { "" },
+    )
+}
+
+/// The `major.minor` of the python3 sessions run, asked once.
+async fn python_minor() -> Option<&'static str> {
+    static VERSION: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    VERSION
+        .get_or_init(|| async {
+            let output = tokio::process::Command::new("python3")
+                .args(["-c", "import sys; print('%d.%d' % sys.version_info[:2])"])
+                .output()
+                .await
+                .ok()?;
+            let version = String::from_utf8(output.stdout).ok()?.trim().to_string();
+            (output.status.success()
+                && version.split('.').count() == 2
+                && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+            .then_some(version)
+        })
+        .await
+        .as_deref()
 }
 
 /// Copies the per-language session template files into a fresh session root.
@@ -484,6 +547,28 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 root.join("pyproject.toml"),
             )
             .await?;
+            // The template's floor is the oldest Python Atomis runs on, which
+            // made uv resolve for every version since: a package that needs
+            // a newer one was "unsatisfiable" on a machine that has it. The
+            // floor becomes the interpreter actually here — also in
+            // workspaces made before, as long as the line is still ours.
+            let manifest = root.join("pyproject.toml");
+            if let (Some(version), Ok(text)) = (python_minor().await, beneath::read(root, &manifest).await) {
+                let text = String::from_utf8_lossy(&text);
+                if let Some(updated) = with_python_floor(&text, version) {
+                    beneath::write(root, &manifest, updated, None).await?;
+                }
+            }
+            // pyright looks for packages in the interpreter it finds, not in
+            // the workspace's venv, so everything the Dependencies tab
+            // installed showed as unresolved.
+            beneath::write(
+                root,
+                &root.join("pyrightconfig.json"),
+                "{\n\t\"venvPath\": \".\",\n\t\"venv\": \".venv\"\n}\n",
+                None,
+            )
+            .await?;
         }
         Language::C => {
             copy(
@@ -505,4 +590,18 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
 
 pub fn all_languages() -> impl Iterator<Item = Language> {
     LANGUAGES.iter().copied()
+}
+
+#[cfg(test)]
+mod python_floor_tests {
+    #[test]
+    fn the_template_python_floor_follows_the_interpreter_and_a_users_is_kept() {
+        let template = "[project]\nname = \"x\"\nrequires-python = \">=3.9\"\ndependencies = []\n";
+        assert_eq!(
+            super::with_python_floor(template, "3.13").as_deref(),
+            Some("[project]\nname = \"x\"\nrequires-python = \">=3.13\"\ndependencies = []\n")
+        );
+        assert_eq!(super::with_python_floor(template, "3.9"), None);
+        assert_eq!(super::with_python_floor("requires-python = \">=3.11\"\n", "3.13"), None);
+    }
 }
