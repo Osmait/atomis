@@ -946,7 +946,10 @@ mod create_tests {
     /// went through this path.
     #[tokio::test]
     async fn a_scratch_session_can_be_created_and_destroyed() {
-        let manager = super::SessionManager::new();
+        let mut manager = super::SessionManager::new();
+        // Never the real sessions root: initialize() sweeps it, and a
+        // running server's sessions live there.
+        manager.root = std::env::temp_dir().join(format!("atomis-create-test-{}", crate::util::random_hex(8)));
         manager.initialize().await.expect("sessions root");
         let created = manager
             .create(crate::protocol::Language::Py, crate::protocol::WorkspaceScaffold::Minimal, None)
@@ -956,6 +959,7 @@ mod create_tests {
         assert!(root.join("src").is_dir());
         manager.destroy(&created.session_id).await;
         assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&manager.root);
     }
 }
 
