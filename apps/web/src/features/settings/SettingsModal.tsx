@@ -1,5 +1,5 @@
 import type React from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Language } from "@atomis/protocol";
 import { WEB_LANGUAGE_PACKS } from "../editor/languagePacks.js";
 import { VALUE_FMTS, type ValueFmt } from "../../shared/lib/lowlevel.js";
@@ -122,12 +122,39 @@ function ThemePreview({ palette }: { palette: Palette }): React.JSX.Element {
 	);
 }
 
+/**
+ * Keeps Tab inside the dialog: past the last control it wraps to the first
+ * and back, instead of walking into the page behind the backdrop.
+ */
+function trapTab(event: KeyboardEvent, dialog: HTMLElement | null): void {
+	if (!dialog) return;
+	const focusable = [
+		...dialog.querySelectorAll<HTMLElement>(
+			"button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex='-1'])",
+		),
+	];
+	const first = focusable[0];
+	const last = focusable.at(-1);
+	if (!first || !last) return;
+	const active = document.activeElement;
+	const inside = active instanceof Node && dialog.contains(active);
+	if (event.shiftKey && (active === first || !inside)) {
+		event.preventDefault();
+		last.focus();
+	} else if (!event.shiftKey && (active === last || !inside)) {
+		event.preventDefault();
+		first.focus();
+	}
+}
+
 function ToggleRow({ toggle }: { toggle: Toggle }): React.JSX.Element {
 	return (
 		<button
+			aria-checked={toggle.on}
 			className="settings-toggle"
 			disabled={toggle.disabled}
 			onClick={toggle.act}
+			role="switch"
 		>
 			<span className="settings-toggle-label">{toggle.label}</span>
 			{toggle.hint && (
@@ -163,6 +190,24 @@ export function SettingsModal({
 	onClose,
 }: SettingsModalProps): React.JSX.Element {
 	const [tab, setTab] = useState<TabId>("run");
+	const dialogRef = useRef<HTMLDivElement>(null);
+	// Where focus was when the dialog opened — usually the editor. Read on
+	// the first render, before the effect below moves focus into the dialog.
+	const [returnFocus] = useState(() =>
+		document.activeElement instanceof HTMLElement
+			? document.activeElement
+			: undefined,
+	);
+
+	// Take focus on open and give it back on close: otherwise the editor
+	// keeps it behind the backdrop, and keystrokes (vim's above all) edit
+	// code nobody can see.
+	useEffect(() => {
+		dialogRef.current
+			?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+			?.focus();
+		return () => returnFocus?.focus();
+	}, [returnFocus]);
 
 	const [capturing, setCapturing] = useState(false);
 	// Measuring every family touches the canvas, so do it once per opening
@@ -177,6 +222,8 @@ export function SettingsModal({
 				// otherwise there would be no way to change your mind.
 				if (capturing) setCapturing(false);
 				else onClose();
+			} else if (event.key === "Tab") {
+				trapTab(event, dialogRef.current);
 			}
 		};
 		window.addEventListener("keydown", onKey, true);
@@ -214,8 +261,10 @@ export function SettingsModal({
 				className="settings-modal"
 				onClick={(event) => event.stopPropagation()}
 				onKeyDown={() => {}}
+				ref={dialogRef}
 				role="dialog"
 				aria-label="Settings"
+				aria-modal="true"
 			>
 				<header className="settings-header">
 					<Lucide icon="settings" size={15} />
@@ -254,6 +303,7 @@ export function SettingsModal({
 								<div className="settings-pills fmt-switch">
 									{VALUE_FMTS.map((fmt, index) => (
 										<button
+											aria-pressed={valueFmt === fmt}
 											className={valueFmt === fmt ? "active" : ""}
 											key={fmt}
 											onClick={() => onValueFmt(fmt)}
@@ -314,6 +364,7 @@ export function SettingsModal({
 								>
 									{APP_THEMES.map((entry) => (
 										<button
+											aria-pressed={theme === entry.id}
 											className={`theme-card${theme === entry.id ? " active" : ""}`}
 											key={entry.id}
 											onClick={() => onTheme(entry.id)}
@@ -347,6 +398,7 @@ export function SettingsModal({
 											const here = installed.has(entry.id);
 											return (
 												<button
+													aria-pressed={font === entry.id}
 													className={`font-card${font === entry.id ? " active" : ""}${here ? "" : " missing"}`}
 													key={entry.id}
 													onClick={() => onFont(entry.id)}
@@ -367,6 +419,7 @@ export function SettingsModal({
 									<span>Size</span>
 									{APP_SIZES.map((size) => (
 										<button
+											aria-pressed={fontSize === size}
 											className={fontSize === size ? "active" : ""}
 											key={size}
 											onClick={() => onSize(size)}
@@ -410,6 +463,7 @@ export function SettingsModal({
 							<div className="settings-pills">
 								{LEADER_OPTIONS.map((option) => (
 									<button
+										aria-pressed={leader === option.key}
 										className={leader === option.key ? "active" : ""}
 										key={option.key}
 										onClick={() => onLeader(option.key)}

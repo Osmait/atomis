@@ -27,6 +27,7 @@ import {
 	updateInlineValue,
 	type InlineValue,
 } from "../../shared/lib/runtimeState.js";
+import { appendOutput } from "../../shared/lib/terminalFolds.js";
 import { applyRemotePreferences } from "../../shared/stores/storage.js";
 import type { LogSourceLocation, ProjectFile, ProjectFilesReader, TerminalEntry } from "../../shared/types.js";
 
@@ -238,17 +239,14 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 					| LogSourceLocation
 					| undefined;
 				setOutput((previous) =>
-					[
-						...previous,
-						{
-							stream: event.stream,
-							category: event.category,
-							chunk: event.chunk,
-							receivedAt: performance.now(),
-							seq: ++outputSeqRef.current,
-							...(sourceLocation ? { sourceLocation } : {}),
-						},
-					].slice(-500),
+					appendOutput(previous, {
+						stream: event.stream,
+						category: event.category,
+						chunk: event.chunk,
+						receivedAt: performance.now(),
+						seq: ++outputSeqRef.current,
+						...(sourceLocation ? { sourceLocation } : {}),
+					}),
 				);
 			} else if (event.type === "diagnostics") {
 				const projectDiagnostics = event.diagnostics as ProjectDiagnostic[];
@@ -380,16 +378,13 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 	 * a program reading a pipe does not echo it. */
 	const echoInput = useCallback((text: string): void => {
 		setOutput((previous) =>
-			[
-				...previous,
-				{
-					stream: "stdout" as const,
-					category: "input" as const,
-					chunk: text,
-					receivedAt: performance.now(),
-					seq: ++outputSeqRef.current,
-				},
-			].slice(-500),
+			appendOutput(previous, {
+				stream: "stdout",
+				category: "input",
+				chunk: text,
+				receivedAt: performance.now(),
+				seq: ++outputSeqRef.current,
+			}),
 		);
 	}, []);
 

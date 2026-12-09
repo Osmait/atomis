@@ -15,6 +15,11 @@ import {
 	type OwnedDiagnostic,
 } from "../../shared/lib/diagnostics.js";
 import { groupLogsByLine } from "../../shared/lib/inlineLogs.js";
+import {
+	codeBlock,
+	escapeMarkdown,
+	inlineCode,
+} from "../../shared/lib/markdown.js";
 import type { TerminalEntry } from "../../shared/types.js";
 import { FAILING_STATUSES } from "../../shared/lib/runSummary.js";
 import type { InlineValue } from "../../shared/lib/runtimeState.js";
@@ -133,7 +138,9 @@ export function useEditorDecorations(options: EditorDecorationOptions): void {
 										inlineClassNameAffectsLetterSpacing: true,
 									},
 									hoverMessage: {
-										value: `**${value?.name}**: \`${value?.typeName}\`\n\n${value?.history.map((entry) => `- \`${entry}\``).join("\n") ?? ""}`,
+										// Names, types and values come from the program: escaped,
+										// so `<int>` or a backtick in them render as written.
+										value: `**${escapeMarkdown(value?.name ?? "")}**: ${inlineCode(value?.typeName ?? "")}\n\n${value?.history.map((entry) => `- ${inlineCode(entry)}`).join("\n") ?? ""}`,
 									},
 								}
 							: {}),
@@ -210,7 +217,11 @@ export function useEditorDecorations(options: EditorDecorationOptions): void {
 							monaco.editor.TrackedRangeStickiness.NeverGrowsWhenTypingAtEdges,
 						className: `error-lens-line error-lens-${primary.severity}`,
 						linesDecorationsClassName: `error-lens-glyph error-lens-glyph-${primary.severity}`,
-						hoverMessage: { value: `**${primary.owner}** — ${message}` },
+						// Compiler text is not Markdown: `<int>` would vanish as a
+						// tag and `![](…)` would fetch an image.
+						hoverMessage: {
+							value: `**${escapeMarkdown(primary.owner)}** — ${escapeMarkdown(message)}`,
+						},
 						overviewRuler: {
 							color,
 							position: monaco.editor.OverviewRulerLane.Right,
@@ -270,7 +281,7 @@ export function useEditorDecorations(options: EditorDecorationOptions): void {
 							},
 							hoverMessage: {
 								value: log.history
-									.map((item) => `- \`${item}\``)
+									.map((item) => `- ${inlineCode(item)}`)
 									.join("\n"),
 							},
 						},
@@ -351,7 +362,7 @@ export function useEditorDecorations(options: EditorDecorationOptions): void {
 					...(result?.message
 						? {
 								hoverMessage: {
-									value: `**${test.name}**\n\n\`\`\`\n${result.message}\n\`\`\``,
+									value: `**${escapeMarkdown(test.name)}**\n\n${codeBlock(result.message)}`,
 								},
 							}
 						: {}),

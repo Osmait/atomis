@@ -47,6 +47,31 @@ const BRACKETS: Record<string, { open: string; close: string }> = {
 
 const QUOTES = new Set(['"', "'", "`"]);
 
+/**
+ * Keys that arrive on their own before the character they modify. Typing
+ * `"` is a Shift keydown first, so a prompt that reads "the next key" has
+ * to look past these.
+ */
+const MODIFIER_KEYS: ReadonlySet<string> = new Set([
+	"Shift",
+	"Control",
+	"Alt",
+	"AltGraph",
+	"Meta",
+	"CapsLock",
+	"Dead",
+]);
+
+/**
+ * What a one-key prompt (gsc's "surround with:") does with a keydown:
+ * `undefined` to keep waiting — a modifier on its own is the user still
+ * reaching for the key — otherwise close, with the character typed, if any.
+ */
+export function promptKey(key: string): { char?: string } | undefined {
+	if (MODIFIER_KEYS.has(key)) return undefined;
+	return key.length === 1 ? { char: key } : {};
+}
+
 export function surroundPairFor(char: string): SurroundPair | undefined {
 	const bracket = BRACKETS[char];
 	if (bracket)

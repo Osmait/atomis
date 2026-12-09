@@ -7,7 +7,9 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
+import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES } from "@atomis/protocol";
 import {
+	exceedsRuntimeLimits,
 	HIDDEN_PAUSE_MS,
 	INACTIVE_PAUSE_MS,
 	shouldPauseForIdle,
@@ -316,6 +318,35 @@ describe("useRuntimeSocket", () => {
 		await act(() => vi.advanceTimersByTimeAsync(30_000));
 		expect(socket()?.readyState).toBe(3);
 		hide(false);
+	});
+});
+
+const update = (source: string) => ({ type: "document.update", version: 2, path: "main.zig", source });
+
+describe("exceedsRuntimeLimits", () => {
+	test("measures the escaped JSON frame, not just the source", () => {
+		// 600 KiB of control characters: inside the 1 MiB source limit, but
+		// each one is six bytes once escaped (\u0001), far past the frame.
+		const source = "\u0001".repeat(600 * 1024);
+		expect(new TextEncoder().encode(source).length).toBeLessThan(MAX_SOURCE_BYTES);
+		expect(JSON.stringify(update(source)).length).toBeGreaterThan(MAX_RUNTIME_MESSAGE_BYTES);
+		expect(exceedsRuntimeLimits(update(source))).toBe(true);
+	});
+
+	test("still refuses a source past 1 MiB", () => {
+		expect(exceedsRuntimeLimits(update("é".repeat(MAX_SOURCE_BYTES / 2 + 1)))).toBe(true);
+	});
+
+	test("lets ordinary and large-but-fitting files through", () => {
+		expect(exceedsRuntimeLimits(update("const x = 1;\n"))).toBe(false);
+		expect(exceedsRuntimeLimits(update("a".repeat(MAX_SOURCE_BYTES - 1024)))).toBe(false);
+	});
+
+	test("an oversized edit is never sent", () => {
+		const { rendered, socket } = mount();
+		act(() => socket()?.opens());
+		act(() => rendered.result.current.sendRuntime(update("\u0001".repeat(600 * 1024))));
+		expect(parsed(socket()).filter(m => (m.source?.length ?? 0) > 1024)).toEqual([]);
 	});
 });
 

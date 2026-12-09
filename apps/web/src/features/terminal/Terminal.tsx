@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { RunResult, TestCase } from "@atomis/protocol";
 import { useDismissable } from "../../shared/ui/useDismissable.js";
 import { sanitizeTerminalText } from "../../shared/lib/ansi.js";
@@ -134,10 +134,40 @@ const MENU_MARGIN = 8;
 /** Below the button only if the whole menu fits there. */
 const MENU_MIN_HEIGHT = 280;
 
+/**
+ * Arrow keys walk a role="menu" the way the role promises: Up/Down move
+ * between items (wrapping), Home/End jump to the ends.
+ */
+function onMenuKeyDown(event: React.KeyboardEvent<HTMLElement>): void {
+	const items = [
+		...event.currentTarget.querySelectorAll<HTMLElement>(
+			'[role="menuitem"]:not(:disabled)',
+		),
+	];
+	if (items.length === 0) return;
+	const index = items.indexOf(document.activeElement as HTMLElement);
+	let next: number;
+	if (event.key === "ArrowDown") next = (index + 1) % items.length;
+	else if (event.key === "ArrowUp")
+		next = (index - 1 + items.length) % items.length;
+	else if (event.key === "Home") next = 0;
+	else if (event.key === "End") next = items.length - 1;
+	else return;
+	event.preventDefault();
+	items[next]?.focus();
+}
+
 export function Terminal(props: TerminalProps): React.JSX.Element {
 	const [menuOpen, setMenuOpen] = useState(false);
 	useDismissable(menuOpen, ".term-menu-wrap", () => setMenuOpen(false));
 	const menuButtonRef = useRef<HTMLButtonElement>(null);
+	const menuRef = useRef<HTMLDivElement>(null);
+	// Opening the menu puts focus on its first item, so the arrow keys work
+	// from the start, as they do in any other menu.
+	useEffect(() => {
+		if (menuOpen)
+			menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+	}, [menuOpen]);
 	const [menuAt, setMenuAt] = useState<{
 		left: number;
 		top?: number;
@@ -228,6 +258,8 @@ export function Terminal(props: TerminalProps): React.JSX.Element {
 				)}
 				<span className="term-menu-wrap">
 					<button
+						aria-expanded={menuOpen}
+						aria-haspopup="menu"
 						aria-label="Terminal options"
 						className={`term-menu-btn${menuOpen ? " open" : ""}`}
 						onClick={toggleMenu}
@@ -236,7 +268,13 @@ export function Terminal(props: TerminalProps): React.JSX.Element {
 						<Lucide icon="ellipsis-vertical" size={15} />
 					</button>
 					{menuOpen && (
-						<div className="term-menu" role="menu" style={menuAt}>
+						<div
+							className="term-menu"
+							onKeyDown={onMenuKeyDown}
+							ref={menuRef}
+							role="menu"
+							style={menuAt}
+						>
 							{!props.narrow && (
 								<>
 									<button

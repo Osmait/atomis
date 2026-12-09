@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
 	type Language,
@@ -74,6 +75,26 @@ interface QueuedMessage {
 	newPath?: string;
 	version?: number;
 	baseRevision?: number;
+}
+
+/**
+ * Whether the server would refuse an edit: past its 1 MiB source limit, or
+ * past its frame limit (ws/runtime.rs), which it measures on the whole JSON
+ * frame in UTF-8 and answers by closing the socket. The frame is the one
+ * that bites unseen: JSON escaping makes up to six bytes of one character
+ * (`\u0001`), so a source well inside 1 MiB can still overflow it.
+ */
+export function exceedsRuntimeLimits(message: QueuedMessage): boolean {
+	const source = message.source ?? "";
+	// No character costs more than six bytes in either measure: below this
+	// neither limit is in reach, and typing in an ordinary file skips the
+	// encoding (a copy of the whole file per keystroke).
+	if (source.length * 6 <= MAX_SOURCE_BYTES) return false;
+	const encoder = new TextEncoder();
+	return (
+		encoder.encode(source).length > MAX_SOURCE_BYTES ||
+		encoder.encode(JSON.stringify(message)).length > MAX_RUNTIME_MESSAGE_BYTES
+	);
 }
 
 interface RuntimeSocketOptions {
@@ -159,20 +180,12 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// must preserve (or report as too large), never silently discard.
 			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined)
 				unacknowledgedRef.current.set(typed.version, typed);
-			if (typed.type === "document.update") {
-				const source = typed.source ?? "";
-				// The server closes the socket outright past its frame limit,
-				// and the reconnect would push the same oversized source
-				// again: a silent forever-loop. Refuse here, visibly.
-				if (
-					source.length > MAX_SOURCE_BYTES / 3 &&
-					new TextEncoder().encode(source).length > MAX_SOURCE_BYTES
-				) {
-					setStatus(
-						"File exceeds 1 MiB — edits stay local until it shrinks",
-					);
-					return;
-				}
+			// The server closes the socket outright past its frame limit,
+			// and the reconnect would push the same oversized source again:
+			// a silent forever-loop. Refuse here, visibly.
+			if (typed.type === "document.update" && exceedsRuntimeLimits(typed)) {
+				setStatus("File exceeds 1 MiB — edits stay local until it shrinks");
+				return;
 			}
 			const socket = runtimeRef.current;
 			if (socket?.readyState === WebSocket.OPEN) {

@@ -29,6 +29,95 @@ vi.mock("../../shared/lib/fonts.js", () => ({
 
 afterEach(cleanup);
 
+function renderModal(
+	overrides: Partial<React.ComponentProps<typeof SettingsModal>> = {},
+): ReturnType<typeof render> {
+	return render(
+		<SettingsModal
+			defaultTemplate="zig"
+			font={DEFAULT_APPEARANCE.font}
+			fontSize={DEFAULT_APPEARANCE.fontSize}
+			leader={DEFAULT_APPEARANCE.leader}
+			onClose={vi.fn()}
+			onDefaultTemplate={vi.fn()}
+			onFont={vi.fn()}
+			onLeader={vi.fn()}
+			onPreview={vi.fn()}
+			onSize={vi.fn()}
+			onTheme={vi.fn()}
+			onValueFmt={vi.fn()}
+			previewTheme={undefined}
+			theme={DEFAULT_APPEARANCE.theme}
+			toggles={[]}
+			valueFmt="dec"
+			{...overrides}
+		/>,
+	);
+}
+
+describe("SettingsModal focus", () => {
+	it("takes focus on open and gives it back on close", () => {
+		const editor = document.createElement("textarea");
+		document.body.append(editor);
+		editor.focus();
+
+		const { unmount } = renderModal();
+		expect(screen.getByRole("dialog").getAttribute("aria-modal")).toBe("true");
+		expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Run" }));
+
+		unmount();
+		expect(document.activeElement).toBe(editor);
+		editor.remove();
+	});
+
+	it("keeps Tab inside the dialog", () => {
+		renderModal();
+		const close = screen.getByTitle("Close");
+		const last = screen.getByRole("button", { name: "chr" });
+
+		last.focus();
+		fireEvent.keyDown(window, { key: "Tab" });
+		expect(document.activeElement).toBe(close);
+
+		fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+		expect(document.activeElement).toBe(last);
+	});
+});
+
+describe("SettingsModal state for assistive tech", () => {
+	it("exposes toggles as switches and choices as pressed buttons", () => {
+		renderModal({
+			toggles: [
+				{ label: "Sandbox", hint: "", group: "run", on: true, act: vi.fn() },
+				{ label: "Auto Run", hint: "", group: "run", on: false, act: vi.fn() },
+			],
+		});
+
+		expect(
+			screen.getByRole("switch", { name: "Sandbox" }).getAttribute("aria-checked"),
+		).toBe("true");
+		expect(
+			screen.getByRole("switch", { name: "Auto Run" }).getAttribute("aria-checked"),
+		).toBe("false");
+		expect(
+			screen.getByRole("button", { name: "dec" }).getAttribute("aria-pressed"),
+		).toBe("true");
+		expect(
+			screen.getByRole("button", { name: "hex" }).getAttribute("aria-pressed"),
+		).toBe("false");
+
+		fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+		expect(
+			screen.getByRole("button", { name: "13" }).getAttribute("aria-pressed"),
+		).toBe("true");
+		expect(
+			screen
+				.getByRole("button", { name: "JetBrains Mono" })
+				.getAttribute("aria-pressed"),
+		).toBe("true");
+	});
+});
+
 describe("SettingsModal default template", () => {
 	it("lists every template, marks the current one, and reports changes", () => {
 		const onDefaultTemplate = vi.fn();
