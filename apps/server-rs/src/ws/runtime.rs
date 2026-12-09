@@ -402,7 +402,7 @@ fn install_then_run(
     scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
-    names: Vec<String>,
+    names: Vec<crate::protocol::DependencyName>,
 ) {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
         return;
@@ -446,7 +446,7 @@ fn spawn_deps_command(
     session: &Arc<Session>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
-    name: String,
+    name: crate::protocol::DependencyName,
     installing: bool,
 ) -> Result<(), String> {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
@@ -490,7 +490,7 @@ async fn wait_for_workspace(
 async fn run_deps_command(
     session: &Arc<Session>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-    name: String,
+    name: crate::protocol::DependencyName,
     installing: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
@@ -517,7 +517,7 @@ async fn run_deps_command(
             .await
             .map_err(|error| error.to_string())
             .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))?;
-        let state = match crate::languages::deps::manifest_without(language, &text, &name) {
+        let state = match crate::languages::deps::manifest_without(language, &text, name.as_str()) {
             Some(updated) => {
                 crate::exec::beneath::write(&session.root, &path, updated, None)
                     .await
@@ -529,7 +529,7 @@ async fn run_deps_command(
         send_deps_catalog(session, outbox).await;
         let _ = outbox.send(ServerEvent::DepsState {
             state,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: (state == crate::protocol::DepsState::Failed)
                 .then(|| "not found in the manifest".to_string()),
         });
@@ -544,9 +544,9 @@ async fn run_deps_command(
     let (command, leading) = template.split_first().ok_or("empty command")?;
     let mut args: Vec<String> = leading.iter().map(|arg| (*arg).to_string()).collect();
     if installing {
-        args.extend(crate::languages::deps::add_arguments(language, &name));
+        args.extend(crate::languages::deps::add_arguments(language, name.as_str()));
     } else {
-        args.push(crate::languages::deps::remove_argument(language, &name));
+        args.push(crate::languages::deps::remove_argument(language, name.as_str()));
     }
 
     let _ = outbox.send(ServerEvent::DepsState {
@@ -555,19 +555,11 @@ async fn run_deps_command(
         } else {
             crate::protocol::DepsState::Removing
         },
-        name: Some(name.clone()),
+        name: Some(name.to_string()),
         error: None,
     });
 
-    let mut env: Vec<(String, String)> = support
-        .fetch_env
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect();
-    if !installing {
-        // Removal is a local edit; keep it offline.
-        env.retain(|(key, _)| key != "CARGO_NET_OFFLINE" && key != "GOPROXY");
-    }
+    let env = crate::languages::deps::command_env(support, installing);
 
     let stdout_events = outbox.clone();
     let stderr_events = outbox.clone();
@@ -645,7 +637,7 @@ async fn run_deps_command(
     if result.exit_code == Some(0) {
         let _ = outbox.send(ServerEvent::DepsState {
             state: crate::protocol::DepsState::Idle,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: None,
         });
         Ok(())
@@ -659,7 +651,7 @@ async fn run_deps_command(
         };
         let _ = outbox.send(ServerEvent::DepsState {
             state: crate::protocol::DepsState::Failed,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: Some(reason),
         });
         Ok(())

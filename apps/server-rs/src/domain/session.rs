@@ -155,7 +155,7 @@ pub struct Session {
     /// keeps an idle server from running for nothing.
     pub last_http_ms: std::sync::atomic::AtomicU64,
     /// Installed when the runtime socket attaches, before the first run.
-    pub pending_dependencies: std::sync::Mutex<Vec<String>>,
+    pub pending_dependencies: std::sync::Mutex<Vec<crate::protocol::DependencyName>>,
     /// Set by the scheduler for an interactive run: what the user types,
     /// taken by the program's spawn in place of the Input text.
     pub live_stdin: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::exec::supervisor::LiveInput>>>,
