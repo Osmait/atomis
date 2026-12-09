@@ -6,7 +6,7 @@
 // the editor no longer showed.
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
+import { MAX_SOURCE_BYTES, type CreateSessionResponse, type Language, type RuntimeServerEvent } from "@atomis/protocol";
 import {
 	HIDDEN_PAUSE_MS,
 	INACTIVE_PAUSE_MS,
@@ -215,6 +215,35 @@ describe("useRuntimeSocket", () => {
 		expect(adds()).toEqual(["requests"]);
 		act(() => socket()?.receives({type: "deps.state", state: "idle"}));
 		expect(adds()).toEqual(["requests", "flask"]);
+	});
+
+	test("an edit too large to send stays unsaved without taking a version", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		let reopen = { run: (): void => {} };
+		const recover = vi.fn(() => { reopen.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopen = { run: () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		} };
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "big.zig", source: huge}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["big.zig"]);
+		act(() => socket()?.opens());
+		// Nothing sent for it, and the next run is asked at the server's version.
+		expect(parsed(socket()).filter(m => m.type === "document.update")).toEqual([]);
+		expect(options.versionRef.current).toBe(1);
+		// Still unsaved: a second expiry recovers it again.
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenLastCalledWith(["big.zig"]);
 	});
 
 	test("a network failure retries instead of treating the session as expired", async () => {

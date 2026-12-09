@@ -111,6 +111,12 @@ interface RuntimeSocketOptions {
  * the way down because the servers behind them went with the session's
  * socket and the cached ones would be talking to nothing.
  */
+/** Past what the server takes in one frame: it would close the socket. */
+function tooLargeToSend(message: QueuedMessage): boolean {
+	const source = message.source ?? "";
+	return source.length > MAX_SOURCE_BYTES / 3 && new TextEncoder().encode(source).length > MAX_SOURCE_BYTES;
+}
+
 export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const {
 		session,
@@ -132,6 +138,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
 	const unacknowledgedRef = useRef(new Map<number, QueuedMessage>());
+	/** Per path, the latest edit too large to send: unsaved work that never
+	 * took a version (the server never saw it), kept apart so the version
+	 * sequence stays exactly what was sent. */
+	const localOnlyRef = useRef(new Map<string, QueuedMessage>());
 	const recoveringRef = useRef(false);
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
@@ -165,6 +175,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		localOnlyRef.current.clear();
 	}, [session]);
 
 	const sendRuntime = useCallback(
@@ -174,22 +185,18 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				typed.baseRevision = revisionRef.current;
 			// Even an update refused locally is unsaved work that recovery
 			// must preserve (or report as too large), never silently discard.
-			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined)
+			// The server closes the socket outright past its frame limit,
+			// and the reconnect would push the same oversized source again:
+			// a silent forever-loop. Refuse here, visibly.
+			if (typed.type === "document.update" && tooLargeToSend(typed)) {
+				localOnlyRef.current.set(typed.path ?? "", typed);
+				setStatus("File exceeds 1 MiB — edits stay local until it shrinks");
+				return;
+			}
+			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined) {
 				unacknowledgedRef.current.set(typed.version, typed);
-			if (typed.type === "document.update") {
-				const source = typed.source ?? "";
-				// The server closes the socket outright past its frame limit,
-				// and the reconnect would push the same oversized source
-				// again: a silent forever-loop. Refuse here, visibly.
-				if (
-					source.length > MAX_SOURCE_BYTES / 3 &&
-					new TextEncoder().encode(source).length > MAX_SOURCE_BYTES
-				) {
-					setStatus(
-						"File exceeds 1 MiB — edits stay local until it shrinks",
-					);
-					return;
-				}
+				// A newer edit of the file supersedes its oversized one.
+				if (typed.type === "document.update" && typed.path !== undefined) localOnlyRef.current.delete(typed.path);
 			}
 			const socket = runtimeRef.current;
 			if (socket?.readyState === WebSocket.OPEN) {
@@ -289,14 +296,15 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				let version = 1;
 				pending = [...replay, ...pending].flatMap((operation) => {
 					if (operation.version === undefined) return [operation];
+					// Refused locally before, for the same reason: never sent,
+					// and still unsaved, so a later recovery keeps it.
+					if (operation.type === "document.update" && tooLargeToSend(operation)) {
+						localOnlyRef.current.set(operation.path ?? "", operation);
+						return [];
+					}
 					version += 1;
 					const renumbered = { ...operation, sessionId: session.sessionId, version };
-					// Still unsaved work either way, so a later recovery keeps it.
 					unacknowledgedRef.current.set(version, renumbered);
-					// Refused locally before, for the same reason: never sent.
-					const source = operation.type === "document.update" ? operation.source ?? "" : "";
-					if (source.length > MAX_SOURCE_BYTES / 3 && new TextEncoder().encode(source).length > MAX_SOURCE_BYTES)
-						return [];
 					return [renumbered];
 				});
 				// Exactly the last version used: a run is asked at the
@@ -376,9 +384,9 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					unacknowledgedRef.current.delete(event.documentVersion);
 					return;
 				}
-				if (event.type === "project.changed" && unacknowledgedRef.current.size > 0) {
+				if (event.type === "project.changed" && unacknowledgedRef.current.size + localOnlyRef.current.size > 0) {
 					// A peer catalog must not throw away our unconfirmed local work.
-					const dirty = new Set([...unacknowledgedRef.current.values()].flatMap(item =>
+					const dirty = new Set([...unacknowledgedRef.current.values(), ...localOnlyRef.current.values()].flatMap(item =>
 						[item.path, item.newPath].filter((path): path is string => path !== undefined)));
 					const local = filesRef.current.filter(file => dirty.has(file.path));
 					event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
@@ -420,7 +428,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								recoveringRef.current = true;
 								const ops = [...unacknowledgedRef.current.entries()]
 									.toSorted(([a], [b]) => a - b)
-									.map(([, operation]) => operation);
+									.map(([, operation]) => operation)
+									.concat([...localOnlyRef.current.values()]);
 								const dirty = [...new Set(ops.flatMap(operation =>
 									[operation.path, operation.newPath].filter((path): path is string => path !== undefined)))];
 								carryRef.current = { workspace: session.workspace?.id, ops };
@@ -557,6 +566,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		localOnlyRef.current.clear();
 		if (retryTimerRef.current !== undefined) {
 			clearTimeout(retryTimerRef.current);
 			retryTimerRef.current = undefined;
