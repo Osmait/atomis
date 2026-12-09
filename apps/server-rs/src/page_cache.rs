@@ -26,24 +26,57 @@ use std::time::Duration;
 
 /// When anything last used a toolchain or editor, in Unix milliseconds.
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
-/// Passes made since that activity: none, the first, both.
-///
-/// A server starts with both done: nothing has been read into the cache
-/// yet, and walking the trees anyway only fills the kernel's dentry and
-/// inode caches, which the container is billed for too. Measured on
-/// Railway, where every wake from sleep is a fresh start: a boot-time
-/// pass took 2.2 s and raised the cgroup from 13 to 70 MB.
-static PASSES: AtomicU8 = AtomicU8::new(DONE);
+/// Passes made since the last activity, and the resets that guard them.
+static PASSES: Passes = Passes::new();
 /// Both passes made: nothing more until the next activity.
 const DONE: u8 = 2;
-/// Bumped by every touch and rearm: a walk that finishes after one of them
-/// must not count its pass against the reset it did not see.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Releases made since the server started, for /api/metrics.
 pub static RELEASES: AtomicU64 = AtomicU64::new(0);
 
 /// How long after the first pass the second one runs.
 const SECOND_PASS_AFTER: Duration = Duration::from_secs(60);
+
+/// The pass counter and its reset generation. One process-wide instance
+/// drives the server; tests build their own, so a run started by another
+/// test thread cannot reset the counter a test is asserting on.
+struct Passes {
+    /// Passes made since that activity: none, the first, both.
+    ///
+    /// A server starts with both done: nothing has been read into the
+    /// cache yet, and walking the trees anyway only fills the kernel's
+    /// dentry and inode caches, which the container is billed for too.
+    /// Measured on Railway, where every wake from sleep is a fresh start:
+    /// a boot-time pass took 2.2 s and raised the cgroup from 13 to 70 MB.
+    made: AtomicU8,
+    /// Bumped by every touch and rearm: a walk that finishes after one of
+    /// them must not count its pass against the reset it did not see.
+    generation: AtomicU64,
+}
+
+impl Passes {
+    const fn new() -> Self {
+        Passes { made: AtomicU8::new(DONE), generation: AtomicU64::new(0) }
+    }
+
+    fn rearm(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.made.store(0, Ordering::SeqCst);
+    }
+
+    /// Counts a finished pass, unless a touch or rearm came after the walk
+    /// began: then the passes stay at zero and the next tick walks again.
+    fn count(&self, generation: u64, passes: u8) {
+        if self
+            .made
+            .compare_exchange(passes, passes + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && self.generation.load(Ordering::SeqCst) != generation
+        {
+            // A reset landed between the walk's end and the count: undo it.
+            self.made.store(0, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Records activity: a run, an editor message, a new session.
 pub fn touch() {
@@ -55,21 +88,7 @@ pub fn touch() {
 /// what it had mapped could not be dropped while it ran, and can now. The
 /// quiet spell goes on; its passes start over, so the next tick takes them.
 pub fn rearm() {
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    PASSES.store(0, Ordering::SeqCst);
-}
-
-/// Counts a finished pass, unless a touch or rearm came after the walk
-/// began: then the passes stay at zero and the next tick walks again.
-fn count_pass(generation: u64, passes: u8) {
-    if PASSES
-        .compare_exchange(passes, passes + 1, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-        && GENERATION.load(Ordering::SeqCst) != generation
-    {
-        // A reset landed between the walk's end and the count: undo it.
-        PASSES.store(0, Ordering::SeqCst);
-    }
+    PASSES.rearm();
 }
 
 /// `ATOMIS_RELEASE_CACHE_SECS`: quiet seconds before the cache is released.
@@ -141,10 +160,10 @@ fn pass_due(quiet: Duration, idle: Duration, passes: u8, runs_in_flight: i64) ->
 
 /// Called from the server's housekeeping tick; releases when a pass is due.
 pub async fn tick(idle: Duration, roots: &[PathBuf]) {
-    let generation = GENERATION.load(Ordering::SeqCst);
+    let generation = PASSES.generation.load(Ordering::SeqCst);
     let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
     let quiet = Duration::from_millis(crate::util::now_ms().saturating_sub(last));
-    let passes = PASSES.load(Ordering::SeqCst);
+    let passes = PASSES.made.load(Ordering::SeqCst);
     if !pass_due(quiet, idle, passes, crate::metrics::METRICS.runs_in_flight()) {
         return;
     }
@@ -159,7 +178,7 @@ pub async fn tick(idle: Duration, roots: &[PathBuf]) {
     };
     // Activity or a process stopping during the walk starts the passes
     // over: the pass it interrupted does not count against them.
-    count_pass(generation, passes);
+    PASSES.count(generation, passes);
     RELEASES.fetch_add(1, Ordering::Relaxed);
     let after = crate::metrics::cgroup_memory();
     let mb = |bytes: Option<u64>| bytes.map(|b| b / 1_048_576);
@@ -254,16 +273,19 @@ mod tests {
 
     #[test]
     fn a_reset_during_a_walk_is_not_lost() {
+        // Its own counter: the process-wide one is reset by every run that
+        // another test thread starts.
+        let passes = Passes::new();
         // The language server stops while the second walk runs.
-        PASSES.store(1, Ordering::SeqCst);
-        let generation = GENERATION.load(Ordering::SeqCst);
-        rearm();
-        count_pass(generation, 1);
-        assert_eq!(PASSES.load(Ordering::SeqCst), 0);
+        passes.made.store(1, Ordering::SeqCst);
+        let generation = passes.generation.load(Ordering::SeqCst);
+        passes.rearm();
+        passes.count(generation, 1);
+        assert_eq!(passes.made.load(Ordering::SeqCst), 0);
         // A walk with nothing in between counts.
-        let generation = GENERATION.load(Ordering::SeqCst);
-        count_pass(generation, 0);
-        assert_eq!(PASSES.load(Ordering::SeqCst), 1);
+        let generation = passes.generation.load(Ordering::SeqCst);
+        passes.count(generation, 0);
+        assert_eq!(passes.made.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -282,6 +304,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
         // A FIFO would block a plain open; it must be passed over.
         let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
         assert_eq!(release(std::slice::from_ref(&dir), &|| true), 2);
         // Activity mid-walk stops it before the next entry.

@@ -1,7 +1,6 @@
 //! Sessions and the versioned document store, mirrored from
 //! apps/server/src/sessions/{SessionManager,DocumentStore}.ts.
 
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,6 +124,7 @@ pub struct Session {
     pub entry_path: String,
     pub root: PathBuf,
     pub source_root: PathBuf,
+    #[expect(dead_code, reason = "set at creation; the client is sent the URI in CreateSessionResponse")]
     pub document_uri: String,
     pub snapshot: Mutex<Snapshot>,
     pub settings: Mutex<SessionSettings>,
@@ -761,6 +761,7 @@ impl SessionManager {
         // Per user, not shared: a fixed /tmp/atomis on a multi-user machine
         // is a directory anyone can pre-create world-writable and then swap
         // session contents under another user's build.
+        // SAFETY: getuid(2) takes nothing, touches no memory and cannot fail.
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
@@ -809,11 +810,6 @@ impl SessionManager {
         let keep: std::collections::HashSet<String> =
             self.sessions.lock().await.keys().cloned().collect();
         sweep_stale(&self.root, STALE_AFTER_MS, &keep).await
-    }
-
-    /// The session root, so a caller can keep sweeping it.
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     async fn detect_toolchain(&self) -> &HashMap<String, String> {
@@ -1655,6 +1651,133 @@ mod file_conflict_tests {
         // And an ordinary create still works.
         session.create_file(next(), "lib/b.zig", "b").await.expect("create");
         tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod document_store_tests {
+    use super::*;
+
+    /// A session over a fresh root whose store and `src/` both hold
+    /// `files`; the entry is `main.zig`, the store is at version 1.
+    async fn store(files: &[(&str, &str)]) -> (Arc<Session>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("atomis-store-{}", random_hex(8)));
+        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
+        for (path, source) in files {
+            tokio::fs::write(root.join("src").join(path), source).await.unwrap();
+        }
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let files = files.iter().map(|(path, source)| session.project_file(path, (*source).to_string())).collect();
+        session.snapshot.lock().await.files = files;
+        (session, root)
+    }
+
+    fn paths(snapshot: &Snapshot) -> Vec<&str> {
+        snapshot.files.iter().map(|file| file.path.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_update_must_move_the_version_forward() {
+        let (session, root) = store(&[("main.zig", "old")]).await;
+        for stale in [0, 1] {
+            let refused = session.update(stale, "main.zig", "stale".into()).await.unwrap_err();
+            assert!(refused.starts_with("Regressive document version"), "{refused}");
+        }
+        let saved = session.update(2, "main.zig", "new".into()).await.expect("update");
+        assert_eq!(saved, 2);
+        assert_eq!(tokio::fs::read_to_string(root.join("src/main.zig")).await.unwrap(), "new");
+        // The same version twice is a replay, not a new edit.
+        assert!(session.update(2, "main.zig", "again".into()).await.is_err());
+        // A file the store does not hold is not created by an update.
+        assert_eq!(session.update(3, "ghost.zig", "x".into()).await.unwrap_err(), "File does not exist: ghost.zig");
+        assert!(!root.join("src/ghost.zig").exists());
+        let current = session.current().await;
+        assert_eq!((current.version, current.source.as_str()), (2, "new"));
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_entry_file_can_be_neither_renamed_nor_deleted() {
+        let (session, root) = store(&[("main.zig", "x"), ("util.zig", "y")]).await;
+        assert_eq!(session.rename_file(2, "main.zig", "other.zig").await.unwrap_err(), "main.zig cannot be renamed");
+        assert_eq!(session.delete_file(2, "main.zig").await.unwrap_err(), "main.zig cannot be deleted");
+        assert!(root.join("src/main.zig").exists());
+        assert_eq!(session.current().await.version, 1);
+        // Without its entry no snapshot can be committed at all.
+        let mut snapshot = session.snapshot.lock().await;
+        let others = vec![session.project_file("util.zig", "y".into())];
+        assert_eq!(
+            session.commit(&mut snapshot, 2, others).unwrap_err(),
+            "Project entry point main.zig is missing"
+        );
+        assert_eq!(snapshot.version, 1);
+        drop(snapshot);
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_rename_and_delete_move_the_store_and_the_disk_together() {
+        let (session, root) = store(&[("main.zig", "x")]).await;
+        let created = session.create_file(2, "util.zig", "u").await.expect("create");
+        assert_eq!(paths(&created), ["main.zig", "util.zig"]);
+        assert_eq!(tokio::fs::read_to_string(root.join("src/util.zig")).await.unwrap(), "u");
+
+        let renamed = session.rename_file(3, "util.zig", "lib.zig").await.expect("rename");
+        assert_eq!(paths(&renamed), ["lib.zig", "main.zig"]);
+        assert!(!root.join("src/util.zig").exists());
+        assert_eq!(tokio::fs::read_to_string(root.join("src/lib.zig")).await.unwrap(), "u");
+        // Stale, and onto a file that exists: both refused, nothing moves.
+        assert!(session.rename_file(3, "lib.zig", "other.zig").await.is_err());
+        assert!(session.rename_file(4, "lib.zig", "main.zig").await.is_err());
+        assert!(root.join("src/lib.zig").exists());
+
+        let deleted = session.delete_file(4, "lib.zig").await.expect("delete");
+        assert_eq!(paths(&deleted), ["main.zig"]);
+        assert_eq!(deleted.version, 4);
+        assert!(!root.join("src/lib.zig").exists());
+        assert_eq!(session.delete_file(5, "lib.zig").await.unwrap_err(), "File does not exist: lib.zig");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_file_count_and_byte_limits_refuse_before_anything_is_written() {
+        let mut files = vec![("main.zig".to_string(), "x".to_string())];
+        files.extend((1..MAX_PROJECT_FILES).map(|n| (format!("f{n}.zig"), String::new())));
+        let borrowed: Vec<(&str, &str)> = files.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+        let (session, root) = store(&borrowed).await;
+        let refused = session.create_file(2, "one-more.zig", "").await.unwrap_err();
+        assert_eq!(refused, format!("A project can contain at most {MAX_PROJECT_FILES} files"));
+        assert!(!root.join("src/one-more.zig").exists());
+
+        let huge = "x".repeat(MAX_PROJECT_BYTES + 1);
+        let refused = session.update(2, "main.zig", huge).await.unwrap_err();
+        assert_eq!(refused, format!("Project source exceeds {MAX_PROJECT_BYTES} bytes"));
+        assert_eq!(tokio::fs::read_to_string(root.join("src/main.zig")).await.unwrap(), "x");
+        assert_eq!(session.current().await.version, 1);
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod http_port_tests {
+    use super::*;
+
+    #[test]
+    fn a_port_is_never_one_reserved_or_bound_by_someone_else() {
+        // Two ports of the range that are free right now: one we hold.
+        let mut free = HTTP_PORTS.clone().filter_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok());
+        let held = free.next().expect("a free port");
+        let other = free.next().expect("another free port");
+        let other_port = other.local_addr().unwrap().port();
+        drop(other);
+        let held_port = held.local_addr().unwrap().port();
+        let taken: std::collections::HashSet<u16> =
+            HTTP_PORTS.clone().filter(|port| *port != held_port && *port != other_port).collect();
+        // Every other port reserved, `held` bound: only `other` remains.
+        assert_eq!(allocate_http_port(&taken), Some(other_port));
+        drop(held);
+        let everything: std::collections::HashSet<u16> = HTTP_PORTS.clone().collect();
+        assert_eq!(allocate_http_port(&everything), None);
     }
 }
 

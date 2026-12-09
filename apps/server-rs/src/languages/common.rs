@@ -241,7 +241,7 @@ fn record_metadata(
 
 /// One file through the instrumenter worker, writing what the CLI would
 /// have written. `None`: the worker could not do it; use the CLI.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one per-file request; splitting it is MYP-878's runner refactor")]
 async fn instrument_with_worker(
     spec: &crate::languages::instrument_worker::WorkerSpec,
     session: &crate::domain::session::Session,
@@ -457,6 +457,13 @@ pub fn classify_execution(
             terminal_state: crate::languages::runtime::TerminalState::Cancelled,
         });
     }
+    if let Some(error) = &result.start_error {
+        metrics.reason = Some(error.clone());
+        return Some(crate::languages::runtime::RunnerOutcome {
+            result: metrics.clone(),
+            terminal_state: crate::languages::runtime::TerminalState::RuntimeError,
+        });
+    }
     if result.timed_out {
         metrics.reason = Some("execution timeout".to_string());
         return Some(crate::languages::runtime::RunnerOutcome {
@@ -486,8 +493,14 @@ pub fn classify_execution(
 /// an empty diagnostics panel instead of the one word that explained it.
 /// The caller also copies `timed_out` into its metrics — only the execution
 /// phase used to, and the UI trusted it.
+///
+/// A compiler that never started — missing from PATH, or a sandbox that
+/// could not be set up — is not a "compiler error": the OS error says what
+/// is wrong, and it is not something the program can fix.
 pub fn compile_failure_reason(compile: &ProcessResult) -> String {
-    if let Some(limit) = compile.limit {
+    if let Some(error) = &compile.start_error {
+        error.clone()
+    } else if let Some(limit) = compile.limit {
         format!("{limit} output limit exceeded")
     } else if compile.timed_out {
         "compilation timed out".to_string()
@@ -1339,6 +1352,7 @@ mod editor_column_tests {
         std::fs::create_dir_all(&generated).unwrap();
         // A FIFO in its place would block a plain read forever.
         let fifo = std::ffi::CString::new(generated.join("main.go").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (root_for_thread, files_for_thread) = (root.clone(), files.clone());

@@ -110,6 +110,13 @@ static SERVERS: LazyLock<Mutex<HashMap<String, Slot>>> =
 static NEEDS_LIBC: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+/// The set, whatever a panicking holder left behind: every change to it is
+/// one insert or remove, so a poisoned lock still guards a whole set — and
+/// reading it as empty would send a libc program back to a build that fails.
+fn needs_libc() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    NEEDS_LIBC.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub enum Update {
     /// The program compiled; this is the executable.
     Built(PathBuf),
@@ -122,13 +129,14 @@ pub async fn eligible(session_id: &str, root: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
-    if std::env::var("ATOMIS_ZIG_INCREMENTAL").is_ok_and(|value| value.trim() == "0") {
+    // Read once, not on every run.
+    static DISABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("ATOMIS_ZIG_INCREMENTAL").is_ok_and(|value| value.trim() == "0")
+    });
+    if *DISABLED {
         return false;
     }
-    if NEEDS_LIBC
-        .lock()
-        .is_ok_and(|sessions| sessions.contains(session_id))
-    {
+    if needs_libc().contains(session_id) {
         return false;
     }
     let manifest = tokio::fs::read_to_string(root.join("build.zig.zon"))
@@ -239,9 +247,7 @@ async fn update_inner(
         )),
         Ok(Ok(BuildAnswer::Failed(errors))) => {
             if wants_libc(&errors) {
-                if let Ok(mut sessions) = NEEDS_LIBC.lock() {
-                    sessions.insert(session_id.to_string());
-                }
+                needs_libc().insert(session_id.to_string());
                 if let Some(server) = slot.take() {
                     shut_down(server).await;
                 }
@@ -280,9 +286,7 @@ pub async fn forget(session_id: &str) {
             }
         }
     }
-    if let Ok(mut sessions) = NEEDS_LIBC.lock() {
-        sessions.remove(session_id);
-    }
+    needs_libc().remove(session_id);
 }
 
 /// Stops servers nobody has built with for `idle`. One mid-build is busy,
@@ -336,6 +340,9 @@ async fn spawn(
         }
         let policy = crate::exec::sandbox::with_program(policy, "zig");
         match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+            // SAFETY: `restrict` is the allocation-free child half (two
+            // syscalls on a ruleset fd built here in the parent), safe to
+            // run between fork and exec.
             Ok(Some(ruleset)) => unsafe {
                 command.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
             },
@@ -345,6 +352,8 @@ async fn spawn(
     }
     // The server outlives runs, so it must not outlive us.
     #[cfg(target_os = "linux")]
+    // SAFETY: the hook runs in the child between fork and exec; prctl is
+    // one async-signal-safe syscall with integer arguments.
     unsafe {
         command.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -538,6 +547,27 @@ impl Bundle<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_poisoned_libc_set_still_keeps_its_sessions_on_the_classic_build() {
+        let session = format!("poisoned-{}", crate::util::random_hex(8));
+        let marked = session.clone();
+        // A holder that panics: the set is whole, the lock is poisoned.
+        let _ = std::thread::spawn(move || {
+            let mut sessions = NEEDS_LIBC.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sessions.insert(marked);
+            panic!("a holder of the libc set panics");
+        })
+        .join();
+        assert!(NEEDS_LIBC.is_poisoned());
+        // No manifest: nothing else stands in the way of the server.
+        let root = std::env::temp_dir().join(&session);
+        // Pre-fix a poisoned lock read as "needs nothing" and sent the
+        // program back to the build that had just failed for want of libc.
+        assert!(!eligible(&session, &root).await);
+        NEEDS_LIBC.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&session);
+    }
 
     type Location<'a> = Option<(&'a str, u32, u32)>;
     type Message<'a> = (&'a str, Location<'a>, &'a [(&'a str, Location<'a>)]);

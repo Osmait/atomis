@@ -8,6 +8,7 @@
 //! next to its `src/`, so the directory is self-describing: no central
 //! index to corrupt or keep in sync.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::Mutex;
@@ -26,13 +27,15 @@ static META_LOCK: Mutex<()> = Mutex::const_new(());
 /// `$XDG_DATA_HOME/atomis`, falling back to `~/.local/share/atomis`:
 /// everything Atomis keeps between runs lives under here.
 pub fn data_root() -> PathBuf {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
+    data_root_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+/// The rule, with the environment passed in: tests check it without
+/// `set_var`, which races every other test thread reading the environment.
+fn data_root_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    let data_home = xdg_data_home
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".local/share"))
-        })
+        .or_else(|| home.map(PathBuf::from).map(|home| home.join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
     data_home.join("atomis")
 }
@@ -40,10 +43,14 @@ pub fn data_root() -> PathBuf {
 /// `$XDG_DATA_HOME/atomis/workspaces`, falling back to `~/.local/share`.
 /// Overridable with ATOMIS_WORKSPACES for tests and packaged builds.
 pub fn workspaces_root() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("ATOMIS_WORKSPACES") {
-        return PathBuf::from(explicit);
+    workspaces_root_from(std::env::var_os("ATOMIS_WORKSPACES"), data_root)
+}
+
+fn workspaces_root_from(explicit: Option<OsString>, data_root: impl FnOnce() -> PathBuf) -> PathBuf {
+    match explicit {
+        Some(explicit) => PathBuf::from(explicit),
+        None => data_root().join("workspaces"),
     }
-    data_root().join("workspaces")
 }
 
 /// Ids are generated, never user input; validating them keeps a crafted id
@@ -147,7 +154,8 @@ pub async fn list() -> Vec<WorkspaceMeta> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if !path.is_dir() {
+        // Not `Path::is_dir`: a blocking stat on the runtime's thread.
+        if !tokio::fs::metadata(&path).await.is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         if let Some(meta) = read_meta(&path).await {
@@ -416,27 +424,14 @@ mod tests {
 
     #[test]
     fn the_root_follows_xdg_and_the_override() {
-        temp_env_var("ATOMIS_WORKSPACES", Some("/custom/place"), || {
-            assert_eq!(workspaces_root(), PathBuf::from("/custom/place"));
-        });
-        temp_env_var("ATOMIS_WORKSPACES", None, || {
-            temp_env_var("XDG_DATA_HOME", Some("/data"), || {
-                assert_eq!(workspaces_root(), PathBuf::from("/data/atomis/workspaces"));
-            });
-        });
-    }
-
-    fn temp_env_var(key: &str, value: Option<&str>, body: impl FnOnce()) {
-        let previous = std::env::var_os(key);
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-        body();
-        match previous {
-            Some(previous) => std::env::set_var(key, previous),
-            None => std::env::remove_var(key),
-        }
+        // No `set_var`: while it ran, every other test that opened a
+        // workspace read `/custom/place` or `/data` as the root.
+        let os = |value: &str| Some(OsString::from(value));
+        let data = || data_root_from(os("/data"), os("/home/me"));
+        assert_eq!(workspaces_root_from(os("/custom/place"), data), PathBuf::from("/custom/place"));
+        assert_eq!(workspaces_root_from(None, data), PathBuf::from("/data/atomis/workspaces"));
+        assert_eq!(data_root_from(None, os("/home/me")), PathBuf::from("/home/me/.local/share/atomis"));
+        assert_eq!(data_root_from(None, None), std::env::temp_dir().join("atomis"));
     }
 
     #[tokio::test]

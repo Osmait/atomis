@@ -2,7 +2,6 @@
 //! cancellation/supersession, and translation of runner events into wire
 //! events gated on the run still being current.
 
-#![allow(dead_code)]
 
 use std::sync::Arc;
 
@@ -582,7 +581,7 @@ impl RunScheduler {
                     let outcome = (scheduler.runner)(
                         target,
                         Arc::clone(&session),
-                        snapshot.clone(),
+                        snapshot,
                         settings,
                         token.clone(),
                         events_tx.clone(),
@@ -1092,7 +1091,7 @@ pub(crate) mod tests {
         let runner: Runner = Arc::new(|_, _, _, _, _, _| {
             Box::pin(async {
                 panic!("runner exploded");
-                #[allow(unreachable_code)]
+                #[expect(unreachable_code, reason = "the value only gives the future its output type")]
                 None
             }) as RunnerFuture
         });

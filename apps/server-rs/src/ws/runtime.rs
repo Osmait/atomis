@@ -182,16 +182,19 @@ async fn serve_runtime(
 
     // Preferences are not session state, so they arrive out of band: every
     // open socket gets the same fan-out, and the tab that made the change
-    // recognises its own values and ignores the echo.
+    // recognises its own save by the origin it tagged it with.
     let preferences = {
         let mut changes = state.preference_changes.subscribe();
         let outbox_tx = outbox_tx.clone();
         tokio::spawn(async move {
             loop {
                 match changes.recv().await {
-                    Ok(patch) => {
+                    Ok(change) => {
                         if outbox_tx
-                            .send(ServerEvent::PreferencesChanged { preferences: patch })
+                            .send(ServerEvent::PreferencesChanged {
+                                preferences: change.preferences,
+                                origin: change.origin,
+                            })
                             .is_err()
                         {
                             break;
@@ -1369,5 +1372,150 @@ mod tests {
             .collect();
         assert_eq!(rest, [4, 5]);
         tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+/// `handle_message`'s ordering for a workspace edit: lock, check the base
+/// revision, refresh, mutate the store, then record and acknowledge.
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+    use crate::domain::scheduler::{Runner, RunnerFuture};
+    use crate::domain::session::SessionSettings;
+
+    const WORKSPACE: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Harness {
+        session: Arc<Session>,
+        scheduler: Arc<RunScheduler>,
+        outbox: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+        events: tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+        collab: crate::domain::collab::Collab,
+        deps: DepsControl,
+        first: FirstSettings,
+        root: std::path::PathBuf,
+    }
+
+    /// A workspace session whose `src/main.zig` says `old`, with Auto Run
+    /// off and a runner that does nothing.
+    async fn harness() -> Harness {
+        let root = std::env::temp_dir().join(format!("atomis-message-{}", crate::util::random_hex(8)));
+        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
+        tokio::fs::write(root.join("src/main.zig"), "old").await.unwrap();
+        let settings = SessionSettings { auto_run: false, ..SessionSettings::default() };
+        let session = crate::domain::scheduler::tests::test_session_in(settings, root.clone());
+        let mut session = Arc::try_unwrap(session).ok().expect("sole owner");
+        session.workspace_id = Some(WORKSPACE.into());
+        let session = Arc::new(session);
+        session.refresh_files().await.expect("read the workspace");
+        let (outbox, events) = tokio::sync::mpsc::unbounded_channel();
+        let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture);
+        let scheduler = RunScheduler::with_runner(Arc::clone(&session), outbox.clone(), runner);
+        Harness {
+            session,
+            scheduler,
+            outbox,
+            events,
+            collab: crate::domain::collab::Collab::new(),
+            deps: DepsControl {
+                gate: Arc::new(tokio::sync::Mutex::new(())),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            },
+            first: FirstSettings { run: false, arrived: tokio_util::sync::CancellationToken::new() },
+            root,
+        }
+    }
+
+    impl Harness {
+        async fn send(&mut self, message: RuntimeClientMessage) -> Result<(), String> {
+            handle_message(&self.session, &self.scheduler, &self.outbox, &self.collab, &self.deps, &mut self.first, message).await
+        }
+
+        fn drain(&mut self) -> Vec<ServerEvent> {
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        async fn on_disk(&self) -> String {
+            tokio::fs::read_to_string(self.root.join("src/main.zig")).await.unwrap()
+        }
+    }
+
+    fn edit(version: u64, source: &str, base: Option<u64>) -> RuntimeClientMessage {
+        RuntimeClientMessage::DocumentUpdate {
+            session_id: "test-session".into(),
+            version,
+            path: "main.zig".into(),
+            source: source.into(),
+            base_revision: base,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_the_current_revision_is_stored_then_recorded_then_acknowledged() {
+        let mut h = harness().await;
+        h.send(edit(2, "new", Some(0))).await.expect("accepted");
+        assert_eq!(h.on_disk().await, "new");
+        assert_eq!(h.session.current().await.version, 2);
+        assert_eq!(h.collab.revision(WORKSPACE).await, 1);
+        let events = h.drain();
+        let changed = events.iter().position(|e| matches!(e, ServerEvent::DocumentChanged { revision: 1, .. }));
+        let saved = events.iter().position(|e| matches!(e, ServerEvent::DocumentSaved { document_version: 2 }));
+        assert!(changed.is_some() && saved.is_some() && changed < saved, "{events:?}");
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_edit_on_a_stale_revision_is_refused_before_the_store_changes() {
+        let mut h = harness().await;
+        // Another tab wrote first: the workspace is at revision 1.
+        h.collab.record_edit(WORKSPACE, "other-session", "main.zig", "theirs", None).await.expect("theirs");
+        h.send(edit(2, "mine", Some(0))).await.expect("refused, not failed");
+        assert_eq!(h.on_disk().await, "old");
+        assert_eq!(h.session.current().await.version, 1);
+        assert_eq!(h.collab.revision(WORKSPACE).await, 1);
+        let events = h.drain();
+        assert!(matches!(events.first(), Some(ServerEvent::DocumentConflict { revision: 1, .. })), "{events:?}");
+        assert!(matches!(events.get(1), Some(ServerEvent::DocumentRefused { document_version: 2, files: None })), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, ServerEvent::DocumentSaved { .. })), "{events:?}");
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_store_refusal_is_never_recorded_as_a_revision() {
+        let mut h = harness().await;
+        // A replayed document version: the store refuses it.
+        let refused = h.send(edit(1, "replayed", Some(0))).await.unwrap_err();
+        assert!(refused.starts_with("Regressive document version"), "{refused}");
+        assert_eq!(h.on_disk().await, "old");
+        assert_eq!(h.collab.revision(WORKSPACE).await, 0);
+        let events = h.drain();
+        assert!(
+            !events.iter().any(|e| matches!(e, ServerEvent::DocumentChanged { .. } | ServerEvent::DocumentSaved { .. })),
+            "{events:?}"
+        );
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_operation_sends_the_files_the_server_has() {
+        let mut h = harness().await;
+        h.collab.record_files(WORKSPACE, "other-session", None).await.expect("theirs");
+        let create = RuntimeClientMessage::FileCreate {
+            session_id: "test-session".into(),
+            version: 2,
+            path: "util.zig".into(),
+            source: String::new(),
+            base_revision: Some(0),
+        };
+        h.send(create).await.expect("refused, not failed");
+        assert!(!h.root.join("src/util.zig").exists());
+        let events = h.drain();
+        let files = events.iter().find_map(|e| match e {
+            ServerEvent::DocumentRefused { files: Some(files), .. } => Some(files),
+            _ => None,
+        });
+        let paths: Vec<&str> = files.expect("files with the refusal").iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["main.zig"]);
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 }

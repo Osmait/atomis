@@ -22,7 +22,14 @@ use crate::protocol::{Language, LANGUAGES};
 /// lands in the first bucket, a cold Zig or Go build in the last ones.
 const BUCKETS: [f64; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 
-const OUTCOMES: [&str; 5] = ["succeeded", "compile_error", "runtime_error", "timed_out", "cancelled"];
+/// Each outcome and its label, at the index `outcome_index` gives it.
+const OUTCOMES: [(TerminalState, &str); 5] = [
+    (TerminalState::Succeeded, "succeeded"),
+    (TerminalState::CompileError, "compile_error"),
+    (TerminalState::RuntimeError, "runtime_error"),
+    (TerminalState::TimedOut, "timed_out"),
+    (TerminalState::Cancelled, "cancelled"),
+];
 const PHASES: [&str; 3] = ["instrument", "compile", "execute"];
 
 struct LanguageMetrics {
@@ -53,17 +60,31 @@ pub struct Metrics {
     runs_queued: AtomicI64,
 }
 
-pub static METRICS: LazyLock<Metrics> = LazyLock::new(|| Metrics {
-    languages: std::array::from_fn(|_| LanguageMetrics::new()),
-    runs_in_flight: AtomicI64::new(0),
-    runs_queued: AtomicI64::new(0),
-});
+pub static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
 
+/// Where a language's counters sit: its place in `LANGUAGES`. A match, so
+/// a new language cannot fall back onto another one's row.
 fn index(language: Language) -> usize {
-    LANGUAGES
-        .iter()
-        .position(|candidate| *candidate == language)
-        .unwrap_or(0)
+    match language {
+        Language::Zig => 0,
+        Language::Rust => 1,
+        Language::Go => 2,
+        Language::Ts => 3,
+        Language::Py => 4,
+        Language::C => 5,
+        Language::Cpp => 6,
+    }
+}
+
+/// Where an outcome's counter sits: its place in `OUTCOMES`.
+fn outcome_index(state: TerminalState) -> usize {
+    match state {
+        TerminalState::Succeeded => 0,
+        TerminalState::CompileError => 1,
+        TerminalState::RuntimeError => 2,
+        TerminalState::TimedOut => 3,
+        TerminalState::Cancelled => 4,
+    }
 }
 
 fn micros(ms: f64) -> u64 {
@@ -72,38 +93,48 @@ fn micros(ms: f64) -> u64 {
 
 /// Counts a run as in flight until dropped, so a run that panics or is
 /// cancelled midway still leaves the gauge where it found it.
-pub struct InFlight;
+#[must_use = "the run stops counting as in flight as soon as this is dropped"]
+pub struct InFlight<'a>(&'a AtomicI64);
 
-impl Drop for InFlight {
+impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        METRICS.runs_in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 /// The same, for a run waiting for a free slot.
-pub struct Queued;
+#[must_use = "the run stops counting as queued as soon as this is dropped"]
+pub struct Queued<'a>(&'a AtomicI64);
 
-impl Drop for Queued {
+impl Drop for Queued<'_> {
     fn drop(&mut self) {
-        METRICS.runs_queued.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl Metrics {
+    fn new() -> Self {
+        Metrics {
+            languages: std::array::from_fn(|_| LanguageMetrics::new()),
+            runs_in_flight: AtomicI64::new(0),
+            runs_queued: AtomicI64::new(0),
+        }
+    }
+
     /// Runs compiling or executing right now.
     pub fn runs_in_flight(&self) -> i64 {
         self.runs_in_flight.load(Ordering::Relaxed)
     }
 
-    pub fn run_queued(&self) -> Queued {
+    pub fn run_queued(&self) -> Queued<'_> {
         self.runs_queued.fetch_add(1, Ordering::Relaxed);
-        Queued
+        Queued(&self.runs_queued)
     }
 
-    pub fn run_started(&self) -> InFlight {
+    pub fn run_started(&self) -> InFlight<'_> {
         crate::page_cache::touch();
         self.runs_in_flight.fetch_add(1, Ordering::Relaxed);
-        InFlight
+        InFlight(&self.runs_in_flight)
     }
 
     pub fn run_finished(
@@ -115,14 +146,7 @@ impl Metrics {
     ) {
         crate::page_cache::touch();
         let entry = &self.languages[index(language)];
-        let outcome = match state {
-            TerminalState::Succeeded => 0,
-            TerminalState::CompileError => 1,
-            TerminalState::RuntimeError => 2,
-            TerminalState::TimedOut => 3,
-            TerminalState::Cancelled => 4,
-        };
-        entry.outcomes[outcome].fetch_add(1, Ordering::Relaxed);
+        entry.outcomes[outcome_index(state)].fetch_add(1, Ordering::Relaxed);
         for (bound, bucket) in BUCKETS.iter().zip(&entry.buckets) {
             if wall_seconds <= *bound {
                 bucket.fetch_add(1, Ordering::Relaxed);
@@ -193,6 +217,7 @@ fn process() -> Option<(f64, u64)> {
     let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     // utime, stime, cutime, cstime are fields 14-17 of the line, 11-14 here.
     let cpu_ticks = ticks(11) + ticks(12) + ticks(13) + ticks(14);
+    // SAFETY: sysconf(3) only reads a configuration value.
     let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let rss_kb = status
@@ -208,12 +233,15 @@ fn header(out: &mut String, name: &str, kind: &str, help: &str) {
 }
 
 pub fn render(gauges: &Gauges) -> String {
-    let metrics = &*METRICS;
+    render_from(&METRICS, gauges)
+}
+
+fn render_from(metrics: &Metrics, gauges: &Gauges) -> String {
     let mut out = String::with_capacity(8192);
 
     header(&mut out, "atomis_runs_total", "counter", "Finished runs by language and outcome.");
     for (language, entry) in LANGUAGES.iter().zip(&metrics.languages) {
-        for (outcome, counter) in OUTCOMES.iter().zip(&entry.outcomes) {
+        for ((_, outcome), counter) in OUTCOMES.iter().zip(&entry.outcomes) {
             let value = counter.load(Ordering::Relaxed);
             if value > 0 {
                 let language = language.as_str();
@@ -294,7 +322,10 @@ mod tests {
 
     #[test]
     fn a_finished_run_lands_in_its_buckets_and_under_its_family() {
-        METRICS.run_finished(
+        // Its own registry: runs other test threads finish land in the
+        // global one between this test's reads.
+        let metrics = Metrics::new();
+        metrics.run_finished(
             Language::Py,
             TerminalState::Succeeded,
             0.2,
@@ -305,7 +336,7 @@ mod tests {
                 ..RunResult::default()
             },
         );
-        let text = render(&Gauges { sessions: 2, zig_compile_servers: 1, lsp_servers: vec![("py", 1)] });
+        let text = render_from(&metrics, &Gauges { sessions: 2, zig_compile_servers: 1, lsp_servers: vec![("py", 1)] });
         assert!(text.contains("atomis_runs_total{language=\"py\",outcome=\"succeeded\"}"));
         // 0.2s is above the 0.1 bound and within 0.25.
         let bucket = |le: &str| {
@@ -315,8 +346,8 @@ mod tests {
                 .and_then(|value| value.parse::<u64>().ok())
                 .expect("bucket")
         };
-        assert!(bucket("0.25") >= 1);
-        assert!(bucket("0.25") > bucket("0.1"));
+        assert_eq!(bucket("0.25"), 1);
+        assert_eq!(bucket("0.1"), 0);
         assert!(text.contains("atomis_sessions 2"));
         assert!(text.contains("atomis_lsp_servers{language=\"py\"} 1"));
         // Every sample sits after its own TYPE line.
@@ -327,11 +358,30 @@ mod tests {
 
     #[test]
     fn the_in_flight_gauge_returns_when_the_guard_drops() {
-        let before = METRICS.runs_in_flight.load(Ordering::Relaxed);
+        let metrics = Metrics::new();
         {
-            let _guard = METRICS.run_started();
-            assert_eq!(METRICS.runs_in_flight.load(Ordering::Relaxed), before + 1);
+            let _guard = metrics.run_started();
+            assert_eq!(metrics.runs_in_flight(), 1);
+            let _queued = metrics.run_queued();
+            assert_eq!(metrics.runs_queued.load(Ordering::Relaxed), 1);
         }
-        assert_eq!(METRICS.runs_in_flight.load(Ordering::Relaxed), before);
+        assert_eq!(metrics.runs_in_flight(), 0);
+        assert_eq!(metrics.runs_queued.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn every_language_and_outcome_has_its_own_row() {
+        for (at, language) in LANGUAGES.iter().enumerate() {
+            assert_eq!(index(*language), at, "{language:?}");
+        }
+        for (at, (state, _)) in OUTCOMES.iter().enumerate() {
+            assert_eq!(outcome_index(*state), at, "{state:?}");
+        }
+        // Counted under its own language, not the first one's.
+        let metrics = Metrics::new();
+        metrics.run_finished(Language::Cpp, TerminalState::TimedOut, 1.0, &RunResult::default());
+        let text = render_from(&metrics, &Gauges { sessions: 0, zig_compile_servers: 0, lsp_servers: vec![] });
+        assert!(text.contains("atomis_runs_total{language=\"cpp\",outcome=\"timed_out\"} 1"));
+        assert!(!text.contains("language=\"zig\""));
     }
 }

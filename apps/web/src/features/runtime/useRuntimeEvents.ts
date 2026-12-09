@@ -200,10 +200,11 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				setStale(true);
 				return;
 			}
-			// Not session state: a setting someone changed on another device.
-			// It carries no documentVersion, so handle it before the gate.
+			// Not session state: a setting changed on some device, this tab's
+			// own saves included (`origin` tells them apart). It carries no
+			// documentVersion, so handle it before the gate.
 			if (event.type === "preferences.changed") {
-				applyRemotePreferences(event.preferences);
+				applyRemotePreferences(event.preferences, event.origin);
 				return;
 			}
 			// Nor is anything about the workspace being shared. These come

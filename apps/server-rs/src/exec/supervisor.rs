@@ -3,7 +3,6 @@
 //! NDJSON, stream stdout/stderr with byte caps, enforce timeouts, and kill
 //! the whole process group on cancel/limit.
 
-#![allow(dead_code)]
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Stdio;
@@ -49,6 +48,11 @@ pub struct ProcessResult {
     pub cancelled: bool,
     pub limit: Option<&'static str>,
     pub duration_ms: f64,
+    /// Set when the process never ran: the program is missing, the probe
+    /// pipe or the sandbox could not be set up. The same text is in
+    /// `stderr`; this is how a runner tells "the compiler is not there"
+    /// from "the compiler rejected the program".
+    pub start_error: Option<String>,
 }
 
 pub type TextSink<'a> = Box<dyn FnMut(&str) + Send + 'a>;
@@ -137,6 +141,9 @@ fn signal_name(code: i32) -> String {
 }
 
 fn kill_group(pid: i32, signal: i32) {
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    // Callers pass the group id of a child they spawned (never 0, which
+    // would name our own group).
     unsafe {
         libc::kill(-pid, signal);
     }
@@ -305,6 +312,15 @@ pub async fn run_with_stdin(
         .await
 }
 
+/// A process that never ran: no exit code, and the reason in both
+/// `start_error` and `stderr`.
+fn not_started(mut result: ProcessResult, error: String) -> ProcessResult {
+    result.exit_code = None;
+    result.stderr.clone_from(&error);
+    result.start_error = Some(error);
+    result
+}
+
 async fn run_inner(
     command: &str,
     args: &[String],
@@ -332,6 +348,9 @@ async fn run_inner(
     // (PDEATHSIG fires when the spawning *thread* exits; runs are spawned
     // from the runtime's worker threads, which live as long as the server.)
     #[cfg(target_os = "linux")]
+    // SAFETY: the hook runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed; prctl is one syscall with
+    // integer arguments and allocates nothing.
     unsafe {
         cmd.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -355,8 +374,12 @@ async fn run_inner(
     if options.probe_fd {
         let mut fds = [0i32; 2];
         // pipe2 is Linux-only; macOS needs pipe + FD_CLOEXEC via fcntl.
+        // SAFETY: `fds` is a live, writable array of the two ints pipe2
+        // fills in.
         #[cfg(target_os = "linux")]
         let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+        // SAFETY: as above for pipe; fcntl only reads the two descriptors
+        // pipe just returned.
         #[cfg(not(target_os = "linux"))]
         let ok = unsafe {
             if libc::pipe(fds.as_mut_ptr()) != 0 {
@@ -374,12 +397,13 @@ async fn run_inner(
             }
         };
         if !ok {
-            result.stderr = "failed to create probe pipe".into();
-            result.exit_code = None;
-            return result;
+            return not_started(result, "failed to create probe pipe".into());
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let write_raw = write_fd;
+        // SAFETY: the hook runs in the child between fork and exec and only
+        // calls dup2 (async-signal-safe, no allocation). `write_raw` is
+        // open in the child: it is dropped in the parent only after spawn.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::dup2(write_raw, 3) < 0 {
@@ -388,13 +412,15 @@ async fn run_inner(
                 Ok(())
             });
         }
+        // SAFETY: both descriptors were just returned by pipe and nothing
+        // else owns them; each is wrapped exactly once.
         let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+        // SAFETY: see above.
         let owned_write = unsafe { OwnedFd::from_raw_fd(write_fd) };
         match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_read) {
             Ok(receiver) => probe_reader = Some(receiver),
             Err(error) => {
-                result.stderr = format!("probe pipe: {error}");
-                return result;
+                return not_started(result, format!("probe pipe: {error}"));
             }
         }
         probe_writer_keepalive = Some(owned_write);
@@ -406,14 +432,15 @@ async fn run_inner(
         // about to exec has to be reachable, wherever it was installed.
         let policy = crate::exec::sandbox::with_program(policy, command);
         match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+            // SAFETY: `restrict` is the allocation-free child half (two
+            // syscalls on a ruleset fd built here in the parent), safe to
+            // run between fork and exec.
             Ok(Some(ruleset)) => unsafe {
                 cmd.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
             },
             Ok(None) => {}
             Err(error) => {
-                result.stderr = format!("sandbox setup failed: {error}");
-                result.exit_code = None;
-                return result;
+                return not_started(result, format!("sandbox setup failed: {error}"));
             }
         }
     }
@@ -421,9 +448,8 @@ async fn run_inner(
     let mut child = match tracing::info_span!("fork+exec").in_scope(|| cmd.spawn()) {
         Ok(child) => child,
         Err(error) => {
-            result.stderr = error.to_string();
             result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return result;
+            return not_started(result, format!("could not start {command}: {error}"));
         }
     };
     // Close the parent's copy of the probe write end so EOF arrives.
@@ -506,6 +532,8 @@ async fn run_inner(
         *backstop = Some(tokio::time::Instant::now() + Duration::from_millis(TERMINATE_BACKSTOP_MS));
         kill_group(pid, libc::SIGTERM);
         if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: kill(2) touches no memory; the child is not reaped
+            // yet, so its pid cannot have been reused.
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -521,6 +549,8 @@ async fn run_inner(
             if !finished.load(std::sync::atomic::Ordering::SeqCst) {
                 kill_group(kill_pid, libc::SIGKILL);
                 if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+                    // SAFETY: as above: no memory involved, and the pid is
+                    // still ours while the child is unreaped.
                     unsafe {
                         libc::kill(kill_pid, libc::SIGKILL);
                     }
@@ -734,6 +764,37 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    #[tokio::test]
+    async fn a_missing_compiler_is_a_start_failure_not_a_compiler_error() {
+        // A toolchain that is not installed: the run never starts, and the
+        // reason a runner shows must say so instead of "compiler error".
+        let result = run("atomis-no-such-compiler", &[], options(5_000, 1024)).await;
+        assert_eq!(result.exit_code, None);
+        let error = result.start_error.as_deref().expect("start error");
+        assert!(error.starts_with("could not start atomis-no-such-compiler:"), "{error}");
+        let reason = crate::languages::common::compile_failure_reason(&result);
+        assert_eq!(reason, error);
+        assert_ne!(reason, "compiler error");
+        // A compiler that ran and refused the program still is one.
+        let refused = run("sh", &["-c".into(), "exit 1".into()], options(5_000, 1024)).await;
+        assert_eq!(refused.start_error, None);
+        assert_eq!(crate::languages::common::compile_failure_reason(&refused), "compiler error");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_start_is_reported_as_such() {
+        let execution = crate::languages::common::ExecuteOutcome {
+            result: run("atomis-no-such-program", &[], options(5_000, 1024)).await,
+            probe_error: None,
+        };
+        let mut metrics = crate::protocol::RunResult::default();
+        let outcome = crate::languages::common::classify_execution(&mut metrics, &execution, &CancellationToken::new())
+            .expect("a start failure ends the run");
+        assert_eq!(outcome.terminal_state, crate::languages::runtime::TerminalState::RuntimeError);
+        let reason = outcome.result.reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with("could not start atomis-no-such-program:"), "{reason}");
     }
 
     #[tokio::test]

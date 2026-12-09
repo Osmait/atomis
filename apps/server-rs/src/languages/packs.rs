@@ -1,12 +1,11 @@
 //! Language pack registry mirrored from apps/server/src/languages/registry.ts:
 //! per-language metadata, toolchain checks, scaffolding and instrumenter paths.
 
-#![allow(dead_code)]
 
 use crate::exec::beneath;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{Language, LANGUAGES};
+use crate::protocol::Language;
 
 pub struct ToolCheck {
     pub command: &'static str,
@@ -630,10 +629,6 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn all_languages() -> impl Iterator<Item = Language> {
-    LANGUAGES.iter().copied()
-}
-
 #[cfg(test)]
 mod scaffold_tests {
     #[tokio::test]
@@ -661,6 +656,7 @@ mod scaffold_tests {
         std::fs::create_dir_all(&root).unwrap();
         // A FIFO: pre-fix the comparison's open waited for a writer forever.
         let fifo = std::ffi::CString::new(root.join("build.zig").into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         // A sparse 8 GiB file: pre-fix read whole into memory to compare.
         std::fs::File::create(root.join("zls.json")).unwrap().set_len(8 << 30).unwrap();
@@ -697,5 +693,67 @@ mod python_floor_tests {
         );
         assert_eq!(super::with_python_floor(template, "3.9"), None);
         assert_eq!(super::with_python_floor("requires-python = \">=3.11\"\n", "3.13"), None);
+    }
+}
+
+/// The gates that switch a whole language on or off from what its
+/// toolchain's `--version` printed.
+#[cfg(test)]
+mod version_gate_tests {
+    use super::*;
+
+    #[test]
+    fn go_needs_1_22() {
+        assert!(go_compatible("go version go1.22.3 linux/amd64"));
+        assert!(go_compatible("go version go1.27.5 darwin/arm64"));
+        assert!(go_compatible("go version go1.22rc1 linux/amd64"));
+        assert!(!go_compatible("go version go1.21.9 linux/amd64"));
+        // Two digits compared as a number, not as text.
+        assert!(!go_compatible("go version go1.9.7 linux/amd64"));
+        assert!(!go_compatible("go: command not found"));
+    }
+
+    #[test]
+    fn node_needs_22_18_for_type_stripping() {
+        assert!(node_compatible("v22.18.0"));
+        assert!(node_compatible("v22.23.3\n"));
+        assert!(node_compatible("v24.1.0"));
+        assert!(!node_compatible("v22.17.1"));
+        assert!(!node_compatible("v20.19.0"));
+        assert!(!node_compatible("22.18.0"));
+    }
+
+    #[test]
+    fn python_needs_3_9() {
+        assert!(python_compatible("Python 3.9.18"));
+        assert!(python_compatible("Python 3.13.1"));
+        assert!(!python_compatible("Python 3.8.10"));
+        assert!(!python_compatible("Python 2.7.18"));
+    }
+
+    #[test]
+    fn clang_needs_15_whoever_built_it() {
+        assert!(clang_compatible("clang version 15.0.7"));
+        assert!(clang_compatible("Ubuntu clang version 18.1.3 (1ubuntu1)"));
+        assert!(clang_compatible("Apple clang version 16.0.0 (clang-1600.0.26.6)"));
+        assert!(!clang_compatible("Debian clang version 14.0.6"));
+        assert!(!clang_compatible("gcc (GCC) 14.2.1"));
+    }
+
+    #[test]
+    fn cargo_needs_1_75() {
+        assert!(cargo_compatible("cargo 1.75.0 (1d8b05cdd 2023-11-20)"));
+        assert!(cargo_compatible("cargo 1.96.0 (abcdef 2026-10-01)"));
+        assert!(cargo_compatible("cargo 1.100.0-nightly"));
+        assert!(!cargo_compatible("cargo 1.74.1 (ecb9851af 2023-10-18)"));
+        assert!(!cargo_compatible("rustc 1.80.0"));
+    }
+
+    #[test]
+    fn zig_and_zls_need_0_16() {
+        assert!(zig_compatible("0.16.0"));
+        assert!(zls_compatible("0.16.1"));
+        assert!(!zig_compatible("0.15.2"));
+        assert!(!zig_compatible("0.17.0-dev.1+abc"));
     }
 }

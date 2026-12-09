@@ -35,6 +35,10 @@ const FLUSH_DELAY_MS = 400;
 const MAX_RETRY_MS = 30_000;
 /** Long enough for a slow tablet, short enough not to hang on a dead server. */
 const HYDRATE_TIMEOUT_MS = 5000;
+/** A save holds the tab's queue (one at a time), so a stalled one is given
+ * up after this and retried: resending the same values is harmless whether
+ * or not the stalled request was committed. */
+const SAVE_TIMEOUT_MS = 15_000;
 
 /**
  * The server's copy, or null while it is unknown — a failed or timed-out
@@ -54,6 +58,47 @@ const touch = (key: string): void => {
 };
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let consecutiveFailures = 0;
+/**
+ * One save of this tab at a time. The server commits saves in the order
+ * they reach it, not the order they were made, and this tab skips its own
+ * broadcasts: two saves of one key in flight together could land oldest
+ * last and leave the tab on a value the server no longer holds. A flush due
+ * while one is on its way runs as soon as that one ends.
+ */
+let flushing = false;
+let flushDueAfterCurrent = false;
+
+/**
+ * This tab's id. Every save carries it, and the server hands it back with
+ * the broadcast of that save, so the tab knows its own saves when they come
+ * back over the socket — by who sent them, never by comparing values, which
+ * two saves of the same value, or another device's equal value, confuse.
+ */
+const tabOrigin = createTabOrigin();
+
+function createTabOrigin(): string {
+	try {
+		if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+		// randomUUID needs a secure context, which a tablet reaching the
+		// server over plain http on the LAN does not have.
+		const bytes = crypto.getRandomValues(new Uint8Array(16));
+		return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+	} catch {
+		return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+	}
+}
+
+function saveBody(values: ReadonlyMap<string, string>): string {
+	return JSON.stringify({ preferences: Object.fromEntries(values), origin: tabOrigin });
+}
+
+/**
+ * Keys another device's broadcast moved since this tab last wrote them.
+ * The broadcasts come in the order the server saved them, so a save of
+ * ours that comes back after one of those landed after it, and is what the
+ * server holds now: for these keys our own broadcasts are applied too.
+ */
+const overtaken = new Set<string>();
 
 function scheduleFlush(delay: number): void {
 	if (flushTimer !== undefined) clearTimeout(flushTimer);
@@ -94,12 +139,17 @@ export function writeStoredItem(key: string, value: string): void {
 	if (remote === null || !SYNCED_KEYS.has(key)) return;
 	remote.set(key, value);
 	pending.set(key, value);
+	overtaken.delete(key);
 	touch(key);
 	scheduleFlush(FLUSH_DELAY_MS);
 }
 
 async function flush(): Promise<void> {
 	flushTimer = undefined;
+	if (flushing) {
+		flushDueAfterCurrent = true;
+		return;
+	}
 	// A key another device moved past while ours sat queued (its newer value
 	// arrived over the socket and is in `remote`) is stale here: retrying it
 	// would overwrite their acknowledged value with our older one.
@@ -109,11 +159,15 @@ async function flush(): Promise<void> {
 	const sending = pending;
 	pending = new Map();
 	for (const key of sending.keys()) sendingKeys.add(key);
+	flushing = true;
+	const controller = new AbortController();
+	const deadline = setTimeout(() => controller.abort(), SAVE_TIMEOUT_MS);
 	try {
 		const response = await apiFetch(ENDPOINT, {
 			method: "PUT",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ preferences: Object.fromEntries(sending) }),
+			body: saveBody(sending),
+			signal: controller.signal,
 		});
 		if (!response.ok) throw new Error(String(response.status));
 		consecutiveFailures = 0;
@@ -131,7 +185,14 @@ async function flush(): Promise<void> {
 			Math.min(FLUSH_DELAY_MS * 2 ** consecutiveFailures, MAX_RETRY_MS),
 		);
 	} finally {
+		clearTimeout(deadline);
 		for (const key of sending.keys()) sendingKeys.delete(key);
+		flushing = false;
+		if (flushDueAfterCurrent) {
+			flushDueAfterCurrent = false;
+			// A failure above already scheduled its own backed-off retry.
+			if (flushTimer === undefined) void flush();
+		}
 	}
 }
 
@@ -166,7 +227,7 @@ export function flushPreferencesNow(): void {
 			apiFetch(ENDPOINT, {
 				method: "PUT",
 				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ preferences: Object.fromEntries(sending) }),
+				body: saveBody(sending),
 				// The page is going; without this the request is cancelled with it.
 				keepalive: true,
 			}),
@@ -252,15 +313,39 @@ export function subscribeToPreferences(listener: PreferencesListener): () => voi
 }
 
 /**
- * Applies a change another device made, arriving over the runtime socket.
+ * Applies a change arriving over the runtime socket: the broadcast of a
+ * save, tagged with the `origin` of the tab that made it.
+ *
+ * This tab's own saves come back too, and are skipped: the tab already
+ * holds that value or a newer one. Applying one as if it were news is what
+ * let the echo of an earlier save undo a newer write, and the newer save
+ * then be dropped as stale. The exception is a key another device moved
+ * since (see `overtaken`): there our save is what the server now holds.
  *
  * Deliberately does not queue an upload: the value came from the server, so
  * sending it back would bounce between devices forever. Keys whose value we
- * already hold are dropped, which is also what silently absorbs the echo of
- * our own write — so a device never re-renders because of its own change.
+ * already hold are dropped, so a device never re-renders for nothing.
  */
 export function applyRemotePreferences(
 	incoming: Readonly<Record<string, string | null>>,
+	origin?: string,
+): void {
+	if (origin !== tabOrigin) {
+		applyServerValues(incoming, true);
+		return;
+	}
+	const ours = Object.entries(incoming).filter(([key]) => overtaken.has(key));
+	applyServerValues(Object.fromEntries(ours), false);
+}
+
+/**
+ * `foreign`: the values are another device's saves, which mark the keys
+ * they move as `overtaken`. Neither our own saves nor a snapshot read from
+ * the server do.
+ */
+function applyServerValues(
+	incoming: Readonly<Record<string, string | null>>,
+	foreign: boolean,
 ): void {
 	if (remote === null) return;
 	const changed = new Set<string>();
@@ -274,6 +359,7 @@ export function applyRemotePreferences(
 			remote.set(key, value);
 			writeLocal(key, value);
 		}
+		if (foreign) overtaken.add(key);
 		changed.add(key);
 		touch(key);
 	}
@@ -287,7 +373,7 @@ export function applyRemotePreferences(
  * whole object, so the next local change would write the stale rest back
  * to every device. A key that changed here, or had a write queued or on
  * its way, at any point during the request keeps what it has: the answer
- * may predate it.
+ * may predate it. Every other key takes the server's value.
  */
 export async function refreshPreferences(): Promise<void> {
 	if (remote === null) return;
@@ -305,7 +391,7 @@ export async function refreshPreferences(): Promise<void> {
 				|| keyChanges.get(key) !== before.get(key);
 			if (value !== undefined && !raced) incoming[key] = value;
 		}
-		applyRemotePreferences(incoming);
+		applyServerValues(incoming, false);
 	} catch {
 		// Offline again: the next reopen tries again.
 	}
@@ -321,4 +407,7 @@ export function resetPreferencesForTest(): void {
 	listeners.clear();
 	sendingKeys.clear();
 	keyChanges.clear();
+	overtaken.clear();
+	flushing = false;
+	flushDueAfterCurrent = false;
 }

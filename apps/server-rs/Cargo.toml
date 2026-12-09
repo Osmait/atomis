@@ -32,6 +32,13 @@ http-body-util = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
 
+# Lints that keep two review findings from coming back (MYP-837): every
+# `unsafe` block says why it is sound, and every `allow`/`expect` says why
+# the lint does not apply. CI runs clippy with `-D warnings`.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+
 [profile.release]
 lto = true
 strip = true

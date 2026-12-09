@@ -4,15 +4,39 @@ use std::path::Path;
 
 use rand::Rng;
 
-/// Origin guard: the server's own loopback origin, plus the Vite dev origin
-/// outside production, plus an optional extra dev origin for parallel
-/// harnesses (ATOMIS_DEV_ORIGIN), plus the remote origins of a reverse proxy
-/// that fronts the loopback listener (ATOMIS_ALLOWED_ORIGINS).
-pub fn valid_origin(origin: Option<&str>, server_port: u16) -> bool {
-    let production = std::env::var("NODE_ENV").is_ok_and(|v| v == "production");
-    let remote = std::env::var("ATOMIS_ALLOWED_ORIGINS").unwrap_or_default();
-    let dev = std::env::var("ATOMIS_DEV_ORIGIN").unwrap_or_default();
-    valid_origin_with(origin, server_port, production, &remote, &dev)
+/// What the Origin and Host guards allow beyond this machine's own names.
+/// Read from the environment once, at startup, rather than on every
+/// request the guards judge.
+#[derive(Debug, Clone, Default)]
+pub struct OriginConfig {
+    /// NODE_ENV=production: the Vite dev origins are refused.
+    pub production: bool,
+    /// ATOMIS_ALLOWED_ORIGINS: the remote origins of a reverse proxy that
+    /// fronts the loopback listener.
+    pub remote: String,
+    /// ATOMIS_DEV_ORIGIN: an extra dev origin for parallel harnesses.
+    pub dev: String,
+}
+
+impl OriginConfig {
+    pub fn from_env() -> Self {
+        OriginConfig {
+            production: std::env::var("NODE_ENV").is_ok_and(|v| v == "production"),
+            remote: std::env::var("ATOMIS_ALLOWED_ORIGINS").unwrap_or_default(),
+            dev: std::env::var("ATOMIS_DEV_ORIGIN").unwrap_or_default(),
+        }
+    }
+
+    /// Origin guard: the server's own loopback origin, plus the Vite dev
+    /// origin outside production, plus the configured extra origins.
+    pub fn allows_origin(&self, origin: Option<&str>, server_port: u16) -> bool {
+        valid_origin_with(origin, server_port, self.production, &self.remote, &self.dev)
+    }
+
+    /// Host guard: see [`valid_host`].
+    pub fn allows_host(&self, host: Option<&str>) -> bool {
+        valid_host(host, &self.remote, &self.dev)
+    }
 }
 
 /// The rule itself, with the environment passed in so it stays testable
