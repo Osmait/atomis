@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { isDependencyName, type CreateSessionResponse, type Dependency, type Language } from "@atomis/protocol";
 import { recoveryDependencies, useSessionLifecycle } from "./useSessionLifecycle.js";
+import { WorkspaceGoneError } from "../runtime/useRuntimeSocket.js";
 import type { Settings } from "../../shared/stores/settings.js";
 import { loadActiveWorkspace, saveActiveWorkspace } from "../../shared/stores/workspaces.js";
 
@@ -79,6 +80,15 @@ test("a failed recovery preserves the local files and old session for retry",asy
   expect(options.setSwitching).toHaveBeenLastCalledWith(false);
 });
 
+test("a recovery refused because the workspace is gone says so", async()=>{
+  const {rendered, options, old}=mount(true);
+  vi.stubGlobal("fetch",vi.fn().mockResolvedValue({ok:false,status:404,json:()=>Promise.resolve({error:"Unknown workspace"})}));
+  // Pre-fix a plain "Session recovery failed (404)", retried forever.
+  await act(async()=>{await expect(rendered.result.current.recoverSession(["main.py"])).rejects.toBeInstanceOf(WorkspaceGoneError)});
+  expect(options.sessionRef.current).toBe(old);
+  expect(options.closeRuntime).not.toHaveBeenCalled();
+});
+
 test("scratch recovery carries the Input and the dependencies the session had", async()=>{
   const deps = Array.from({length: 20}, (_, i) => ({name: `pkg${i}`, version: ""}));
   const {rendered, options}=mount(false, {input: "3 4\n", dependencies: [{name: "requests", version: "==2.32.5"}, ...deps]});
@@ -131,6 +141,29 @@ test("a boot that fails for another reason keeps the stored workspace", async()=
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(loadActiveWorkspace()).toBe("my-work");
   expect(options.setSession).not.toHaveBeenCalled();
+});
+
+const deleting = {ok:false,status:503,json:()=>Promise.resolve({error:"This workspace is being deleted"})};
+
+test("a boot while its workspace is being deleted waits to see how that ends", async()=>{
+  vi.useFakeTimers();
+  try {
+    const {rendered, options}=mount();
+    options.sessionRef.current = undefined;
+    saveActiveWorkspace("my-work");
+    const created={sessionId:"new",language:"py",documentUri:"file:///new/main.py",initialSource:"",workspace:{id:"my-work",name:"W"}};
+    // The deletion failed: the workspace is still there.
+    const fetch=vi.fn().mockResolvedValueOnce(deleting).mockResolvedValueOnce(deleting).mockResolvedValueOnce({ok:true,json:()=>Promise.resolve(created)});
+    vi.stubGlobal("fetch",fetch);
+    act(()=>{rendered.result.current.boot();});
+    await act(()=>vi.advanceTimersByTimeAsync(2500));
+    // Pre-fix the first answer was a 404 and the boot forgot the workspace.
+    expect(options.setSession).toHaveBeenCalledWith(created);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    for (const call of fetch.mock.calls) expect(JSON.parse(call[1].body).workspace).toBe("my-work");
+    expect(loadActiveWorkspace()).toBe("my-work");
+    expect(options.setStartupError).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
 });
 
 test("a boot into a workspace that is gone forgets it and opens scratch", async()=>{

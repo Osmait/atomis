@@ -5,7 +5,7 @@ import {
 	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	RUNTIME_REPLACED_CLOSE_CODE,
-	WORKSPACE_DELETED_CLOSE_CODE,
+	WORKSPACE_DELETING_CLOSE_CODE,
 	type CreateSessionResponse,
 	type Language,
 	type RuntimeServerEvent,
@@ -75,6 +75,31 @@ function queuedPaths(item: QueuedMessage): string[] {
 	return [item.path, item.newPath].filter((path): path is string => path !== undefined);
 }
 
+/**
+ * Names this tab to the server (ws/runtime.rs), for as long as the page
+ * lives: a reconnect of the same tab takes its session back from its own
+ * stale socket, while a tab some other tab replaced is turned away even if
+ * it never heard the 4409 that told it so. Held in memory, never in
+ * storage: a duplicated tab copies sessionStorage, and would be taken for
+ * this one.
+ */
+function newTabId(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(12));
+	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * What `onSessionExpired` rejects with when the session's workspace is gone
+ * for good — deleted, from this tab or another: nothing is left to recover,
+ * and the tab stays down saying so.
+ */
+export class WorkspaceGoneError extends Error {
+	constructor() {
+		super("This workspace was deleted");
+		this.name = "WorkspaceGoneError";
+	}
+}
+
 /** Applied locally before the server answers, and undone if it refuses. */
 const FILE_OPERATIONS = new Set(["file.create", "file.rename", "file.delete"]);
 
@@ -129,7 +154,8 @@ interface RuntimeSocketOptions {
 	lspClientsRef: React.RefObject<Partial<Record<Language, LspClient>>>;
 	setStatus: (status: string) => void;
 	/** Called with the paths of local work the expired session never
-	 * confirmed; that work is replayed once the replacement opens. */
+	 * confirmed; that work is replayed once the replacement opens. Rejects
+	 * with `WorkspaceGoneError` when the session's workspace is gone. */
 	onSessionExpired?: (dirty: readonly string[]) => Promise<void>;
 	/** True while a run is in flight: an idle tab does not let go then. */
 	busyRef?: React.RefObject<boolean>;
@@ -165,6 +191,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		onIdlePause,
 	} = options;
 	const runtimeRef = useRef<WebSocket | undefined>(undefined);
+	const [tab] = useState(newTabId);
 	const [reconnect, setReconnect] = useState(0);
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
@@ -184,10 +211,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	/** Closed for idleness; reopens at the first sign of someone. */
 	const [paused, setPaused] = useState(false);
 	const pausedRef = useRef(false);
-	/** A newer connection took this session over: nothing reconnects —
-	 * not a retry, not an idle wake, not an effect re-run — until the
-	 * session changes. Reconnecting would take it back, and the two would
-	 * trade it forever. */
+	/** A newer connection took this session over, or its workspace is
+	 * gone: nothing reconnects — not a retry, not an idle wake, not an
+	 * effect re-run — until the session changes. Reconnecting would take it
+	 * back, and the two would trade it forever; or find nothing there. */
 	const [replaced, setReplaced] = useState(false);
 	const replacedRef = useRef(false);
 	/** Between an idle tab waking and its socket opening. */
@@ -315,7 +342,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 
 	useEffect(() => {
 		if (!session || paused || replaced) return;
-		const socket = new WebSocket(websocketUrl("/ws/runtime", session));
+		const socket = new WebSocket(websocketUrl("/ws/runtime", session, { tab }));
 		let disposed = false;
 		runtimeRef.current = socket;
 		socket.addEventListener("open", () => {
@@ -487,39 +514,45 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					let mirror: readonly ProjectFile[] = filesRef.current;
 					const start = refused.type === "file.rename" ? refused.newPath : refused.type === "file.create" ? refused.path : undefined;
 					if (start !== undefined) {
-						// The names the phantom went on to take: renames of it
-						// sent since are refused in their turn (their source
-						// never existed), so they are undone here, as one.
-						const chain = [start];
+						// The file the operation made, followed through what was
+						// sent since, in order: the renames it went on to take and
+						// the edits typed into it under each name are refused in
+						// their turn (it never existed), so they are undone here,
+						// as one. A delete of it ends it — and whatever takes one
+						// of its names afterwards is another file, which this undo
+						// must leave alone.
+						let current: string | undefined = start;
+						let latest: QueuedMessage | undefined;
 						for (const [version, pending] of [...unacknowledgedRef.current.entries()].toSorted(([a], [b]) => a - b)) {
-							if (pending.type !== "file.rename" || pending.path !== chain.at(-1) || pending.newPath === undefined) continue;
-							unacknowledgedRef.current.delete(version);
-							chain.push(pending.newPath);
+							if (current === undefined) break;
+							if (pending.path !== current) continue;
+							if (pending.type === "file.rename" && pending.newPath !== undefined) {
+								unacknowledgedRef.current.delete(version);
+								current = pending.newPath;
+							} else if (pending.type === "document.update") {
+								// The newest is the file's unsaved text, held as
+								// refused text and saved with the next edit.
+								unacknowledgedRef.current.delete(version);
+								latest = pending;
+							} else if (pending.type === "file.delete") {
+								// Refused in its turn, with its own catalog.
+								current = undefined;
+							}
 						}
-						const names = new Set(chain);
 						const restored = refused.type === "file.rename" ? refused.path : undefined;
-						// What the editor holds under the last of them, if it
-						// still holds it (it may have been deleted since).
-						const mine = restored === undefined ? undefined : filesRef.current.find(file => file.path === chain.at(-1));
+						// What the editor holds under the name it reached, if it
+						// still holds it.
+						const mine = current === undefined ? undefined : filesRef.current.find(file => file.path === current);
 						const keep = restored !== undefined && mine !== undefined;
-						// Held records follow the file back to the server's
-						// name, newest last; without a file they are nobody's.
-						for (const held of [localOnlyRef.current, conflictedRef.current])
-							for (const name of chain) {
-								const record = held.get(name);
+						// Held records follow the file back to the server's name;
+						// without a file they are nobody's.
+						if (current !== undefined)
+							for (const held of [localOnlyRef.current, conflictedRef.current]) {
+								const record = held.get(current);
 								if (record === undefined) continue;
-								held.delete(name);
+								held.delete(current);
 								if (keep) held.set(restored, { ...record, path: restored });
 							}
-						// Edits sent under those names are refused in their
-						// turn; the newest is the file's unsaved text, held as
-						// refused text and saved with the next edit.
-						let latest: QueuedMessage | undefined;
-						for (const [version, pending] of unacknowledgedRef.current) {
-							if (pending.type !== "document.update" || pending.path === undefined || !names.has(pending.path)) continue;
-							unacknowledgedRef.current.delete(version);
-							if (latest === undefined || version > (latest.version ?? 0)) latest = pending;
-						}
 						if (keep && latest !== undefined && !localOnlyRef.current.has(restored))
 							conflictedRef.current.set(restored, { ...latest, path: restored });
 						// A file created under the old name since is refused in
@@ -530,11 +563,11 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								if (pending.type === "file.create" && pending.path === restored)
 									unacknowledgedRef.current.delete(version);
 						const uri = restored === undefined ? undefined : event.files?.find(file => file.path === restored)?.uri;
-						// The restored file in place of the phantoms, and of any
-						// file created under its name since.
+						// The restored file in place of the phantom, and of any file
+						// created under its name since.
 						mirror = filesRef.current.flatMap(file => {
 							if (keep && file === mine) return [{ ...file, path: restored, ...(uri === undefined ? {} : { uri }) }];
-							return names.has(file.path) || (keep && file.path === restored) ? [] : [file];
+							return file === mine || (keep && file.path === restored) ? [] : [file];
 						});
 					}
 					if (event.files === undefined) return;
@@ -570,29 +603,39 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// left "installing", the idle pause would never let the tab sleep.
 			handleRuntimeEvent({ type: "deps.state", state: "idle" });
 
-			// A newer connection to this session took it over. Reconnecting
-			// would take it back, and the two would trade it forever. Or the
-			// workspace was deleted, from here or elsewhere: nothing is left
-			// to reconnect to. Either way the socket stays down.
-			const deleted = event.code === WORKSPACE_DELETED_CLOSE_CODE;
-			if (event.code === RUNTIME_REPLACED_CLOSE_CODE || deleted) {
+			/** For good, until the session changes. */
+			const stayDown = (status: string): void => {
 				replacedRef.current = true;
 				setReplaced(true);
 				// The server stopped this connection's run without a word,
 				// and nothing will come to say so: a tab left on "running"
 				// would go on treating a dead program as serving.
 				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
-				setStatus(deleted
-					? "This workspace was deleted — open another one to go on"
-					: "Runtime taken over by another connection to this session — reload to reconnect");
+				setStatus(status);
+			};
+			// A newer connection to this session took it over. Reconnecting
+			// would take it back, and the two would trade it forever.
+			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
+				stayDown("Runtime taken over by another connection to this session — reload to reconnect");
 				return;
 			}
 
+			// A deletion stops the run with the socket, and as with a
+			// takeover nothing will come to say so: stop showing it as running
+			// now, while recovery finds out how the deletion ends.
+			if (event.code === WORKSPACE_DELETING_CLOSE_CODE)
+				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
+
 			const attempt = (retryRef.current += 1);
 			const delay = Math.min(1000 * 2 ** (attempt - 1), MAX_RETRY_MS);
-			setStatus(
-				`Runtime disconnected — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt})`,
-			);
+			// The workspace is being deleted, from here or elsewhere. Not
+			// the end yet: the deletion can fail. Reconnecting as after any
+			// drop finds out — the session's recovery is refused as gone
+			// once the deletion is done, or reopens the workspace if it
+			// failed.
+			setStatus(event.code === WORKSPACE_DELETING_CLOSE_CODE
+				? `This workspace is being deleted — checking again in ${Math.round(delay / 1000)}s`
+				: `Runtime disconnected — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt})`);
 			retryTimerRef.current = setTimeout(() => {
 				void (async () => {
 					if (onSessionExpired) {
@@ -618,7 +661,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								finally { recoveringRef.current = false; }
 							}
 						} catch (error) {
-							if (!disposed) setStatus(`Recovery pending: ${error instanceof Error ? error.message : String(error)}`);
+							if (disposed) return;
+							// Deleted: nothing to reconnect to, and recovering
+							// again would only be refused again.
+							if (error instanceof WorkspaceGoneError) {
+								stayDown("This workspace was deleted — open another one to go on");
+								return;
+							}
+							setStatus(`Recovery pending: ${error instanceof Error ? error.message : String(error)}`);
 						}
 					}
 					if (!disposed) setReconnect(previous => previous + 1);
@@ -650,6 +700,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		setStatus,
 		settingsRef,
 		serveRef,
+		tab,
 		versionRef,
 	]);
 
