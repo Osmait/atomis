@@ -133,6 +133,59 @@ fn kill_group(pid: i32, signal: i32) {
     }
 }
 
+/// How long a run that was told to stop may take to exit before its
+/// leader is killed outright and the run returns regardless.
+const TERMINATE_BACKSTOP_MS: u64 = 3000;
+
+/// Process groups of runs still in flight, so a shutdown can take them all
+/// down: a drain that times out exits without unwinding, and nothing else
+/// would.
+static LIVE_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// Kills every run's process group. Called once, on the way out.
+pub fn kill_all_groups() {
+    let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    // The group only: the leader is in it while it lives, and once it is
+    // reaped its bare pid may already name an unrelated process.
+    for pid in groups {
+        kill_group(pid, libc::SIGKILL);
+    }
+}
+
+/// Owns a run's process group while the run is supervised. However the
+/// run ends — normally, cancelled, or its future dropped by a caller that
+/// aborted the task — whatever is left of the group is killed with it:
+/// `kill_on_drop` only ever reaches the direct child, and a test binary's
+/// or a dependency install's own children would outlive it.
+struct GroupGuard {
+    pid: i32,
+}
+
+impl GroupGuard {
+    fn new(pid: i32) -> Self {
+        if pid > 0 {
+            LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(pid);
+        }
+        GroupGuard { pid }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.pid <= 0 {
+            return;
+        }
+        let mut live = LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = live.iter().position(|pid| *pid == self.pid) {
+            live.swap_remove(index);
+        }
+        drop(live);
+        // Members that outlived the leader (a `Popen` with its output sent
+        // elsewhere, a test binary under `go test`) still hold the group.
+        kill_group(self.pid, libc::SIGKILL);
+    }
+}
+
 /// Variables that configure this server and mean something else, or
 /// nothing good, to the programs it starts. `NODE_ENV=production` (set by
 /// the image for the server) makes `npm install` skip devDependencies and
@@ -252,6 +305,16 @@ async fn run_inner(
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
+    // If the server dies without unwinding, the leader goes with it.
+    // (PDEATHSIG fires when the spawning *thread* exits; runs are spawned
+    // from the runtime's worker threads, which live as long as the server.)
+    #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
     // Sandboxed children get their toolchain caches redirected into the
     // workspace first; the runner's own variables still win.
     if let Some(policy) = &options.sandbox {
@@ -355,6 +418,7 @@ async fn run_inner(
     };
 
     let pid = child.id().map(|p| p as i32).unwrap_or(0);
+    let _group = GroupGuard::new(pid);
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
 
@@ -386,17 +450,32 @@ async fn run_inner(
     // by the group kill — so exit starts a countdown instead.
     let mut drain_deadline: Option<tokio::time::Instant> = None;
     let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Until the leader is reaped its pid cannot be reused, so it may be
+    // signalled directly — which reaches it even after it has moved itself
+    // out of its process group (setpgid into ours), where the group kill no
+    // longer can.
+    let reaped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Armed by each stdout/stderr read, when someone listens for quiet.
     let mut quiet_at: Option<tokio::time::Instant> = None;
+    // Armed by `terminate`: a run that still has not exited by then is
+    // killed outright, and the loop stops waiting for it.
+    let mut backstop: Option<tokio::time::Instant> = None;
 
-    let terminate = |terminating: &mut bool| {
+    let terminate = |terminating: &mut bool, backstop: &mut Option<tokio::time::Instant>| {
         if *terminating || pid == 0 {
             return;
         }
         *terminating = true;
+        *backstop = Some(tokio::time::Instant::now() + Duration::from_millis(TERMINATE_BACKSTOP_MS));
         kill_group(pid, libc::SIGTERM);
+        if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
         let kill_pid = pid;
         let finished = std::sync::Arc::clone(&finished);
+        let reaped = std::sync::Arc::clone(&reaped);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(250)).await;
             // Once the run has fully wound down every pipe was closed, so
@@ -404,6 +483,11 @@ async fn run_inner(
             // name someone else's processes. Only stragglers get the kill.
             if !finished.load(std::sync::atomic::Ordering::SeqCst) {
                 kill_group(kill_pid, libc::SIGKILL);
+                if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+                    unsafe {
+                        libc::kill(kill_pid, libc::SIGKILL);
+                    }
+                }
             }
         });
     };
@@ -413,11 +497,11 @@ async fn run_inner(
             biased;
             _ = options.cancel.cancelled(), if !result.cancelled => {
                 result.cancelled = true;
-                terminate(&mut terminating);
+                terminate(&mut terminating, &mut backstop);
             }
             _ = tokio::time::sleep_until(deadline), if !result.timed_out && !terminating => {
                 result.timed_out = true;
-                terminate(&mut terminating);
+                terminate(&mut terminating, &mut backstop);
             }
             _ = async { tokio::time::sleep_until(quiet_at.expect("quiet armed")).await }, if quiet_at.is_some() => {
                 quiet_at = None;
@@ -425,12 +509,27 @@ async fn run_inner(
                     cb();
                 }
             }
+            _ = async { tokio::time::sleep_until(backstop.expect("backstop armed")).await }, if backstop.is_some() => {
+                // Told to stop and still here: whatever it did to dodge the
+                // signals, the run is over. The leader is killed directly
+                // and nothing more is waited for.
+                backstop = None;
+                if exited.is_none() {
+                    let _ = child.start_kill();
+                }
+                stdout_done = true;
+                stderr_done = true;
+                probe_done = true;
+                if exited.is_none() {
+                    exited = Some(std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL));
+                }
+            }
             _ = async { tokio::time::sleep_until(drain_deadline.expect("drain armed")).await }, if drain_deadline.is_some() => {
                 // The main process is gone but something it left behind
                 // still holds an output pipe. Sweep the group and stop
                 // reading; dropping our ends follows at return, and an
                 // escapee that writes again dies of EPIPE on its own.
-                terminate(&mut terminating);
+                terminate(&mut terminating, &mut backstop);
                 stdout_done = true;
                 stderr_done = true;
                 probe_done = true;
@@ -452,7 +551,7 @@ async fn run_inner(
                             if stdout_bytes > options.limits.stdout_bytes {
                                 stdout_capped = true;
                                 result.limit = Some("stdout");
-                                terminate(&mut terminating);
+                                terminate(&mut terminating, &mut backstop);
                             }
                         }
                     }
@@ -475,7 +574,7 @@ async fn run_inner(
                             if stderr_bytes > options.limits.stderr_bytes {
                                 stderr_capped = true;
                                 result.limit = Some("stderr");
-                                terminate(&mut terminating);
+                                terminate(&mut terminating, &mut backstop);
                             }
                         }
                     }
@@ -493,7 +592,7 @@ async fn run_inner(
                             if probe_bytes > options.limits.probe_bytes {
                                 probe_capped = true;
                                 result.limit = Some("probes");
-                                terminate(&mut terminating);
+                                terminate(&mut terminating, &mut backstop);
                             }
                         }
                     }
@@ -501,6 +600,7 @@ async fn run_inner(
             }
             status = child.wait(), if exited.is_none() => {
                 use std::os::unix::process::ExitStatusExt;
+                reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                 exited = Some(
                     status.unwrap_or_else(|_| std::process::ExitStatus::from_raw(0)),
                 );
@@ -603,6 +703,80 @@ mod tests {
         .expect("the run must not hang on an escaped descendant");
         assert_eq!(result.exit_code, Some(7));
         assert!(!result.timed_out, "a clean exit is not a timeout");
+    }
+
+    fn alive(pid: i32) -> bool {
+        // A zombie is dead for our purposes: its reaper just has not run.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+    }
+
+    async fn gone(pid: i32) -> bool {
+        for _ in 0..50 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_leader_that_leaves_its_group_still_obeys_the_timeout() {
+        if !have("python3") {
+            return;
+        }
+        // Moved into the server's own group, the group kill misses it; the
+        // timeout must still end the run.
+        let script = "import os,time; os.setpgid(0, os.getpgid(os.getppid())); time.sleep(30)";
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run("python3", &["-c".into(), script.into()], options(500, 1024 * 1024)),
+        )
+        .await
+        .expect("the run must end");
+        assert!(result.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn what_the_group_leaves_behind_dies_with_the_run() {
+        // The child sends its output elsewhere, so nothing holds the pipes
+        // open and the run ends with the leader — the child must not live on.
+        let result = run(
+            "sh",
+            &["-c".into(), "sleep 30 >/dev/null 2>&1 & echo $!".into()],
+            options(10_000, 1024 * 1024),
+        )
+        .await;
+        let pid: i32 = result.stdout.trim().parse().expect("pid");
+        assert!(gone(pid).await, "the backgrounded sleep outlived its run");
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn dropping_a_run_kills_its_whole_group() {
+        // How a runner cancels a test build: it aborts the task, which drops
+        // the run's future mid-flight.
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        let mut opts = options(30_000, 1024 * 1024);
+        opts.callbacks.stdout = Some(Box::new(move |text: &str| {
+            let _ = sender.send(text.to_string());
+        }));
+        let script = "sleep 30 & echo $!; wait";
+        let task = tokio::spawn(async move { run("sh", &["-c".into(), script.into()], opts).await });
+        let pid: i32 = loop {
+            if let Ok(text) = receiver.try_recv() {
+                break text.trim().parse().expect("pid");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        task.abort();
+        let _ = task.await;
+        assert!(gone(pid).await, "the grandchild outlived the dropped run");
     }
 
     #[tokio::test]

@@ -444,7 +444,19 @@ pub(crate) async fn ws_lsp_route(
                 .await;
         });
     }
-    upgrade.on_upgrade(move |socket| async move {
-        state.lsp_registry.attach(session, language, socket).await;
+    upgrade.on_upgrade(move |mut socket| async move {
+        // Counted before the check, against the reaper of unattached
+        // sessions, which reads the count under the lock it removes under.
+        let attachment = crate::domain::session::LspAttachment::new(Arc::clone(&session));
+        if !state.sessions.is_registered(&session).await {
+            let _ = socket
+                .send(axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+                    code: 1008,
+                    reason: "Session not found".into(),
+                })))
+                .await;
+            return;
+        }
+        state.lsp_registry.attach(session, language, socket, attachment).await;
     })
 }

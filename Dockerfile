@@ -117,9 +117,11 @@ ARG ZIG_VERSION=0.16.0
 
 # clangd and lld come from apt like clang so they always match it; the
 # server links C/C++ sessions with lld when present, ~15 ms faster per run.
-# curl stays for the healthcheck.
+# curl stays for the healthcheck. tini is PID 1: whatever a run leaves
+# behind is reparented to PID 1, and the server — which only waits for its
+# own children — would leave every one of them a zombie.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl xz-utils clang clangd lld python3 python3-venv \
+        ca-certificates curl xz-utils clang clangd lld python3 python3-venv tini \
     && rm -rf /var/lib/apt/lists/*
 
 # Toolchains, copied from the build stage rather than reinstalled — each one
@@ -204,4 +206,4 @@ EXPOSE 4317
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD curl -fsS "http://127.0.0.1:${ATOMIS_PORT:-${PORT:-4317}}/api/health" || exit 1
 
-ENTRYPOINT ["atomis-entrypoint"]
+ENTRYPOINT ["tini", "--", "atomis-entrypoint"]

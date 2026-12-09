@@ -62,7 +62,7 @@ const HTTP_PORTS: std::ops::Range<u16> = 20_000..30_000;
 /// A port for a new session's server: free right now and no other
 /// session's. Checked by binding it, so another process on the machine is
 /// not handed out either.
-fn allocate_http_port(taken: &std::collections::HashSet<u16>) -> u16 {
+fn allocate_http_port(taken: &std::collections::HashSet<u16>) -> Option<u16> {
     use rand::RngExt;
     let free = |port: u16| {
         !taken.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -71,11 +71,16 @@ fn allocate_http_port(taken: &std::collections::HashSet<u16>) -> u16 {
     for _ in 0..64 {
         let port = rng.random_range(HTTP_PORTS);
         if free(port) {
-            return port;
+            return Some(port);
         }
     }
-    HTTP_PORTS.clone().find(|port| free(*port)).unwrap_or(HTTP_PORTS.start)
+    // Exhausted: no port at all, rather than one that is somebody's.
+    HTTP_PORTS.clone().find(|port| free(*port))
 }
+
+/// A session that no socket has attached to within this long is gone: the
+/// tab closed while it loaded, a crawler, a `curl` loop.
+const UNATTACHED_TTL_MS: u64 = 10 * 60 * 1000;
 
 impl Default for SessionSettings {
     fn default() -> Self {
@@ -130,6 +135,13 @@ pub struct Session {
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
     pub attach_generation: std::sync::atomic::AtomicU64,
+    /// Language server sockets connected now, counted by `LspAttachment`.
+    /// One counts itself before it checks that the session is still
+    /// registered; the reaper of unattached sessions reads the count under
+    /// the lock it removes under, so one of the two always sees the other.
+    pub lsp_sockets: std::sync::atomic::AtomicUsize,
+    /// When the session was created, for reaping one nobody attached to.
+    pub created_ms: u64,
     /// Allowlist handed to every child process while the sandbox is on.
     pub sandbox_policy: std::sync::Arc<crate::exec::sandbox::SandboxPolicy>,
     /// Set when the session is attached to a persistent workspace, whose
@@ -458,11 +470,47 @@ struct Retired {
     successor: Option<String>,
 }
 
+struct PortReservation<'a> {
+    ports: &'a std::sync::Mutex<std::collections::HashSet<u16>>,
+    port: u16,
+}
+
+impl Drop for PortReservation<'_> {
+    fn drop(&mut self) {
+        self.ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.port);
+    }
+}
+
+/// A language server socket connected to a session, for as long as it is:
+/// a session nothing else ever attached to is released once the last one
+/// is gone.
+pub struct LspAttachment(Arc<Session>);
+
+impl LspAttachment {
+    pub fn new(session: Arc<Session>) -> Self {
+        session.lsp_sockets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        LspAttachment(session)
+    }
+}
+
+impl Drop for LspAttachment {
+    fn drop(&mut self) {
+        self.0.lsp_sockets.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Workspace sessions destroyed lately. A replacement proves it
     /// continues one with the old token.
     retired: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Retired>>>,
+    /// Ports picked for sessions still being created: they are not in
+    /// `sessions` until the scaffold is done, and a concurrent create must
+    /// not pick the same one.
+    reserved_ports: std::sync::Mutex<std::collections::HashSet<u16>>,
     pub root: PathBuf,
     toolchain: tokio::sync::OnceCell<HashMap<String, String>>,
 }
@@ -547,6 +595,7 @@ impl SessionManager {
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
             retired: std::sync::Mutex::new(HashMap::new()),
+            reserved_ports: std::sync::Mutex::new(std::collections::HashSet::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
         }
@@ -559,6 +608,33 @@ impl SessionManager {
     }
 
     /// Sweeps stale session directories, never touching a live session.
+    /// Destroys the sessions nothing ever attached to — no runtime socket,
+    /// no language server — older than the grace a slow page load gets:
+    /// only a socket's disconnect destroys a session, and these never had
+    /// one. Returns their ids, so their idle proxies can go too.
+    pub async fn reap_unattached(&self) -> Vec<String> {
+        let cutoff = now_ms().saturating_sub(UNATTACHED_TTL_MS);
+        let reaped: Vec<(String, Option<Arc<Session>>)> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .values()
+                .filter(|session| {
+                    session.created_ms < cutoff
+                        && session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == 0
+                        && session.lsp_sockets.load(std::sync::atomic::Ordering::SeqCst) == 0
+                })
+                .map(|session| session.id.clone())
+                .collect();
+            ids.into_iter().map(|id| { let session = self.take_locked(&mut sessions, &id); (id, session) }).collect()
+        };
+        let mut ids = Vec::with_capacity(reaped.len());
+        for (id, session) in reaped {
+            Self::clean_up(&id, session).await;
+            ids.push(id);
+        }
+        ids
+    }
+
     pub async fn sweep(&self) -> usize {
         let keep: std::collections::HashSet<String> =
             self.sessions.lock().await.keys().cloned().collect();
@@ -610,9 +686,18 @@ impl SessionManager {
         let token = random_base64url(32);
         let http_port = {
             let sessions = self.sessions.lock().await;
-            let taken = sessions.values().map(|session| session.http_port).collect();
-            allocate_http_port(&taken)
+            let mut reserved = self.reserved_ports.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let taken = sessions
+                .values()
+                .map(|session| session.http_port)
+                .chain(reserved.iter().copied())
+                .collect();
+            let port = allocate_http_port(&taken).ok_or("No free port is left for a session's server")?;
+            reserved.insert(port);
+            port
         };
+        // Released once the session is in the map (or creation failed).
+        let _reservation = PortReservation { ports: &self.reserved_ports, port: http_port };
         // A persistent workspace keeps its own directory; an ephemeral
         // session gets a fresh one under the temp root.
         let workspace_meta = match &workspace {
@@ -825,6 +910,8 @@ impl SessionManager {
             support,
             runtime_connected: AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
+            created_ms: now_ms(),
             sandbox_policy,
             workspace_id: workspace.clone(),
             input: Mutex::new(Arc::from(input.as_str())),
@@ -897,30 +984,63 @@ impl SessionManager {
         self.sessions.lock().await.len()
     }
 
+    /// Takes a session out of the map, retiring a workspace one in the
+    /// same step: from the moment it answers 404, a replacement can prove
+    /// it continues it. Called with the map locked.
+    fn take_locked(&self, sessions: &mut HashMap<String, Arc<Session>>, id: &str) -> Option<Arc<Session>> {
+        let session = sessions.remove(id)?;
+        if let Some(workspace) = &session.workspace_id {
+            let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = retired.entry(workspace.clone()).or_default();
+            if retired.len() >= MAX_RETIRED_PER_WORKSPACE {
+                retired.pop_front();
+            }
+            retired.push_back(Retired { id: session.id.clone(), token: session.token.clone(), successor: None });
+        }
+        Some(session)
+    }
+
     pub async fn destroy(&self, id: &str) {
-        crate::languages::zig::compile_server::forget(id).await;
-        crate::languages::instrument_worker::forget(id).await;
-        // Retired in the same step that takes it out of the map: from the
-        // moment it answers 404, a replacement can prove it continues it.
         let session = {
             let mut sessions = self.sessions.lock().await;
-            let session = sessions.remove(id);
-            if let Some(session) = &session {
-                if let Some(workspace) = &session.workspace_id {
-                    let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let retired = retired.entry(workspace.clone()).or_default();
-                    if retired.len() >= MAX_RETIRED_PER_WORKSPACE {
-                        retired.pop_front();
-                    }
-                    retired.push_back(Retired {
-                        id: session.id.clone(),
-                        token: session.token.clone(),
-                        successor: None,
-                    });
-                }
-            }
-            session
+            self.take_locked(&mut sessions, id)
         };
+        Self::clean_up(id, session).await;
+    }
+
+    /// Destroys the session only if no socket attached since `generation`
+    /// and none is attached now — checked under the map lock, so a client
+    /// reattaching while the teardown is under way either keeps the
+    /// session or finds it gone (and recovers), never a removed session
+    /// still wired to its socket. Returns whether it was destroyed.
+    pub async fn destroy_if_idle(&self, id: &str, generation: u64) -> bool {
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            let idle = sessions.get(id).is_some_and(|session| {
+                session.attach_generation.load(std::sync::atomic::Ordering::SeqCst) == generation
+                    && !session.runtime_connected.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            if !idle {
+                return false;
+            }
+            self.take_locked(&mut sessions, id)
+        };
+        Self::clean_up(id, session).await;
+        true
+    }
+
+    /// Whether this very session is still the one registered under its id.
+    pub async fn is_registered(&self, session: &Arc<Session>) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(&session.id)
+            .is_some_and(|registered| Arc::ptr_eq(registered, session))
+    }
+
+    async fn clean_up(id: &str, session: Option<Arc<Session>>) {
+        crate::languages::zig::compile_server::forget(id).await;
+        crate::languages::instrument_worker::forget(id).await;
         if let Some(session) = session {
             crate::languages::go::direct::forget(&session.root).await;
             if let Some(workspace_id) = &session.workspace_id {
@@ -1047,6 +1167,33 @@ mod continuation_tests {
         assert_eq!(manager.claim_retired(&proof, "w", "c").as_deref(), Some("a"));
         // The answer naming c was lost; the retry hands c's run on to d.
         assert_eq!(manager.claim_retired(&proof, "w", "d").as_deref(), Some("c"));
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_session_with_a_language_server_is_never_reaped() {
+        let manager = SessionManager::new();
+        let root = std::env::temp_dir().join(format!("atomis-reap-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let first = LspAttachment::new(Arc::clone(&session));
+        let second = LspAttachment::new(Arc::clone(&session));
+        manager.sessions.lock().await.insert(session.id.clone(), Arc::clone(&session));
+        assert!(manager.reap_unattached().await.is_empty());
+        drop(first);
+        // Another editor socket is still connected.
+        assert!(manager.reap_unattached().await.is_empty());
+        assert!(manager.is_registered(&session).await);
+
+        // The last one gone, the session is released like any other.
+        drop(second);
+        assert_eq!(manager.reap_unattached().await, vec![session.id.clone()]);
+        assert!(!manager.is_registered(&session).await);
+        assert!(!root.exists());
     }
 }
 

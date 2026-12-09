@@ -162,10 +162,20 @@ async fn serve(access_token: Option<String>) {
     {
         let sessions = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
-            hourly.tick().await; // the immediate first tick; initialize just swept
+            // Unattached sessions expire after minutes, so they are checked
+            // every minute; the directory sweep stays hourly.
+            let mut minutely = tokio::time::interval(std::time::Duration::from_secs(60));
+            minutely.tick().await; // the immediate first tick; initialize just swept
+            let mut minutes = 0u32;
             loop {
-                hourly.tick().await;
+                minutely.tick().await;
+                for id in sessions.sessions.reap_unattached().await {
+                    sessions.lsp_registry.close_session(&id).await;
+                }
+                minutes += 1;
+                if !minutes.is_multiple_of(60) {
+                    continue;
+                }
                 let removed = sessions.sessions.sweep().await;
                 if removed > 0 {
                     tracing::info!(removed, "swept stale session directories");
@@ -345,6 +355,9 @@ async fn serve(access_token: Option<String>) {
                 _ = sigterm.recv() => {}
                 _ = parent_gone() => {}
             }
+            // Runs first: a program (or an install) must not outlive the
+            // server, and a session's directory is about to go.
+            exec::supervisor::kill_all_groups();
             shutdown_state.sessions.close().await;
             // Draining waits for every live connection to finish, and a
             // WebSocket whose peer is gone can hold one open indefinitely —
@@ -353,6 +366,7 @@ async fn serve(access_token: Option<String>) {
             // to be polite, then leave regardless.
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                exec::supervisor::kill_all_groups();
                 std::process::exit(0);
             });
         })
