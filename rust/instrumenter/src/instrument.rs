@@ -528,6 +528,12 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
 /// Appended to the entry file: the runtime, as a module of the user's crate.
 const RUNTIME_MODULE: &str = "\n#[path = \"atomis_runtime.rs\"]\nmod __atomis_runtime;\n";
 
+/// Put at the top of the entry's `main`: past its first hits a probe keeps
+/// only its latest value, and this sends what is still waiting when main
+/// returns or unwinds. Rust has no atexit without `unsafe`, which a user's
+/// `#![forbid(unsafe_code)]` would refuse.
+const FLUSH_GUARD: &str = " let _atomis_flush_guard = crate::__atomis_runtime::FlushGuard;";
+
 pub fn instrument(
     source: &str,
     uri: &str,
@@ -545,6 +551,7 @@ pub fn instrument(
     if source.contains("crate::atomis_probe!(")
         || source.contains("crate::atomis_log!(")
         || source.contains("crate::atomis_log_loop!(")
+        || source.contains(FLUSH_GUARD)
     {
         return Output {
             generated: Some(source.to_string()),
@@ -587,6 +594,16 @@ pub fn instrument(
         const_depth: 0,
     };
     collector.visit_file(&file);
+    if entry {
+        let main = file.items.iter().find_map(|item| match item {
+            syn::Item::Fn(function) if function.sig.ident == "main" => Some(function),
+            _ => None,
+        });
+        if let Some(main) = main {
+            let open = main.block.brace_token.span.open().byte_range().end;
+            collector.insertions.push((open, FLUSH_GUARD.to_string()));
+        }
+    }
 
     let mut generated = source.to_string();
     let mut insertions = collector.insertions;
@@ -822,29 +839,60 @@ mod tests {
         )
     }
 
-    fn count_named(records: &[String], name: &str) -> usize {
+    /// The last record of `name`: its preview and hit count.
+    fn last_of(records: &[String], name: &str) -> (String, u64) {
         let needle = format!("\"name\":\"{name}\"");
-        records.iter().filter(|record| record.contains(&needle)).count()
+        let record = records.iter().rev().find(|record| record.contains(&needle)).expect(name);
+        let field = |key: &str, end: char| {
+            let from = record.find(key).expect(key) + key.len();
+            record[from..].split(end).next().unwrap_or_default().to_string()
+        };
+        (field("\"preview\":\"", '"'), field("\"hits\":", ',').parse().expect("hits"))
     }
 
     #[test]
-    fn a_probe_heavy_loop_reports_the_first_hundred_hits_of_each_probe() {
+    fn a_probe_heavy_loop_ends_on_the_last_value_of_each_probe() {
         let (stdout, records) = run_with_runtime(
             "loop",
             "fn f(n: u64) -> u64 {\n    let y = n * 2;\n    y\n}\nfn main() {\n    let mut last = 0;\n    for i in 0..20000 {\n        let x = f(i);\n        last = x;\n    }\n    println!(\"{last}\");\n    let threads: Vec<_> = (0..8)\n        .map(|_| std::thread::spawn(|| for i in 0..1000 { let z = f(i); std::hint::black_box(z); }))\n        .collect();\n    for thread in threads { thread.join().unwrap(); }\n}\n",
         );
         assert!(stdout.starts_with("39998\n"), "{stdout:?}");
-        // 40,000 hits used to be 40,000 records; threads racing on one
-        // probe still stop at the bound.
-        assert_eq!(count_named(&records, "y"), 100);
-        assert_eq!(count_named(&records, "x"), 100);
-        assert_eq!(count_named(&records, "z"), 100);
+        // The last value with every hit counted, from a few hundred records
+        // instead of 40,000; threads racing on one probe end on the last
+        // store, which is some thread's last hit.
+        assert_eq!(last_of(&records, "x"), ("39998".to_string(), 20_000));
+        assert_eq!(last_of(&records, "y"), ("1998".to_string(), 28_000));
+        assert_eq!(last_of(&records, "z"), ("1998".to_string(), 8_000));
+        assert!(records.len() < 500, "{} records", records.len());
+        for (index, record) in records.iter().enumerate() {
+            assert!(record.ends_with(&format!("\"sequence\":{index}}}")), "{record}");
+        }
     }
 
     #[test]
-    fn past_the_run_wide_budget_no_probe_reports_anything() {
+    fn a_loop_past_the_first_hits_shows_its_last_iteration() {
+        let (_, records) = run_with_runtime(
+            "last",
+            "fn main() {\n    let mut total = 0;\n    for i in 0..500 {\n        total += i;\n        let seen = total;\n        std::hint::black_box(seen);\n    }\n}\n",
+        );
+        assert_eq!(last_of(&records, "seen"), ("124750".to_string(), 500));
+    }
+
+    #[test]
+    fn a_slow_loop_keeps_sending_its_latest_value() {
+        let (_, records) = run_with_runtime(
+            "slow",
+            "fn main() {\n    for i in 0..250 {\n        let tick = i;\n        std::hint::black_box(tick);\n        std::thread::sleep(std::time::Duration::from_millis(2));\n    }\n    std::process::exit(0);\n}\n",
+        );
+        // process::exit skips the guard: whatever came past the first
+        // hundred was sent by the periodic flush.
+        assert!(last_of(&records, "tick").1 > 101, "{:?}", last_of(&records, "tick"));
+    }
+
+    #[test]
+    fn past_the_run_wide_budget_probes_wait_for_the_end() {
         let functions: String = (0..150)
-            .map(|n| format!("fn f{n}(i: u32) -> u32 {{\n    let v = i;\n    v\n}}\n"))
+            .map(|n| format!("fn f{n}(i: u32) -> u32 {{\n    let v{n} = i;\n    v{n}\n}}\n"))
             .collect();
         let calls: String = (0..150).map(|n| format!("f{n}, ")).collect();
         let (_, records) = run_with_runtime(
@@ -853,7 +901,23 @@ mod tests {
                 "{functions}fn main() {{\n    let fs: [fn(u32) -> u32; 150] = [{calls}];\n    for i in 0..100 {{\n        for f in fs {{\n            f(i);\n        }}\n    }}\n}}\n"
             ),
         );
-        assert_eq!(records.len(), 10_000);
+        // 10,000 while the program ran, then each probe's waiting value.
+        assert!(records.len() > 10_000 && records.len() <= 10_151, "{}", records.len());
+        for n in 0..150 {
+            assert_eq!(last_of(&records, &format!("v{n}")), ("99".to_string(), 100));
+        }
+    }
+
+    #[test]
+    fn only_the_entry_main_gets_the_flush_guard() {
+        let source = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\nmod m { pub fn main() {} }\n";
+        let entry = instrument(source, "file:///main.rs", true, &[], 1, true).generated.expect("entry");
+        assert!(entry.starts_with(&format!("fn main() {{{FLUSH_GUARD}\n")), "{entry}");
+        assert_eq!(entry.matches("FlushGuard").count(), 1);
+        let module = instrument(source, "file:///m.rs", true, &[], 1, false).generated.expect("module");
+        assert!(!module.contains("FlushGuard"));
+        let again = instrument(&entry, "file:///main.rs", true, &[], 1, true);
+        assert_eq!(again.generated.as_deref(), Some(entry.as_str()));
     }
 
     #[test]

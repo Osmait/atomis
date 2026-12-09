@@ -6,25 +6,41 @@ the Python mirror of `node --import`. Probe values flow as NDJSON on fd 3;
 log markers ride the same stream objects `print` uses so ordering is exact.
 """
 
+import atexit
 import builtins
 import json
 import os
 import reprlib
 import sys
+from time import monotonic as _monotonic
 
 _MAX_PREVIEW = 512
 _MARKER_START = "\x1e"
 _MARKER_END = "\x1f"
 _sequence = 0
 
-# A probe in a hot loop must stop costing the program anything once nobody
-# will see it: the editor shows the first values of each probe, and the
-# server keeps a bounded number per run. Past either bound a probe returns
-# before formatting anything.
+# A probe in a hot loop must not send every hit: that was a record (JSON,
+# a write, server work) per iteration, and the server cut the run off. Each
+# probe sends its first hits as they happen; past those it keeps only its
+# latest value, sent at most every _FLUSH_SECONDS while the program hits
+# probes and once more at exit, so the editor ends on the last value with
+# the true hit count. _MAX_RECORDS bounds what a run sends while it runs
+# (a program with very many probes); the exit flush is one per probe.
 _MAX_HITS_PER_PROBE = 100
 _MAX_RECORDS = 10_000
+_FLUSH_SECONDS = 0.1
 _hits = {}
 _records = 0
+# probe id -> (line, column, name, held, preview, truncated), the latest
+# hit not yet sent: `held` is the value itself while `preview` is None,
+# else its type name.
+_pending = {}
+_next_flush = 0.0
+# Kept as values and formatted when sent: immutable, and no __del__ or
+# weakref can tell they lived a little longer. Anything else is formatted
+# at the hit, because holding it would change when the program's own
+# objects are freed (a __del__ that prints would print later, or never).
+_KEEP_AS_IS = frozenset((int, float, bool, type(None)))
 
 
 class _BoundedRepr(reprlib.Repr):
@@ -70,26 +86,8 @@ def _preview_of(value):
         return "<preview unavailable>"
 
 
-def _admit(probe_id):
-    """Whether this hit of `probe_id` is still reported. Threads may race
-    past a bound by a few records; that is all a race can do here."""
-    global _records
-    if _records >= _MAX_RECORDS:
-        return False
-    hits = _hits.get(probe_id, 0)
-    if hits >= _MAX_HITS_PER_PROBE:
-        return False
-    _hits[probe_id] = hits + 1
-    _records += 1
-    return True
-
-
-def _probe(probe_id, line, column, name, value):
+def _send(probe_id, line, column, name, type_name, preview, truncated, hits):
     global _sequence
-    if not _admit(probe_id):
-        return
-    preview = _preview_of(value)
-    preview, truncated = _truncate(preview)
     record = {
         "protocolVersion": 1,
         "kind": "probe_value",
@@ -97,9 +95,10 @@ def _probe(probe_id, line, column, name, value):
         "name": name,
         "line": line,
         "column": column,
-        "typeName": _type_name(value),
+        "typeName": type_name,
         "preview": preview,
         "truncated": truncated,
+        "hits": hits,
         "sequence": _sequence,
     }
     _sequence += 1
@@ -110,6 +109,57 @@ def _probe(probe_id, line, column, name, value):
         os.write(3, (json.dumps(record) + "\n").encode("utf-8", "replace"))
     except Exception:  # noqa: BLE001
         pass
+
+
+def _probe(probe_id, line, column, name, value):
+    global _records
+    # Threads may race on these counts by a hit or a record; that is all a
+    # race can do here.
+    hits = _hits.get(probe_id, 0) + 1
+    _hits[probe_id] = hits
+    if hits <= _MAX_HITS_PER_PROBE and _records < _MAX_RECORDS:
+        _records += 1
+        preview, truncated = _truncate(_preview_of(value))
+        _send(probe_id, line, column, name, _type_name(value), preview, truncated, hits)
+        return
+    if type(value) in _KEEP_AS_IS:
+        _pending[probe_id] = (line, column, name, value, None, False)
+    else:
+        preview, truncated = _truncate(_preview_of(value))
+        _pending[probe_id] = (line, column, name, _type_name(value), preview, truncated)
+    if _monotonic() >= _next_flush:
+        _flush(False)
+
+
+def _flush(final):
+    """Sends the latest value of every probe that has one waiting: within
+    the run's budget while the program runs, all of them at exit."""
+    global _records, _next_flush
+    _next_flush = _monotonic() + _FLUSH_SECONDS
+    while _pending:
+        if not final and _records >= _MAX_RECORDS:
+            return
+        try:
+            probe_id, entry = _pending.popitem()
+        except KeyError:  # another thread took the last one
+            return
+        line, column, name, held, preview, truncated = entry
+        if preview is None:
+            type_name = _type_name(held)
+            preview, truncated = _truncate(_preview_of(held))
+        else:
+            type_name = held
+        if not final:
+            _records += 1
+        _send(probe_id, line, column, name, type_name, preview, truncated, _hits.get(probe_id, 0))
+
+
+# Registered before any user code, so it runs after the program's own exit
+# handlers (which may still hit probes). Not reached on os._exit, a fatal
+# signal or a crash of the interpreter: those lose the waiting values.
+atexit.register(_flush, True)
+# A forked child must not send its parent's waiting values as its own.
+os.register_at_fork(after_in_child=_pending.clear)
 
 
 def _stream(fd):

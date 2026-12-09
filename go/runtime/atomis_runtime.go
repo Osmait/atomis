@@ -7,21 +7,32 @@ import (
 	"fmt"
 	"os"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	// Named so they cannot collide: this file shares package main with the
+	// program, and a program's own top-level `time` or `strconv` would
+	// clash with a plain import of the same name.
+	__atomisStrconv "strconv"
+	__atomisTime "time"
 )
 
 const __atomisMaxPreview = 512
 
-// A probe in a hot loop must stop costing the program anything once nobody
-// will see it: the editor shows the first values of each probe, and the
-// server keeps a bounded number per run. Past either bound a probe returns
-// before formatting anything.
+// A probe in a hot loop must not send every hit: that was a record
+// (formatting, a write, server work) per iteration, and the server cut the
+// run off. Each probe sends its first hits as they happen; past those it
+// keeps only its latest value, sent at most every __atomisFlushInterval
+// while the program hits probes and once more when main returns (the
+// instrumenter defers __atomis_flush there), so the editor ends on the
+// last value with the true hit count. __atomisMaxRecords bounds what a run
+// sends while it runs (a program with very many probes); the final flush
+// is one per probe. os.Exit, a fatal error or a signal lose what waits.
 const (
 	__atomisMaxHitsPerProbe = 100
 	__atomisMaxRecords      = 10_000
+	__atomisFlushInterval   = 100 * __atomisTime.Millisecond
 )
 
 var (
@@ -30,26 +41,91 @@ var (
 	__atomisFd1      = os.Stdout
 	__atomisFd2      = os.Stderr
 	__atomisFd3      = os.NewFile(3, "atomis-probes")
-	// probe id -> *atomic.Int32. Goroutines probe at once; after the first
-	// hit of an id its counter is a lock-free load away.
-	__atomisHits    sync.Map
-	__atomisRecords atomic.Int64
+	// probe id -> *__atomisProbeState. Goroutines probe at once; after the
+	// first hit of an id its state is a lock-free load away.
+	__atomisStates    sync.Map
+	__atomisRecords   atomic.Int64
+	__atomisNextFlush atomic.Int64
+	__atomisFlushing  sync.Mutex
 )
 
-// __atomisAdmit reports whether this hit of probeID is still sent.
-func __atomisAdmit(probeID string) bool {
-	if __atomisRecords.Load() >= __atomisMaxRecords {
-		return false
+type __atomisProbeState struct {
+	hits    atomic.Int64
+	mu      sync.Mutex
+	pending *__atomisHit
+}
+
+// One hit's value, formatted at the hit: formatting later would read a
+// map or slice another goroutine may be writing by then, which is a fatal
+// error, not a race. Only plain values of the predeclared types, which
+// nothing can change, are kept as they are and formatted when sent.
+type __atomisHit struct {
+	line, column int
+	name         string
+	kept         any
+	isKept       bool
+	typeName     string
+	preview      string
+	truncated    bool
+	layout       string
+}
+
+func __atomisTake(line int, column int, name string, value any, keep bool) *__atomisHit {
+	hit := &__atomisHit{line: line, column: column, name: name}
+	if keep {
+		switch typed := value.(type) {
+		case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+			float32, float64, complex64, complex128:
+			hit.kept, hit.isKept = value, true
+			return hit
+		case string:
+			if len(typed) <= __atomisMaxPreview {
+				hit.kept, hit.isKept = value, true
+				return hit
+			}
+		}
 	}
-	counter, ok := __atomisHits.Load(probeID)
+	hit.preview, hit.truncated = __atomisTruncate(__atomisPreview(value))
+	hit.typeName = fmt.Sprintf("%T", value)
+	hit.layout = __atomisLayout(value)
+	return hit
+}
+
+func __atomisStateOf(probeID string) *__atomisProbeState {
+	state, ok := __atomisStates.Load(probeID)
 	if !ok {
-		counter, _ = __atomisHits.LoadOrStore(probeID, new(atomic.Int32))
+		state, _ = __atomisStates.LoadOrStore(probeID, new(__atomisProbeState))
 	}
-	hits := counter.(*atomic.Int32)
-	if hits.Load() >= __atomisMaxHitsPerProbe || hits.Add(1) > __atomisMaxHitsPerProbe {
-		return false
-	}
-	return __atomisRecords.Add(1) <= __atomisMaxRecords
+	return state.(*__atomisProbeState)
+}
+
+// __atomisFlush sends the latest value of every probe that has one
+// waiting: within the run's budget while the program runs, all at the end.
+func __atomisFlush(final bool) {
+	__atomisFlushing.Lock()
+	defer __atomisFlushing.Unlock()
+	__atomisStates.Range(func(key, value any) bool {
+		state := value.(*__atomisProbeState)
+		state.mu.Lock()
+		hit := state.pending
+		if hit == nil {
+			state.mu.Unlock()
+			return true
+		}
+		if !final && __atomisRecords.Add(1) > __atomisMaxRecords {
+			state.mu.Unlock()
+			return false
+		}
+		state.pending = nil
+		state.mu.Unlock()
+		__atomisSend(key.(string), hit, state.hits.Load())
+		return true
+	})
+}
+
+// __atomis_flush is deferred at the top of main by the instrumenter.
+func __atomis_flush() {
+	__atomisFlush(true)
 }
 
 func __atomisEscape(builder *strings.Builder, value string) {
@@ -247,15 +323,15 @@ func __atomisRender(out *strings.Builder, v reflect.Value, depth int, path map[_
 	typ := v.Type()
 	switch v.Kind() {
 	case reflect.Bool:
-		out.WriteString(strconv.FormatBool(v.Bool()))
+		out.WriteString(__atomisStrconv.FormatBool(v.Bool()))
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		out.WriteString(strconv.FormatInt(v.Int(), 10))
+		out.WriteString(__atomisStrconv.FormatInt(v.Int(), 10))
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		out.WriteString("0x" + strconv.FormatUint(v.Uint(), 16))
+		out.WriteString("0x" + __atomisStrconv.FormatUint(v.Uint(), 16))
 	case reflect.Float32, reflect.Float64:
-		out.WriteString(strconv.FormatFloat(v.Float(), 'g', -1, typ.Bits()))
+		out.WriteString(__atomisStrconv.FormatFloat(v.Float(), 'g', -1, typ.Bits()))
 	case reflect.Complex64, reflect.Complex128:
-		out.WriteString(strconv.FormatComplex(v.Complex(), 'g', -1, typ.Bits()))
+		out.WriteString(__atomisStrconv.FormatComplex(v.Complex(), 'g', -1, typ.Bits()))
 	case reflect.String:
 		text := v.String()
 		if len(text) > __atomisMaxString {
@@ -263,9 +339,9 @@ func __atomisRender(out *strings.Builder, v reflect.Value, depth int, path map[_
 			for end > 0 && !__atomisIsBoundary(text, end) {
 				end--
 			}
-			out.WriteString(strconv.Quote(text[:end]) + "…")
+			out.WriteString(__atomisStrconv.Quote(text[:end]) + "…")
 		} else {
-			out.WriteString(strconv.Quote(text))
+			out.WriteString(__atomisStrconv.Quote(text))
 		}
 	case reflect.Pointer:
 		if depth == 0 && !v.IsNil() {
@@ -353,7 +429,7 @@ func __atomisRenderAddress(out *strings.Builder, v reflect.Value) {
 		out.WriteString("nil)")
 		return
 	}
-	out.WriteString("0x" + strconv.FormatUint(uint64(v.Pointer()), 16) + ")")
+	out.WriteString("0x" + __atomisStrconv.FormatUint(uint64(v.Pointer()), 16) + ")")
 }
 
 func __atomisTruncate(preview string) (string, bool) {
@@ -394,27 +470,46 @@ func __atomisLayout(value any) string {
 }
 
 func __atomis_probe(probeID string, line int, column int, name string, value any) {
-	if !__atomisAdmit(probeID) {
+	state := __atomisStateOf(probeID)
+	hits := state.hits.Add(1)
+	if hits <= __atomisMaxHitsPerProbe && __atomisRecords.Load() < __atomisMaxRecords &&
+		__atomisRecords.Add(1) <= __atomisMaxRecords {
+		__atomisSend(probeID, __atomisTake(line, column, name, value, false), hits)
 		return
 	}
-	sequence := __atomisSequence.Add(1) - 1
-	preview, truncated := __atomisTruncate(__atomisPreview(value))
-	typeName := fmt.Sprintf("%T", value)
+	hit := __atomisTake(line, column, name, value, true)
+	state.mu.Lock()
+	state.pending = hit
+	state.mu.Unlock()
+	now := __atomisTime.Now().UnixNano()
+	next := __atomisNextFlush.Load()
+	// One goroutine wins each tick; the others go on.
+	if now >= next && __atomisNextFlush.CompareAndSwap(next, now+int64(__atomisFlushInterval)) {
+		__atomisFlush(false)
+	}
+}
+
+func __atomisSend(probeID string, hit *__atomisHit, hits int64) {
+	if hit.isKept {
+		hit = __atomisTake(hit.line, hit.column, hit.name, hit.kept, false)
+	}
 	var record strings.Builder
 	record.WriteString(`{"protocolVersion":1,"kind":"probe_value","probeId":"`)
 	__atomisEscape(&record, probeID)
 	record.WriteString(`","name":"`)
-	__atomisEscape(&record, name)
-	fmt.Fprintf(&record, `","line":%d,"column":%d,"typeName":"`, line, column)
-	__atomisEscape(&record, typeName)
+	__atomisEscape(&record, hit.name)
+	fmt.Fprintf(&record, `","line":%d,"column":%d,"typeName":"`, hit.line, hit.column)
+	__atomisEscape(&record, hit.typeName)
 	record.WriteString(`","preview":"`)
-	__atomisEscape(&record, preview)
+	__atomisEscape(&record, hit.preview)
 	record.WriteString(`"`)
-	record.WriteString(__atomisLayout(value))
-	fmt.Fprintf(&record, `,"truncated":%t,"sequence":%d}`, truncated, sequence)
-	record.WriteString("\n")
+	record.WriteString(hit.layout)
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
+	// Numbered under the write lock, so records leave in sequence order.
+	sequence := __atomisSequence.Add(1) - 1
+	fmt.Fprintf(&record, `,"truncated":%t,"hits":%d,"sequence":%d}`, hit.truncated, hits, sequence)
+	record.WriteString("\n")
 	if __atomisFd3 != nil {
 		_, _ = __atomisFd3.WriteString(record.String())
 	}

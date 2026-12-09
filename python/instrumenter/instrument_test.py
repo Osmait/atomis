@@ -424,7 +424,7 @@ def _run_instrumented(source):
 
 
 class RuntimeTests(unittest.TestCase):
-    def test_a_probe_heavy_loop_finishes_with_its_probes_throttled(self):
+    def test_a_probe_heavy_loop_finishes_and_ends_on_its_last_value(self):
         stdout, records = _run_instrumented(
             "def f(n): y=n*2; return y\n"
             "for i in range(20000): x = f(i)\n"
@@ -432,13 +432,51 @@ class RuntimeTests(unittest.TestCase):
         )
         # The program's own output is untouched (the marker is the log's).
         self.assertTrue(stdout.startswith("39998\n"), stdout)
-        by_probe = {}
-        for record in records:
-            by_probe[record["name"]] = by_probe.get(record["name"], 0) + 1
-        # 40,000 hits used to be 40,000 records (8 MB): the first hundred of
-        # each probe are what the editor can use.
-        self.assertEqual(by_probe, {"y": 100, "x": 100})
-        self.assertEqual([r["sequence"] for r in records], list(range(200)))
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        # The last iteration's value with every hit counted, from a few
+        # hundred records instead of 40,000.
+        self.assertEqual(last, {"y": ("39998", 20000), "x": ("39998", 20000)})
+        self.assertLess(len(records), 300)
+        self.assertEqual([r["sequence"] for r in records], list(range(len(records))))
+        first = [r["hits"] for r in records if r["name"] == "x"][:100]
+        self.assertEqual(first, list(range(1, 101)))
+
+    def test_a_loop_past_the_first_hits_shows_its_last_iteration(self):
+        _, records = _run_instrumented(
+            "total = 0\n"
+            "for i in range(500): total += i; seen = total\n"
+            "for i in range(300): label = 'item %d' % i\n"
+        )
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        self.assertEqual(last["seen"], ("124750", 500))
+        self.assertEqual(last["label"], ("'item 299'", 300))
+
+    def test_a_slow_loop_keeps_sending_its_latest_value(self):
+        _, records = _run_instrumented(
+            "import time\n"
+            "for i in range(250):\n"
+            "    tick = i\n"
+            "    time.sleep(0.002)\n"
+        )
+        ticks = [r for r in records if r["name"] == "tick"]
+        # The first hundred, then the latest every 100 ms, then the last.
+        self.assertGreater(len(ticks), 102)
+        self.assertEqual((ticks[-1]["preview"], ticks[-1]["hits"]), ("249", 250))
+
+    def test_a_held_value_is_freed_when_the_program_frees_it(self):
+        stdout, _ = _run_instrumented(
+            "class R:\n"
+            "    def __del__(self): print('freed')\n"
+            "for i in range(150):\n"
+            "    r = R()\n"
+            "del r\n"
+            "print('after')\n"
+        )
+        import re
+
+        printed = re.sub("\x1e[^\x1f]*\x1f", "", stdout)
+        # Holding the last `r` for later would print its "freed" late.
+        self.assertEqual(printed.split(), ["freed"] * 150 + ["after"])
 
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(
@@ -446,7 +484,11 @@ class RuntimeTests(unittest.TestCase):
             + "fs = [" + ", ".join(f"f{n}" for n in range(150)) + "]\n"
             + "for i in range(100):\n    for f in fs: f(i)\n"
         )
-        self.assertEqual(len(records), 10_000)
+        # 10,000 while the program ran, then each probe's waiting value.
+        self.assertGreater(len(records), 10_000)
+        self.assertLessEqual(len(records), 10_000 + 151)
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        self.assertEqual({value for name, value in last.items() if name != "fs"}, {("99", 100)})
 
     def test_bytes_previews_slice_before_repr(self):
         stdout, records = _run_instrumented(

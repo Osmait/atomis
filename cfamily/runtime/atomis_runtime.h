@@ -43,51 +43,67 @@ static void __atomis_json_escape(char *out, size_t cap, const char *in) {
  * Threads probing at once share it too, so it only moves atomically. */
 __attribute__((weak)) int __atomis_sequence = 0;
 
-/* A probe in a hot loop must stop costing the program anything once nobody
- * will see it: the editor shows the first values of each probe, and the
- * server keeps a bounded number per run. Past either bound a probe returns
- * before formatting anything. The run-wide count is shared like the
- * sequence. */
+/* A probe in a hot loop must not send every hit: that was a record (a
+ * write, server work) per iteration, and the server cut the run off. Each
+ * probe sends its first hits as they happen; past those it keeps only its
+ * latest value (formatted, so bounded), sends it again whenever its hit
+ * count reaches a power of two, and once more when the program exits
+ * (`exit` or a return from main: a destructor runs after the program's own
+ * atexit handlers), so the editor ends on the last value with the true hit
+ * count. A count, not a clock: <time.h> would collide with a program's own
+ * `time` or `clock`. __ATOMIS_MAX_RECORDS bounds what a run sends while it
+ * runs (a program with very many probes); the exit flush is one per probe.
+ * `_exit`, a crash or a signal lose what is still waiting, and a forked
+ * child that exits normally sends its parent's waiting values again. */
 #define __ATOMIS_MAX_HITS_PER_PROBE 100
 #define __ATOMIS_MAX_RECORDS 10000
 #define __ATOMIS_PROBE_SLOTS 4096
 __attribute__((weak)) int __atomis_records = 0;
 
-/* Whether this hit of probe `id` is still sent. Each probe site passes its
- * own string literal, so the literal's address names the site: a lock-free
- * table (atomics only, safe from threads and signal handlers alike) finds
- * its counter without reading the string. */
-static int __atomis_admit(const char *id) {
-	static const char *ids[__ATOMIS_PROBE_SLOTS];
-	static int hits[__ATOMIS_PROBE_SLOTS];
-	if (__atomic_load_n(&__atomis_records, __ATOMIC_RELAXED) >= __ATOMIS_MAX_RECORDS)
-		return 0;
+/* One probe site. Each site passes its own string literal, so the
+ * literal's address names it: a lock-free table (atomics only, safe from
+ * threads and signal handlers alike) finds the slot without reading the
+ * string. Weak, so every translation unit shares one table. */
+struct __atomis_slot {
+	const char *id;
+	int hits;
+	/* Held by whoever writes or sends the waiting hit below. Never waited
+	 * on: a thread (or a signal handler) that finds it taken leaves the
+	 * value that is being stored. */
+	char busy;
+	char pending;
+	int line, col, size, align, bits;
+	const char *name, *type;
+	char preview[__ATOMIS_MAX_PREVIEW];
+};
+__attribute__((weak)) struct __atomis_slot __atomis_slots[__ATOMIS_PROBE_SLOTS];
+
+static struct __atomis_slot *__atomis_slot_of(const char *id) {
 	unsigned long long start =
 		((unsigned long long)(__UINTPTR_TYPE__)id * 0x9E3779B97F4A7C15ull) >> 52;
 	for (unsigned step = 0; step < __ATOMIS_PROBE_SLOTS; step++) {
-		unsigned slot = (unsigned)(start + step) & (__ATOMIS_PROBE_SLOTS - 1);
-		const char *owner = __atomic_load_n(&ids[slot], __ATOMIC_ACQUIRE);
+		struct __atomis_slot *slot =
+			&__atomis_slots[(unsigned)(start + step) & (__ATOMIS_PROBE_SLOTS - 1)];
+		const char *owner = __atomic_load_n(&slot->id, __ATOMIC_ACQUIRE);
 		if (owner == NULL) {
 			const char *expected = NULL;
-			owner = __atomic_compare_exchange_n(&ids[slot], &expected, id, 0,
+			owner = __atomic_compare_exchange_n(&slot->id, &expected, id, 0,
 				__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? id : expected;
 		}
-		if (owner != id) continue;
-		if (__atomic_load_n(&hits[slot], __ATOMIC_RELAXED) >= __ATOMIS_MAX_HITS_PER_PROBE ||
-		    __atomic_fetch_add(&hits[slot], 1, __ATOMIC_RELAXED) >= __ATOMIS_MAX_HITS_PER_PROBE)
-			return 0;
-		break;
+		if (owner == id) return slot;
 	}
-	/* (A full table leaves only the run-wide bound.) */
-	return __atomic_fetch_add(&__atomis_records, 1, __ATOMIC_RELAXED) < __ATOMIS_MAX_RECORDS;
+	return NULL;
 }
 
-/* size/align describe the declared type at the probe site (the macro passes
- * sizeof/_Alignof before _Generic widens the value); bits > 0 marks integer
- * probes so the editor can re-format them in hex/bin/oct. */
-static void __atomis_emit(const char *id, int line, int col, const char *name,
+/* Whether one more record fits the run's budget. */
+static int __atomis_spend(void) {
+	return __atomic_load_n(&__atomis_records, __ATOMIC_RELAXED) < __ATOMIS_MAX_RECORDS &&
+		__atomic_fetch_add(&__atomis_records, 1, __ATOMIC_RELAXED) < __ATOMIS_MAX_RECORDS;
+}
+
+static void __atomis_send(const char *id, int line, int col, const char *name,
                            const char *type, const char *preview,
-                           int size, int align, int bits) {
+                           int size, int align, int bits, int hits) {
 	char escaped[__ATOMIS_MAX_PREVIEW * 2];
 	char record[__ATOMIS_MAX_PREVIEW * 2 + 256];
 	char layout[96];
@@ -103,12 +119,60 @@ static void __atomis_emit(const char *id, int line, int col, const char *name,
 	int n = snprintf(record, sizeof record,
 		"{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"%s\","
 		"\"name\":\"%s\",\"line\":%d,\"column\":%d,\"typeName\":\"%s\","
-		"\"preview\":\"%s\"%s,\"truncated\":false,\"sequence\":%d}\n",
-		id, name, line, col, type, escaped, layout,
+		"\"preview\":\"%s\"%s,\"truncated\":false,\"hits\":%d,\"sequence\":%d}\n",
+		id, name, line, col, type, escaped, layout, hits,
 		__atomic_fetch_add(&__atomis_sequence, 1, __ATOMIC_RELAXED));
 	if (n > 0) {
 		ssize_t written = write(3, record, (size_t)n);
 		(void)written;
+	}
+}
+
+/* Sends the slot's waiting hit; the caller holds `busy`. */
+static void __atomis_send_pending(struct __atomis_slot *slot) {
+	slot->pending = 0;
+	__atomis_send(slot->id, slot->line, slot->col, slot->name, slot->type,
+		slot->preview, slot->size, slot->align, slot->bits,
+		__atomic_load_n(&slot->hits, __ATOMIC_RELAXED));
+}
+
+/* size/align describe the declared type at the probe site (the macro passes
+ * sizeof/_Alignof before _Generic widens the value); bits > 0 marks integer
+ * probes so the editor can re-format them in hex/bin/oct. */
+static void __atomis_emit(const char *id, int line, int col, const char *name,
+                           const char *type, const char *preview,
+                           int size, int align, int bits) {
+	struct __atomis_slot *slot = __atomis_slot_of(id);
+	/* (A full table leaves only the run-wide bound.) */
+	int hits = slot ? __atomic_add_fetch(&slot->hits, 1, __ATOMIC_RELAXED) : 1;
+	if ((hits <= __ATOMIS_MAX_HITS_PER_PROBE || slot == NULL) && __atomis_spend()) {
+		__atomis_send(id, line, col, name, type, preview, size, align, bits, hits);
+		return;
+	}
+	if (slot == NULL || __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE)) return;
+	slot->line = line;
+	slot->col = col;
+	slot->name = name;
+	slot->type = type;
+	slot->size = size;
+	slot->align = align;
+	slot->bits = bits;
+	snprintf(slot->preview, sizeof slot->preview, "%s", preview);
+	slot->pending = 1;
+	if ((hits & (hits - 1)) == 0 && __atomis_spend()) __atomis_send_pending(slot);
+	__atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+}
+
+/* Every translation unit has one; the first to run sends it all. */
+static void __atomis_flush(void) __attribute__((destructor));
+static void __atomis_flush(void) {
+	for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
+		struct __atomis_slot *slot = &__atomis_slots[i];
+		if (!__atomic_load_n(&slot->pending, __ATOMIC_ACQUIRE) ||
+		    __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE))
+			continue;
+		if (slot->pending) __atomis_send_pending(slot);
+		__atomic_clear(&slot->busy, __ATOMIC_RELEASE);
 	}
 }
 
@@ -162,8 +226,8 @@ static void __atomis_probe_char_array(const char *id, int line, int col,
 /* The instrumenter only emits this for `char[N]` and passes the declared
  * type; sizeof still sees the whole array. */
 #define __atomis_probe_chars(id, line, col, name, type, v) \
-	(__atomis_admit(id) ? __atomis_probe_char_array(id, line, col, name, type, \
-		(int)sizeof(v), (int)_Alignof(__typeof__(v)), (v)) : (void)0)
+	__atomis_probe_char_array(id, line, col, name, type, (int)sizeof(v), \
+		(int)_Alignof(__typeof__(v)), (v))
 
 static void __atomis_probe_ptr(const char *id, int line, int col,
                                 const char *name, const char *type,
@@ -215,7 +279,6 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
  * declared type, which the value no longer carries; sizeof still sees the
  * whole array, so the count is the declared one. */
 #define __atomis_probe_array(id, line, col, name, type, v) do { \
-	if (!__atomis_admit(id)) break; \
 	char __atomis_preview[__ATOMIS_MAX_PREVIEW] = "{"; \
 	size_t __atomis_used = 1; \
 	int __atomis_complete = 1; \
@@ -251,8 +314,7 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
 	void *: "void*", \
 	default: "?")
 
-#define __atomis_probe(id, line, col, name, v) (!__atomis_admit(id) ? (void)0 : \
-	_Generic((v), \
+#define __atomis_probe(id, line, col, name, v) _Generic((v), \
 	_Bool: __atomis_probe_long, \
 	char: __atomis_probe_long, signed char: __atomis_probe_long, \
 	short: __atomis_probe_long, int: __atomis_probe_long, \
@@ -265,7 +327,7 @@ static void __atomis_close_array(char *out, size_t used, int complete) {
 	void *: __atomis_probe_ptr, \
 	default: __atomis_probe_any)(id, line, col, name, \
 		__atomis_typename(v), (int)sizeof(v), \
-		(int)_Alignof(__typeof__(v)), (v)))
+		(int)_Alignof(__typeof__(v)), (v))
 
 static void __atomis_log(int fd, int file_id, int line, int col) {
 	fprintf(fd == 1 ? stdout : stderr, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",

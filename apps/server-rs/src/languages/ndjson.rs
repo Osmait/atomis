@@ -10,6 +10,12 @@ use crate::protocol::ProbeFieldLayout;
 
 const MAX_LINE: usize = 64 * 1024;
 
+/// Probe records a run keeps. The runtimes send at most 10,000 records
+/// while a program runs, plus one last value per probe at exit; this is
+/// that with headroom, so the cap is a safety net, not what normally ends
+/// a run's values (see `supervisor::ProcessLimits::probe_bytes`).
+pub const MAX_PROBE_EVENTS: u32 = 20_000;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawProbeEvent {
@@ -31,6 +37,12 @@ pub struct RawProbeEvent {
     pub align_bytes: Option<u64>,
     #[serde(default)]
     pub fields: Option<Vec<ProbeFieldLayout>>,
+    /// How many times the probe had run when this value was taken. The
+    /// runtimes send the first hits of a probe and, past those, only its
+    /// latest value now and then: the count is theirs, not the number of
+    /// records. Absent from older runtimes.
+    #[serde(default)]
+    pub hits: Option<u64>,
 }
 
 pub struct ProbeReader<'a> {
@@ -51,7 +63,7 @@ impl<'a> ProbeReader<'a> {
             buffer: String::new(),
             decoder: crate::util::Utf8Carry::new(),
             events: 0,
-            max_events: 10_000,
+            max_events: MAX_PROBE_EVENTS,
             on_event,
             on_truncated: None,
             truncated: false,
@@ -289,7 +301,7 @@ mod tests {
         let mut reader = ProbeReader::new(Box::new(move |_| *kept_out.lock().expect("kept") += 1))
             .on_truncated(Box::new(move || *notices_out.lock().expect("notices") += 1));
         let line = probe_line("x");
-        for _ in 0..10_050 {
+        for _ in 0..MAX_PROBE_EVENTS + 50 {
             reader.push(line.as_bytes());
         }
         // A line cut in half by the end of the run is dropped too.
@@ -297,7 +309,7 @@ mod tests {
         reader.end();
         assert_eq!(reader.error, None);
         assert!(reader.truncated());
-        assert_eq!(*kept.lock().expect("kept"), 10_000);
+        assert_eq!(*kept.lock().expect("kept"), MAX_PROBE_EVENTS);
         assert_eq!(*notices.lock().expect("notices"), 1);
     }
 

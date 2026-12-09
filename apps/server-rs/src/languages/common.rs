@@ -659,6 +659,8 @@ mod probe_cap_tests {
         probe_error: Option<String>,
         stdout: String,
         probes: usize,
+        /// The last value and hit count the client was given, per name.
+        last: HashMap<String, (String, u32)>,
         notices: Vec<AppDiagnostic>,
     }
 
@@ -692,11 +694,15 @@ mod probe_cap_tests {
             probe_error: execution.probe_error,
             stdout: String::new(),
             probes: 0,
+            last: HashMap::new(),
             notices: Vec::new(),
         };
         while let Some(event) = received.recv().await {
             match event {
-                RunnerEvent::Probe { .. } => ran.probes += 1,
+                RunnerEvent::Probe { raw, count, .. } => {
+                    ran.probes += 1;
+                    ran.last.insert(raw.name, (raw.preview, count));
+                }
                 RunnerEvent::Output { stream: Stream::Stdout, chunk, .. } => ran.stdout.push_str(&chunk),
                 RunnerEvent::Diagnostic { owner, diagnostics } if owner == "probes" => {
                     ran.notices.extend(diagnostics);
@@ -707,21 +713,48 @@ mod probe_cap_tests {
         ran
     }
 
-    #[tokio::test]
-    async fn a_run_past_the_probe_caps_finishes_normally_with_one_notice() {
-        // Three times the bytes a run keeps, in valid records: what an
-        // unthrottled runtime in a hot loop used to send. The run was killed
-        // and shown as a runtime error ("probes limit exceeded").
-        let line = r#"{"protocolVersion":1,"kind":"probe_value","probeId":"p","name":"x","line":1,"column":1,"typeName":"int","preview":"1","truncated":false,"sequence":0}"#;
-        let script = format!("yes '{line}' | head -n 20000 >&3; echo done");
-        let ran = execute("sh", vec!["-c".into(), script], Vec::new()).await;
+    /// A probe record whose preview is `preview_bytes` long.
+    fn flood(records: usize, preview_bytes: usize) -> Vec<String> {
+        let line = format!(
+            r#"{{"protocolVersion":1,"kind":"probe_value","probeId":"p","name":"x","line":1,"column":1,"typeName":"int","preview":"{}","truncated":false,"sequence":0}}"#,
+            "1".repeat(preview_bytes)
+        );
+        vec!["-c".into(), format!("yes '{line}' | head -n {records} >&3; echo done")]
+    }
+
+    async fn assert_runs_on_with_one_notice(args: Vec<String>, kept_at_most: usize) {
+        let ran = execute("sh", args, Vec::new()).await;
         assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
         assert_eq!(ran.probe_error, None);
         assert_eq!(ran.stdout, "done\n");
-        assert!(ran.probes > 0 && ran.probes < 20_000, "{} probes kept", ran.probes);
+        assert!(ran.probes > 0 && ran.probes <= kept_at_most, "{} probes kept", ran.probes);
         assert_eq!(ran.notices.len(), 1);
         assert_eq!(ran.notices[0].severity, Severity::Information);
         assert!(ran.notices[0].message.starts_with("Inline values truncated"));
+    }
+
+    #[tokio::test]
+    async fn a_run_within_what_the_runtimes_send_keeps_every_record() {
+        // A run's budget plus a final value for each of 150 probes, with
+        // ~200-byte previews: ~4 MB. The old 1 MiB cap cut these short.
+        let ran = execute("sh", flood(10_150, 200), Vec::new()).await;
+        assert_eq!(ran.probes, 10_150);
+        assert!(ran.notices.is_empty());
+    }
+
+    // What an unthrottled runtime in a hot loop sends. Either cap used to
+    // kill the run and show it as a runtime error ("probes limit
+    // exceeded"); now the program runs on and the values stop.
+    #[tokio::test]
+    async fn a_run_past_the_probe_count_cap_finishes_normally_with_one_notice() {
+        let records = crate::languages::ndjson::MAX_PROBE_EVENTS as usize + 10_000;
+        assert_runs_on_with_one_notice(flood(records, 1), crate::languages::ndjson::MAX_PROBE_EVENTS as usize).await;
+    }
+
+    #[tokio::test]
+    async fn a_run_past_the_probe_byte_cap_finishes_normally_with_one_notice() {
+        // 4 KB records: the 16 MiB cap comes long before the count.
+        assert_runs_on_with_one_notice(flood(10_000, 4096), 16 * 1024 * 1024 / 4096).await;
     }
 
     /// The issue's repro, through the real Python instrumenter and runtime:
@@ -761,7 +794,11 @@ mod probe_cap_tests {
         assert!(ran.outcome.is_none(), "the run ended as {:?}", ran.outcome.map(|o| o.terminal_state));
         assert_eq!(ran.probe_error, None);
         assert_eq!(ran.stdout, "39998\n");
-        // The first hundred values of each of the two probes.
-        assert_eq!(ran.probes, 200);
+        // The inline values are the last iteration's, with every hit
+        // counted, from a few hundred records rather than 40,000.
+        assert_eq!(ran.last["x"], ("39998".to_string(), 20_000));
+        assert_eq!(ran.last["y"], ("39998".to_string(), 20_000));
+        assert!(ran.probes < 1_000, "{} records", ran.probes);
+        assert!(ran.notices.is_empty());
     }
 }

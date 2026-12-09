@@ -3,6 +3,8 @@
 // values flow as NDJSON on fd 3 and log markers on the stream that the
 // original console call writes to.
 import { writeSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import { setTimeout } from "node:timers";
 import { inspect, types } from "node:util";
 
 const MAX_PREVIEW = 512;
@@ -10,23 +12,28 @@ const MARKER_START = "\u001e";
 const MARKER_END = "\u001f";
 let sequence = 0;
 
-// A probe in a hot loop must stop costing the program anything once nobody
-// will see it: the editor shows the first values of each probe, and the
-// server keeps a bounded number per run. Past either bound a probe returns
-// before formatting anything.
+// A probe in a hot loop must not send every hit: that was a record (inspect,
+// JSON, a write, server work) per iteration, and the server cut the run
+// off. Each probe sends its first hits as they happen; past those it keeps
+// only its latest value, sent at most every FLUSH_MS (on the next hit, or
+// by a timer that never keeps the process alive) and once more at exit, so
+// the editor ends on the last value with the true hit count. MAX_RECORDS
+// bounds what a run sends while it runs (a program with very many probes);
+// the exit flush is one per probe.
 const MAX_HITS_PER_PROBE = 100;
 const MAX_RECORDS = 10_000;
-const hits = new Map();
+const FLUSH_MS = 100;
+// Dictionaries without a prototype, read with captured Object functions
+// (below): a program that patches Map or its iterator must not change
+// what the runtime does.
+const hits = Object.create(null);
+/** probe id -> the latest hit not yet sent, its value kept as is: it is
+ * formatted when sent, so an object changed since shows as it is then. */
+const pending = Object.create(null);
+const now = performance.now.bind(performance);
 let records = 0;
-
-function admit(probeId) {
-	if (records >= MAX_RECORDS) return false;
-	const seen = hits.get(probeId) ?? 0;
-	if (seen >= MAX_HITS_PER_PROBE) return false;
-	hits.set(probeId, seen + 1);
-	records++;
-	return true;
-}
+let nextFlush = 0;
+let timer;
 
 // Taken now, before any user module runs: a program that replaces these
 // globals must not change what (or whether) a preview runs.
@@ -135,8 +142,7 @@ function typeName(value) {
 	}
 }
 
-globalThis.__atomis_probe = (probeId, line, column, name, value) => {
-	if (!admit(probeId)) return;
+function send(probeId, line, column, name, value, count) {
 	const { preview, truncated } = truncate(renderPreview(value));
 	const record = {
 		protocolVersion: 1,
@@ -148,10 +154,59 @@ globalThis.__atomis_probe = (probeId, line, column, name, value) => {
 		typeName: typeName(value),
 		preview,
 		truncated,
+		hits: count,
 		sequence: sequence++,
 	};
 	writeFd(3, `${JSON.stringify(record)}\n`);
+}
+
+/** Sends the latest value of every probe that has one waiting: within the
+ * run's budget while the program runs, all of them at exit. */
+function flush(final) {
+	nextFlush = now() + FLUSH_MS;
+	// Sending formats the value, which may run the program's own inspect
+	// hook, and a probe hit there adds to `pending` meanwhile: each pass
+	// works on a snapshot, and at exit a few more passes send what the
+	// hooks added (a hook that always adds cannot keep the program alive).
+	for (let pass = 0; pass < (final ? 3 : 1); pass++) {
+		const waiting = keys(pending);
+		if (waiting.length === 0) return;
+		for (let index = 0; index < waiting.length; index++) {
+			if (!final && records >= MAX_RECORDS) return;
+			const probeId = waiting[index];
+			const hit = pending[probeId];
+			if (hit === undefined) continue;
+			delete pending[probeId];
+			if (!final) records++;
+			send(probeId, hit.line, hit.column, hit.name, hit.value, hits[probeId]);
+		}
+	}
+}
+
+function onTimer() {
+	timer = undefined;
+	flush(false);
+}
+
+globalThis.__atomis_probe = (probeId, line, column, name, value) => {
+	const count = (hits[probeId] ?? 0) + 1;
+	hits[probeId] = count;
+	if (count <= MAX_HITS_PER_PROBE && records < MAX_RECORDS) {
+		records++;
+		send(probeId, line, column, name, value, count);
+		return;
+	}
+	pending[probeId] = { line, column, name, value };
+	if (now() >= nextFlush) flush(false);
+	// A program that stops probing (waiting on input, a server between
+	// requests) still gets its latest values out. Unref'd: the timer never
+	// keeps a finished program alive.
+	else if (timer === undefined) timer = setTimeout(onTimer, FLUSH_MS).unref();
 };
+
+// Registered before any user code. Not reached on a fatal crash or a
+// signal: those lose the waiting values.
+process.on("exit", () => flush(true));
 
 globalThis.__atomis_log = (fd, fileId, line, column) => {
 	writeFd(fd, `${MARKER_START}ATOMIS_LOG:${fileId}:${line}:${column}${MARKER_END}`);

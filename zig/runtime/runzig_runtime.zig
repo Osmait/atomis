@@ -26,29 +26,50 @@ const MAX_EVENT = 64 * 1024;
 var lock: std.atomic.Mutex = .unlocked;
 var sequence: std.atomic.Value(u64) = .init(0);
 
-// A probe in a hot loop must stop costing the program anything once nobody
-// will see it: the editor shows the first values of each probe, and the
-// server keeps a bounded number per run. Past either bound a probe returns
-// before formatting anything.
+// A probe in a hot loop must not send every hit: that was a record (a
+// write, server work) per iteration, and the server cut the run off. Each
+// probe sends its first hits as they happen; past those it keeps only its
+// latest record (formatted, so bounded), sends it again whenever its hit
+// count reaches a power of two, and once more when main returns (the
+// instrumenter defers `flush` there), so the editor ends on the last value
+// with the true hit count. A count, not a clock: reading one takes an `Io`
+// in Zig 0.16. MAX_RECORDS bounds what a run sends while it runs (a
+// program with very many probes); the final flush is one per probe.
+// `std.process.exit`, a crash or a signal lose what is still waiting.
 const MAX_HITS_PER_PROBE = 100;
 const MAX_RECORDS = 10_000;
+/// Room for a waiting record; one that does not fit is not kept.
+const MAX_PENDING_EVENT = 16 * 1024;
 var records: std.atomic.Value(u32) = .init(0);
 
-/// One counter per probe id, which is comptime: no lookup at run time. The
-/// struct captures the id, so each id is its own type with its own `hits`.
-fn ProbeHits(comptime probe_id: []const u8) type {
+/// One probe's state. Its record, once past the first hits, waits here.
+const Probe = struct {
+    hits: std.atomic.Value(u32) = .init(0),
+    /// Held by whoever writes or sends the waiting record. Never waited on:
+    /// a thread that finds it taken leaves the record being stored.
+    busy: std.atomic.Value(bool) = .init(false),
+    listed: std.atomic.Value(bool) = .init(false),
+    waiting: bool = false,
+    next: ?*Probe = null,
+    len: usize = 0,
+    event: [MAX_PENDING_EVENT]u8 = @splat(0),
+};
+
+/// Every probe that has had a record waiting, for `flush`.
+var waiting_probes: std.atomic.Value(?*Probe) = .init(null);
+
+/// One state per probe id, which is comptime: no lookup at run time. The
+/// struct captures the id, so each id is its own type with its own state.
+fn ProbeState(comptime probe_id: []const u8) type {
     return struct {
         const id = probe_id;
-        var hits: std.atomic.Value(u32) = .init(0);
+        var state: Probe = .{};
     };
 }
 
-/// Whether this hit of `probe_id` is still sent. Threads may race here;
-/// the atomics keep both bounds.
-fn admit(comptime probe_id: []const u8) bool {
-    const hits = &ProbeHits(probe_id).hits;
-    if (records.load(.monotonic) >= MAX_RECORDS or hits.load(.monotonic) >= MAX_HITS_PER_PROBE) return false;
-    return hits.fetchAdd(1, .monotonic) < MAX_HITS_PER_PROBE and records.fetchAdd(1, .monotonic) < MAX_RECORDS;
+/// Whether one more record fits the run's budget.
+fn spend() bool {
+    return records.load(.monotonic) < MAX_RECORDS and records.fetchAdd(1, .monotonic) < MAX_RECORDS;
 }
 
 extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
@@ -288,8 +309,9 @@ fn appendLayout(event_writer: *std.Io.Writer, value_ptr: anytype) !void {
     }
 }
 
-fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
-    if (!admit(probe_id)) return;
+/// The record up to its hit count and sequence, which are added when it
+/// is sent.
+fn writeEvent(event_writer: *std.Io.Writer, comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) !void {
     var preview_buffer: [MAX_PREVIEW]u8 = undefined;
     var preview_writer: std.Io.Writer = .fixed(preview_buffer[0 .. MAX_PREVIEW - 8]);
     var truncated = false;
@@ -298,25 +320,71 @@ fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeM
     };
     const preview = preview_writer.buffered();
 
-    var event_buffer: [MAX_EVENT]u8 = undefined;
-    var event_writer: std.Io.Writer = .fixed(&event_buffer);
-    event_writer.writeAll("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":") catch return;
-    appendJsonString(&event_writer, probe_id) catch return;
-    event_writer.writeAll(",\"name\":") catch return;
-    appendJsonString(&event_writer, meta.name) catch return;
-    event_writer.print(",\"line\":{d},\"column\":{d},\"typeName\":", .{ meta.line, meta.column }) catch return;
-    appendJsonString(&event_writer, @typeName(@TypeOf(value_ptr.*))) catch return;
-    event_writer.writeAll(",\"preview\":") catch return;
-    appendJsonString(&event_writer, preview) catch return;
-    appendLayout(&event_writer, value_ptr) catch return;
-    event_writer.print(",\"truncated\":{s},\"sequence\":{d}}}\n", .{
-        if (truncated) "true" else "false",
-        sequence.fetchAdd(1, .monotonic) + 1,
-    }) catch return;
+    try event_writer.writeAll("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":");
+    try appendJsonString(event_writer, probe_id);
+    try event_writer.writeAll(",\"name\":");
+    try appendJsonString(event_writer, meta.name);
+    try event_writer.print(",\"line\":{d},\"column\":{d},\"typeName\":", .{ meta.line, meta.column });
+    try appendJsonString(event_writer, @typeName(@TypeOf(value_ptr.*)));
+    try event_writer.writeAll(",\"preview\":");
+    try appendJsonString(event_writer, preview);
+    try appendLayout(event_writer, value_ptr);
+    try event_writer.print(",\"truncated\":{s}", .{if (truncated) "true" else "false"});
+}
 
+fn send(event: []const u8, hits: u32) void {
+    var tail_buffer: [64]u8 = undefined;
+    var tail: std.Io.Writer = .fixed(&tail_buffer);
     while (!lock.tryLock()) std.atomic.spinLoopHint();
     defer lock.unlock();
-    writeAllFd3(event_writer.buffered());
+    // Numbered under the write lock, so records leave in sequence order.
+    tail.print(",\"hits\":{d},\"sequence\":{d}}}\n", .{ hits, sequence.fetchAdd(1, .monotonic) + 1 }) catch return;
+    writeAllFd3(event);
+    writeAllFd3(tail.buffered());
+}
+
+/// Sends the probe's waiting record; the caller holds `busy`.
+fn sendWaiting(probe_state: *Probe) void {
+    probe_state.waiting = false;
+    send(probe_state.event[0..probe_state.len], probe_state.hits.load(.monotonic));
+}
+
+fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
+    const probe_state = &ProbeState(probe_id).state;
+    const hits = probe_state.hits.fetchAdd(1, .monotonic) + 1;
+    if (hits <= MAX_HITS_PER_PROBE and spend()) {
+        var event_buffer: [MAX_EVENT]u8 = undefined;
+        var event_writer: std.Io.Writer = .fixed(&event_buffer);
+        writeEvent(&event_writer, probe_id, value_ptr, meta) catch return;
+        send(event_writer.buffered(), hits);
+        return;
+    }
+    if (probe_state.busy.swap(true, .acquire)) return;
+    defer probe_state.busy.store(false, .release);
+    probe_state.waiting = false;
+    var event_writer: std.Io.Writer = .fixed(&probe_state.event);
+    writeEvent(&event_writer, probe_id, value_ptr, meta) catch return;
+    probe_state.len = event_writer.buffered().len;
+    probe_state.waiting = true;
+    if (!probe_state.listed.swap(true, .acq_rel)) {
+        var head = waiting_probes.load(.acquire);
+        while (true) {
+            probe_state.next = head;
+            head = waiting_probes.cmpxchgWeak(head, probe_state, .acq_rel, .acquire) orelse break;
+        }
+    }
+    if (hits & (hits - 1) == 0 and spend()) sendWaiting(probe_state);
+}
+
+/// Sends what the probes still hold. Deferred at the top of `main` by the
+/// instrumenter.
+pub fn flush() void {
+    var next = waiting_probes.load(.acquire);
+    while (next) |probe_state| : (next = probe_state.next) {
+        if (probe_state.busy.swap(true, .acquire)) continue;
+        defer probe_state.busy.store(false, .release);
+        if (probe_state.waiting) sendWaiting(probe_state);
+    }
 }
 
 test "preview scalar and JSON escaping" {
@@ -442,23 +510,26 @@ test "comptime integers past 128 bits compile and observe nothing" {
     if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "big" }, big);
 }
 
-test "each probe sends its first hundred hits, and a run its first ten thousand" {
-    var first: u32 = 0;
-    for (0..150) |_| {
-        if (admit("probe-a")) first += 1;
-    }
-    try std.testing.expectEqual(@as(u32, 100), first);
-    // Another id has a counter of its own.
-    try std.testing.expect(admit("probe-b"));
-    // A hundred and one more ids of a hundred hits each overrun the run.
+test "past its first hundred hits a probe keeps its latest record for the flush" {
+    for (0..300) |n| emit("probe-a", &@as(u32, @intCast(n)), .{ .line = 1, .column = 1, .name = "a" });
+    const state = &ProbeState("probe-a").state;
+    try std.testing.expectEqual(@as(u32, 300), state.hits.load(.monotonic));
+    try std.testing.expect(state.waiting);
+    try std.testing.expect(std.mem.indexOf(u8, state.event[0..state.len], "\"preview\":\"299\"") != null);
+    // Another id has a state of its own.
+    emit("probe-b", &@as(u32, 7), .{ .line = 1, .column = 1, .name = "b" });
+    try std.testing.expectEqual(@as(u32, 1), ProbeState("probe-b").state.hits.load(.monotonic));
+    try std.testing.expect(!ProbeState("probe-b").state.waiting);
+    flush();
+    try std.testing.expect(!state.waiting);
+    // A hundred and one more ids of a hundred hits each overrun the run:
+    // their last hits wait for the flush instead.
     @setEvalBranchQuota(100_000);
-    var admitted: u32 = 0;
     inline for (0..101) |n| {
-        for (0..MAX_HITS_PER_PROBE) |_| {
-            if (admit(std.fmt.comptimePrint("budget-{d}", .{n}))) admitted += 1;
+        for (0..MAX_HITS_PER_PROBE) |hit| {
+            emit(std.fmt.comptimePrint("budget-{d}", .{n}), &@as(usize, hit), .{ .line = 1, .column = 1, .name = "v" });
         }
     }
-    try std.testing.expect(admitted < 101 * MAX_HITS_PER_PROBE);
     try std.testing.expect(records.load(.monotonic) >= MAX_RECORDS);
-    try std.testing.expect(!admit("probe-c"));
+    try std.testing.expect(ProbeState("budget-100").state.waiting);
 }

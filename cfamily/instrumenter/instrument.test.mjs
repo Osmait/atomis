@@ -571,10 +571,11 @@ int main(void) {
 	}, "c");
 	if (!built) return;
 	const sequences = built.probes.map((probe) => probe.sequence).toSorted((a, b) => a - b);
-	// `value` stops at its first hundred hits, racing threads or not; only
-	// what is sent takes a sequence number.
-	assert.equal(sequences.length, 100 + 4);
 	assert.deepEqual(sequences, sequences.map((_, index) => index));
+	// `value` sends its first hundred hits, racing threads or not, then
+	// its latest now and then and at exit, counting all 2,000.
+	assert.ok(sequences.length < 120, `${sequences.length} records`);
+	assert.equal(Math.max(...built.probes.map((probe) => probe.hits)), 2000);
 });
 
 test("C++: a char array previews at most its declared length", (t) => {
@@ -652,16 +653,13 @@ test("volatile char arrays still compile and run, in C and C++", (t) => {
 	}
 });
 
-const perName = (probes) => {
-	const counts = {};
-	for (const probe of probes) counts[probe.name] = (counts[probe.name] ?? 0) + 1;
-	return counts;
-};
+const lastOf = (probes) =>
+	Object.fromEntries(probes.map((probe) => [probe.name, [probe.preview, probe.hits]]));
 
 for (const lang of ["c", "cpp"]) {
 	const label = lang === "c" ? "C" : "C++";
 	const file = lang === "c" ? "main.c" : "main.cpp";
-	test(`${label}: a probe-heavy loop reports the first hundred hits of each probe`, (t) => {
+	test(`${label}: a probe-heavy loop finishes and ends on its last value`, (t) => {
 		const source = `#include <stdio.h>
 #include <pthread.h>
 static int f(int n) {
@@ -691,17 +689,65 @@ int main(void) {
 		const built = buildAndRun(t, { [file]: source }, lang);
 		if (!built) return;
 		assert.match(built.stdout, /^39998\n/);
-		// 40,000 hits used to be 40,000 records; threads racing on one
-		// probe still stop at the bound.
-		const counts = perName(built.probes);
-		assert.equal(counts.x, 100);
-		assert.equal(counts.y, 100);
-		assert.equal(counts.z, 100);
+		// The last value with every hit counted, from a few hundred records
+		// instead of 40,000; threads racing on one probe end on some
+		// thread's last value.
+		const last = lastOf(built.probes);
+		assert.deepEqual(last.x, ["39998", 20000]);
+		assert.deepEqual(last.y, ["1998", 28000]);
+		assert.deepEqual(last.z, ["1998", 8000]);
+		assert.ok(built.probes.length < 500, `${built.probes.length} records`);
 	});
 
-	test(`${label}: past the run-wide budget no probe reports anything`, (t) => {
+	test(`${label}: a loop past the first hits shows its last iteration`, (t) => {
+		const source = `int main(void) {
+	long total = 0;
+	for (int i = 0; i < 500; i++) {
+		total += i;
+		long seen = total;
+		(void)seen;
+	}
+	return 0;
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang);
+		if (!built) return;
+		assert.deepEqual(lastOf(built.probes).seen, ["124750", 500]);
+	});
+
+	test(`${label}: values past the first hits are sent on the way, not only at exit`, (t) => {
+		// C counts (<time.h> would collide with a program's own `time`);
+		// C++ already has <time.h> through <atomic>, and uses a clock.
+		const source = lang === "c" ? `#include <unistd.h>
+int main(void) {
+	for (int i = 0; i < 5000; i++) {
+		int tick = i;
+		(void)tick;
+	}
+	_exit(0);
+}
+` : `#include <unistd.h>
+int main() {
+	for (int i = 0; i < 250; i++) {
+		int tick = i;
+		(void)tick;
+		usleep(2000);
+	}
+	_exit(0);
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang);
+		if (!built) return;
+		// _exit skips the exit flush: what came past the first hundred was
+		// sent on the way.
+		const ticks = built.probes.filter((probe) => probe.name === "tick").map((probe) => probe.hits);
+		if (lang === "c") assert.deepEqual(ticks.slice(100), [128, 256, 512, 1024, 2048, 4096]);
+		else assert.ok(ticks.length > 102 && ticks.at(-1) > 101, `${ticks.slice(100)}`);
+	});
+
+	test(`${label}: past the run-wide budget probes wait for the exit`, (t) => {
 		const functions = Array.from({ length: 150 }, (_, n) =>
-			`static int f${n}(int i) {\n\tint v = i;\n\treturn v;\n}\n`).join("");
+			`static int f${n}(int i) {\n\tint v${n} = i;\n\treturn v${n};\n}\n`).join("");
 		const source = `${functions}int main(void) {
 	int (*fs[150])(int) = {${Array.from({ length: 150 }, (_, n) => `f${n}`).join(", ")}};
 	for (int i = 0; i < 100; i++)
@@ -711,6 +757,47 @@ int main(void) {
 `;
 		const built = buildAndRun(t, { [file]: source }, lang);
 		if (!built) return;
-		assert.equal(built.probes.length, 10_000);
+		// 10,000 while the program ran, then each probe's waiting value.
+		assert.ok(built.probes.length > 10_000 && built.probes.length <= 10_151, `${built.probes.length}`);
+		const last = lastOf(built.probes);
+		for (let n = 0; n < 150; n++) assert.deepEqual(last[`v${n}`], ["99", 100]);
 	});
 }
+
+test("C++: a large value is formatted only up to its preview", (t) => {
+	// Every hit is formatted now (its latest value is kept), so building
+	// a whole million-item text to keep 512 bytes would cost every hit;
+	// past the cut the stream refuses, and the rest of operator<< returns
+	// at once. Whether it refused is what the program prints.
+	const source = `#include <cstdio>
+#include <ostream>
+#include <vector>
+static bool refused = false;
+struct Big {
+	std::vector<int> items = std::vector<int>(100000, 7);
+};
+std::ostream &operator<<(std::ostream &out, const Big &big) {
+	for (int item : big.items) out << item << ',';
+	refused = !out;
+	return out;
+}
+int main() {
+	Big big;
+	for (int i = 0; i < 300; i++) {
+		big.items[0] = i;
+		Big copy = big;
+		(void)copy;
+	}
+	std::printf("%d\\n", refused);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.equal(built.stdout.replace(/\u001E[^\u001F]*\u001F/g, ""), "1\n");
+	const copies = built.probes.filter((probe) => probe.name === "copy");
+	assert.equal(copies.at(-1).hits, 300);
+	assert.ok(copies.at(-1).preview.startsWith("299,7,7,"), copies.at(-1).preview);
+	assert.ok(copies.at(-1).preview.length <= 520);
+	assert.equal(copies.at(-1).truncated, true);
+});

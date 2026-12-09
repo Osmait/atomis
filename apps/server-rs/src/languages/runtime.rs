@@ -214,7 +214,12 @@ impl ProbeForwarder {
     }
 
     pub fn forward(&mut self, raw: RawProbeEvent) {
-        let count = self.counts.get(&raw.probe_id).copied().unwrap_or(0) + 1;
+        // A runtime that throttles says how many hits the value stands for;
+        // one that does not sends every hit, and records are hits.
+        let count = match raw.hits {
+            Some(hits) => u32::try_from(hits).unwrap_or(u32::MAX),
+            None => self.counts.get(&raw.probe_id).copied().unwrap_or(0) + 1,
+        };
         self.counts.insert(raw.probe_id.clone(), count);
         let path = self.paths.get(&raw.probe_id).cloned().flatten();
         let _ = self.events.send(RunnerEvent::Probe { raw, path, count });
@@ -224,6 +229,32 @@ impl ProbeForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(hits: Option<u64>) -> RawProbeEvent {
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1, "kind": "probe_value", "probeId": "p", "name": "x",
+            "line": 1, "column": 1, "typeName": "int", "preview": "1",
+            "truncated": false, "sequence": 0, "hits": hits,
+        }))
+        .expect("raw probe")
+    }
+
+    #[test]
+    fn the_count_is_the_runtimes_hits_when_it_sends_them() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut forwarder = ProbeForwarder::new(&[], events);
+        // An older runtime: one record per hit.
+        forwarder.forward(raw(None));
+        forwarder.forward(raw(None));
+        // A throttled one: the last value stands for 500 hits.
+        forwarder.forward(raw(Some(500)));
+        let counts: Vec<u32> = std::iter::from_fn(|| match received.try_recv() {
+            Ok(RunnerEvent::Probe { count, .. }) => Some(count),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(counts, [1, 2, 500]);
+    }
 
     /// Four resets at once, two hundred times: the delete-and-restore
     /// version lost the runtime within a few dozen rounds.

@@ -31,7 +31,10 @@ impl ProcessLimits {
             timeout_ms,
             stdout_bytes,
             stderr_bytes,
-            probe_bytes: 1024 * 1024,
+            // Room for every record the probe reader keeps
+            // (`ndjson::MAX_PROBE_EVENTS`) at a typical few hundred bytes
+            // each: past it, fd 3 is drained and dropped.
+            probe_bytes: 16 * 1024 * 1024,
         }
     }
 }
@@ -945,8 +948,8 @@ mod tests {
         );
     }
 
-    /// Writes 3 MB to fd 3 (three times the cap), then says so on stdout.
-    const PROBE_FLOOD: &str = "yes 0123456789abcdef0123456789abcdef | head -c 3000000 >&3; echo done";
+    /// Writes 40 MB to fd 3 (more than twice the cap), then says so on stdout.
+    const PROBE_FLOOD: &str = "yes 0123456789abcdef0123456789abcdef | head -c 40000000 >&3; echo done";
 
     #[tokio::test]
     async fn past_the_probe_cap_the_program_runs_on_and_fd3_keeps_draining() {
@@ -970,7 +973,7 @@ mod tests {
         assert_eq!(result.stdout, "done\n");
         assert_eq!(capped.load(std::sync::atomic::Ordering::SeqCst), 1);
         let kept = forwarded.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(kept <= 1024 * 1024 + 16 * 1024, "forwarded {kept} bytes past the cap");
+        assert!(kept <= 16 * 1024 * 1024 + 16 * 1024, "forwarded {kept} bytes past the cap");
     }
 
     #[tokio::test]

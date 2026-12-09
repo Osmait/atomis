@@ -15,6 +15,7 @@ type probeRecord struct {
 	Name      string `json:"name"`
 	Preview   string `json:"preview"`
 	Truncated bool   `json:"truncated"`
+	Hits      int    `json:"hits"`
 	Sequence  int    `json:"sequence"`
 }
 
@@ -126,16 +127,72 @@ func main() {
 	if !strings.HasPrefix(stdout, "39998\n") {
 		t.Fatalf("program output changed: %q", stdout)
 	}
-	counts := map[string]int{}
-	for _, record := range records {
-		counts[record.Name]++
-	}
-	// 40,000 hits used to be 40,000 records; goroutines racing on one
-	// probe still stop at the bound.
-	for name, want := range map[string]int{"x": 100, "y": 100, "z": 100, "last": 1} {
-		if counts[name] != want {
-			t.Fatalf("%s: %d records, want %d (%v)", name, counts[name], want, counts)
+	// The last value with every hit counted, from a few hundred records
+	// instead of 40,000; goroutines racing on one probe end on the last
+	// store, which is some goroutine's last hit.
+	last := previewsByName(records)
+	for name, want := range map[string][2]string{
+		"x": {"39998", "20000"}, "y": {"1998", "28000"}, "z": {"1998", "8000"},
+	} {
+		if got := [2]string{last[name].Preview, strconv.Itoa(last[name].Hits)}; got != want {
+			t.Fatalf("%s: got %v, want %v", name, got, want)
 		}
+	}
+	if len(records) > 500 {
+		t.Fatalf("%d records", len(records))
+	}
+	for index, record := range records {
+		if record.Sequence != index {
+			t.Fatalf("record %d has sequence %d", index, record.Sequence)
+		}
+	}
+}
+
+func TestRuntimeShowsTheLastIterationOfALoop(t *testing.T) {
+	_, records := runWithRuntime(t, `package main
+
+func main() {
+	total := 0
+	for i := 0; i < 500; i++ {
+		total += i
+		seen := total
+		_ = seen
+	}
+}
+`)
+	seen := previewsByName(records)["seen"]
+	if seen.Preview != "124750" || seen.Hits != 500 {
+		t.Fatalf("seen: %+v", seen)
+	}
+}
+
+func TestRuntimeKeepsSendingTheLatestValueOfASlowLoop(t *testing.T) {
+	_, records := runWithRuntime(t, `package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	for i := 0; i < 250; i++ {
+		tick := i
+		_ = tick
+		time.Sleep(2 * time.Millisecond)
+	}
+	os.Exit(0)
+}
+`)
+	// os.Exit skips the final flush: whatever came past the first hundred
+	// was sent by the periodic one.
+	latest := 0
+	for _, record := range records {
+		if record.Name == "tick" && record.Hits > latest {
+			latest = record.Hits
+		}
+	}
+	if latest <= 101 {
+		t.Fatalf("no periodic flush: latest hit sent %d", latest)
 	}
 }
 
@@ -151,9 +208,14 @@ func TestRuntimeRunWideBudgetStopsEveryProbe(t *testing.T) {
 	}
 	source.WriteString("}\n\tfor i := 0; i < 100; i++ {\n\t\tfor _, f := range fs {\n\t\t\tf(i)\n\t\t}\n\t}\n}\n")
 	_, records := runWithRuntime(t, source.String())
-	// fs itself, then ten thousand values of the 15,000 hits of v.
-	if len(records) != 10_000 {
-		t.Fatalf("%d records, want 10000", len(records))
+	// 10,000 while the program ran, then each probe's waiting value.
+	if len(records) <= 10_000 || len(records) > 10_151 {
+		t.Fatalf("%d records", len(records))
+	}
+	for name, record := range previewsByName(records) {
+		if name != "fs" && (record.Preview != "99" || record.Hits != 100) {
+			t.Fatalf("%s: %+v", name, record)
+		}
 	}
 }
 
@@ -253,5 +315,24 @@ func main() {
 		if previews[name].Preview != want {
 			t.Fatalf("%s: got %q, want %q", name, previews[name].Preview, want)
 		}
+	}
+}
+
+func TestRuntimeBuildsBesideAProgramsOwnTimeAndStrconv(t *testing.T) {
+	stdout, records := runWithRuntime(t, `package main
+
+import "fmt"
+
+func time() int { return 1 }
+
+var strconv = 2
+
+func main() {
+	x := time() + strconv
+	fmt.Println(x)
+}
+`)
+	if !strings.HasPrefix(stdout, "3\n") || previewsByName(records)["x"].Preview != "3" {
+		t.Fatalf("stdout %q, records %+v", stdout, records)
 	}
 }
