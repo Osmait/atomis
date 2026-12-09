@@ -11,8 +11,8 @@ set -eu
 
 if [ "$(id -u)" = 0 ]; then
     mkdir -p /data
-    # Only what is not ours yet, so a large volume is not re-walked on
-    # every start.
+    # Only what is not ours yet gets a chown; `find` still visits every
+    # inode of the volume on each start.
     find /data -xdev ! -user atomis -exec chown atomis:atomis {} +
     export HOME=/home/atomis USER=atomis LOGNAME=atomis
     exec setpriv --reuid=atomis --regid=atomis --init-groups --inh-caps=-all \

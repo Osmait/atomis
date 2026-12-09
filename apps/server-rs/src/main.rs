@@ -321,6 +321,9 @@ async fn main() {
                 _ = sigterm.recv() => {}
                 _ = parent_gone() => {}
             }
+            // Runs first: a program (or an install) must not outlive the
+            // server, and a session's directory is about to go.
+            exec::supervisor::kill_all_groups();
             shutdown_state.sessions.close().await;
             // Draining waits for every live connection to finish, and a
             // WebSocket whose peer is gone can hold one open indefinitely —
@@ -329,6 +332,7 @@ async fn main() {
             // to be polite, then leave regardless.
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                exec::supervisor::kill_all_groups();
                 std::process::exit(0);
             });
         })

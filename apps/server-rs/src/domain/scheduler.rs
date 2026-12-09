@@ -99,6 +99,13 @@ struct Inner {
 }
 
 pub struct RunScheduler {
+    /// Bumped by every Stop (and by `close`): a run that was already on its
+    /// way to starting when one arrived — waiting for the run it replaces,
+    /// or for the start lock — sees the change and does not start.
+    stops: std::sync::atomic::AtomicU64,
+    /// Set once the socket that owns this scheduler is gone: nothing starts
+    /// after that, whoever asks (an install that finished late, say).
+    closed: std::sync::atomic::AtomicBool,
     session: Arc<Session>,
     outbox: Outbox,
     inner: Mutex<Inner>,
@@ -125,6 +132,8 @@ impl RunScheduler {
     fn with_runner(session: Arc<Session>, outbox: Outbox, runner: Runner) -> Arc<Self> {
         let language = session.language;
         Arc::new(RunScheduler {
+            stops: std::sync::atomic::AtomicU64::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
             session,
             outbox,
             inner: Mutex::new(Inner {
@@ -268,8 +277,18 @@ impl RunScheduler {
         }
     }
 
+    /// Whether a run asked for at `stops` may still start.
+    fn may_start(&self, stops: u64) -> bool {
+        !self.closed.load(std::sync::atomic::Ordering::SeqCst)
+            && self.stops.load(std::sync::atomic::Ordering::SeqCst) == stops
+    }
+
     async fn start_run(self: &Arc<Self>, version: u64, language: Option<Language>, interactive: bool) {
+        let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
         let _start = self.start.lock().await;
+        if !self.may_start(stops) {
+            return;
+        }
         let snapshot = self.session.current().await;
         if snapshot.version != version {
             return;
@@ -304,8 +323,9 @@ impl RunScheduler {
             {
                 tracing::warn!("a superseded run outlived its grace; starting anyway");
             }
-            // The wait may have outlasted the edit this run was for.
-            if self.session.current().await.version != version {
+            // The wait may have outlasted the edit this run was for, or a
+            // Stop may have arrived while nothing was registered to cancel.
+            if self.session.current().await.version != version || !self.may_start(stops) {
                 return;
             }
         }
@@ -505,10 +525,13 @@ impl RunScheduler {
     }
 
     pub async fn cancel(&self) {
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.cancel_internal().await;
     }
 
     pub async fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.cancel_internal().await;
     }
 }
@@ -644,6 +667,7 @@ mod tests {
             support,
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            created_ms: 0,
             sandbox_policy: std::sync::Arc::new(crate::exec::sandbox::policy_for(
                 &root, &root, None,
             )),
@@ -921,6 +945,51 @@ mod tests {
         scheduler.document_updated(None).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the auto run must start");
+    }
+
+    /// Stop while the debounced run waits for the one it replaces: nothing
+    /// is registered to cancel yet, so the Stop must still win once the
+    /// wait ends. Likewise nothing starts after the socket closed.
+    #[tokio::test]
+    async fn a_stop_during_the_superseded_wait_and_a_close_both_win() {
+        let settings = SessionSettings {
+            debounce_ms: 30,
+            ..SessionSettings::default()
+        };
+        let session = test_session(settings);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let runner: Runner = {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            Arc::new(move |_, _, _, _, cancel: CancellationToken, _| {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                let started = Arc::clone(&started);
+                Box::pin(async move {
+                    if first {
+                        started.notify_one();
+                        cancel.cancelled().await;
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    }
+                    None
+                }) as RunnerFuture
+            })
+        };
+        let scheduler = RunScheduler::with_runner(session, tx, runner);
+        scheduler.run(1, Some(Language::Zig)).await;
+        started.notified().await;
+        scheduler.document_updated(None).await;
+        // The debounce has fired and its run waits for the first to go.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        scheduler.cancel().await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "Stop must keep the auto run from starting");
+
+        scheduler.close().await;
+        scheduler.run(1, Some(Language::Zig)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "nothing starts once closed");
     }
 
     #[tokio::test]
