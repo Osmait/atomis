@@ -232,7 +232,7 @@ pub async fn run(
             });
             emit(RunnerEvent::Diagnostic {
                 owner: "compiler".to_string(),
-                diagnostics: parse_compiler_diagnostics(&errors, &generated_path_str),
+                diagnostics: editor_diagnostics(parse_compiler_diagnostics(&errors, &generated_path_str), session, &snapshot.files),
             });
             metrics.exit_code = Some(1);
             metrics.reason = Some("compiler error".to_string());
@@ -241,7 +241,7 @@ pub async fn run(
                 terminal_state: TerminalState::CompileError,
             };
         }
-        None => match classic_compile(session, settings, &test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
+        None => match classic_compile(session, settings, &snapshot.files, &test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
             Ok(executable) => (executable, session.root.join("zig-out/bin/atomis-tests")),
             Err(outcome) => return outcome,
         },
@@ -308,9 +308,28 @@ async fn fast_compile(
 /// `zig build instrumented [tests]`: the path for tests, package
 /// dependencies, libc, other systems, and whenever the compile server
 /// cannot be used. On failure, the finished outcome to return.
+/// Zig counts byte columns of the instrumented copy; the editor counts
+/// UTF-16 of the source (see `editor_columns`).
+fn editor_diagnostics(
+    mut diagnostics: Vec<crate::protocol::AppDiagnostic>,
+    session: &Session,
+    files: &[crate::protocol::ProjectFile],
+) -> Vec<crate::protocol::AppDiagnostic> {
+    crate::languages::common::editor_columns(
+        &mut diagnostics,
+        &session.root,
+        files,
+        crate::languages::common::ColumnUnit::Bytes,
+        true,
+    );
+    diagnostics
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn classic_compile(
     session: &Session,
     settings: &SessionSettings,
+    files: &[crate::protocol::ProjectFile],
     test_catalog: &[TestCase],
     cancel: &CancellationToken,
     events: &Events,
@@ -373,7 +392,7 @@ async fn classic_compile(
     if compile.exit_code != Some(0) || compile.limit.is_some() {
         emit(RunnerEvent::Diagnostic {
             owner: "compiler".to_string(),
-            diagnostics: parse_compiler_diagnostics(&compile.stderr, generated_path_str),
+            diagnostics: editor_diagnostics(parse_compiler_diagnostics(&compile.stderr, generated_path_str), session, files),
         });
         metrics.exit_code = compile.exit_code;
         metrics.signal = compile.signal.clone();

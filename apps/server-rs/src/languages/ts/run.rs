@@ -263,14 +263,29 @@ pub fn parse_tsc_diagnostics(output: &str, root: &std::path::Path) -> Vec<AppDia
     let re = RE.get_or_init(|| {
         Regex::new(r"^(.+?)\((\d+),(\d+)\): (error|warning) TS\d+: (.+)$").expect("static")
     });
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<AppDiagnostic> = Vec::new();
+    // Whether the line before was a kept diagnostic (or its continuation).
+    let mut continues = false;
     for line in output.split('\n') {
+        let line = line.trim_end_matches('\r');
         let Some(capture) = re.captures(line.trim()) else {
+            // The indented chain under a message (`  The types of 'p.q'
+            // are incompatible…`) is part of it, as the language server
+            // shows it: dropped, the two no longer deduped.
+            match diagnostics.last_mut() {
+                Some(last) if continues && line.starts_with("  ") => {
+                    last.message.push('\n');
+                    last.message.push_str(line.trim_end());
+                }
+                _ => continues = false,
+            }
             continue;
         };
+        continues = false;
         let Some(normalized) = tsc_project_path(capture.get(1).map_or("", |m| m.as_str()), root) else {
             continue;
         };
+        continues = true;
         diagnostics.push(AppDiagnostic {
             message: capture.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
             path: Some(normalized),
@@ -749,6 +764,24 @@ mod location_tests {
         let diagnostics = parse_tsc_diagnostics(output, Path::new("/ws"));
         let paths: Vec<_> = diagnostics.iter().map(|d| d.path.as_deref().unwrap_or("")).collect();
         assert_eq!(paths, vec!["src/lib/src/client.ts", "src/a.ts"]);
+    }
+
+    #[test]
+    fn the_elaboration_chain_stays_with_its_error() {
+        // Verbatim `tsc --pretty false`.
+        let output = "src/a.ts(2,7): error TS2322: Type '{ p: { q: string; }; }' is not assignable to type 'A'.\n  \
+                      The types of 'p.q' are incompatible between these types.\n    \
+                      Type 'string' is not assignable to type 'number'.\n\
+                      src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let diagnostics = parse_tsc_diagnostics(output, Path::new("/ws"));
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(
+            diagnostics[0].message,
+            "Type '{ p: { q: string; }; }' is not assignable to type 'A'.\n  \
+             The types of 'p.q' are incompatible between these types.\n    \
+             Type 'string' is not assignable to type 'number'."
+        );
+        assert_eq!(diagnostics[1].message, "Type 'string' is not assignable to type 'number'.");
     }
 
     /// Verbatim from `node --test --test-reporter=tap` (node 24): `#`, `\`

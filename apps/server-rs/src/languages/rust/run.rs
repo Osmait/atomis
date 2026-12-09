@@ -18,7 +18,7 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    crash_location, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -633,7 +633,8 @@ pub async fn run(
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
-    let compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
+    let mut compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
+    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::CodePoints, true);
     emit(RunnerEvent::Diagnostic {
         owner: "compiler".to_string(),
         diagnostics: compile_diagnostics.clone(),

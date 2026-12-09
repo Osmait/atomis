@@ -18,7 +18,7 @@ use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::report_aborted_tests;
 use crate::languages::common::{
-    crash_location, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -577,7 +577,8 @@ pub async fn run(
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
-    let compile_diagnostics = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+    let mut compile_diagnostics = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+    editor_columns(&mut compile_diagnostics.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
     emit(RunnerEvent::Diagnostic {
         owner: "compiler".to_string(),
         diagnostics: compile_diagnostics.diagnostics.clone(),
@@ -735,7 +736,9 @@ async fn run_tests(
             return;
         }
         if compile.exit_code != Some(0) {
-            let parsed = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+            let mut parsed = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+            // The test build compiles `src/` itself, not the instrumented copy.
+            editor_columns(&mut parsed.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, false);
             if parsed.show_raw() {
                 let _ = events.send(RunnerEvent::Output {
                     stream: Stream::Stderr,
@@ -798,7 +801,8 @@ async fn run_tests(
         return;
     }
     if link.exit_code != Some(0) {
-        let parsed = parse_clang_diagnostics(&link.stderr, &session.root, &snapshot.files);
+        let mut parsed = parse_clang_diagnostics(&link.stderr, &session.root, &snapshot.files);
+        editor_columns(&mut parsed.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, false);
         if parsed.show_raw() {
             let _ = events.send(RunnerEvent::Output {
                 stream: Stream::Stderr,

@@ -552,6 +552,150 @@ pub fn crash_location(
     found
 }
 
+/// How a compiler counts columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnUnit {
+    /// UTF-8 bytes: go, clang, zig.
+    Bytes,
+    /// Unicode scalar values: rustc.
+    CodePoints,
+}
+
+/// Which characters of `generated` are the characters of `source`, for a
+/// line the instrumenter only inserted into: `map[g]` is the index in
+/// `source` of the first source character at or after generated index `g`.
+///
+/// The longest common subsequence, and among those the one in the fewest
+/// runs: a plain LCS is free to take the `f` of `fmt` from a probe id
+/// spliced in before it (`"28df…"`), which moves a column by one. The
+/// user's text stays in whole pieces and the insertions fall between them.
+/// `None` when the line is too long to align cheaply.
+fn align_inserted(generated: &[char], source: &[char]) -> Option<Vec<usize>> {
+    let (g_len, s_len) = (generated.len(), source.len());
+    let width = s_len + 1;
+    if (g_len + 1).saturating_mul(width) > 1_000_000 {
+        return None;
+    }
+    // A match is worth more than any number of runs can cost.
+    let match_value = s_len as i64 + 2;
+    // best[c][g * width + s]: the best score of generated[g..] against
+    // source[s..], `c` = 1 when the pair just before was matched (so a
+    // match here continues its run rather than starting one).
+    let mut best = [vec![0i64; (g_len + 1) * width], vec![0i64; (g_len + 1) * width]];
+    let at = |g: usize, s: usize| g * width + s;
+    for g in (0..g_len).rev() {
+        for s in (0..s_len).rev() {
+            let skip = best[0][at(g + 1, s)].max(best[0][at(g, s + 1)]);
+            for continuing in 0..2 {
+                let take = (generated[g] == source[s]).then(|| {
+                    match_value - if continuing == 1 { 0 } else { 1 } + best[1][at(g + 1, s + 1)]
+                });
+                best[continuing][at(g, s)] = take.map_or(skip, |take| take.max(skip));
+            }
+        }
+    }
+    let mut map = vec![s_len; g_len + 1];
+    let (mut g, mut s, mut continuing) = (0, 0, 0);
+    while g < g_len && s < s_len {
+        let here = best[continuing][at(g, s)];
+        let take = (generated[g] == source[s])
+            .then(|| match_value - if continuing == 1 { 0 } else { 1 } + best[1][at(g + 1, s + 1)]);
+        if take == Some(here) {
+            map[g] = s;
+            g += 1;
+            s += 1;
+            continuing = 1;
+        } else if best[0][at(g + 1, s)] == here {
+            map[g] = s;
+            g += 1;
+            continuing = 0;
+        } else {
+            s += 1;
+            continuing = 0;
+        }
+    }
+    Some(map)
+}
+
+/// Rewrites compiler columns into the editor's, so a squiggle lands on its
+/// token and dedupes against the language server's own entry: Monaco and
+/// the language servers count UTF-16 code units of the line the user
+/// wrote, while go, clang and zig count bytes — `"año 日本", x` put `x` five
+/// columns off — and count them in the instrumented copy, where probe
+/// calls spliced into the line pushed a column 31 to 124.
+///
+/// `generated`: whether the compiler read `generated/` (else the user's
+/// `src/` itself, as the C family's test build does).
+pub fn editor_columns(
+    diagnostics: &mut [AppDiagnostic],
+    root: &std::path::Path,
+    files: &[crate::protocol::ProjectFile],
+    unit: ColumnUnit,
+    generated: bool,
+) {
+    let mut compiled_sources: HashMap<String, Option<String>> = HashMap::new();
+    for diagnostic in diagnostics.iter_mut() {
+        let Some(rest) = diagnostic.path.as_deref().and_then(|path| path.strip_prefix("src/")) else {
+            continue;
+        };
+        let Some(file) = files.iter().find(|file| file.path == rest) else {
+            continue;
+        };
+        let compiled = if generated {
+            compiled_sources
+                .entry(rest.to_string())
+                .or_insert_with(|| std::fs::read_to_string(root.join("generated").join(rest)).ok())
+                .as_deref()
+        } else {
+            None
+        };
+        let convert = |line: u32, column: u32| -> u32 {
+            let Some(index) = (line as usize).checked_sub(1) else { return column };
+            let Some(source_line) = file.source.split('\n').nth(index) else { return column };
+            let source_line = source_line.trim_end_matches('\r');
+            let compiled_line = compiled
+                .and_then(|text| text.split('\n').nth(index))
+                .map_or(source_line, |line| line.trim_end_matches('\r'));
+            let compiled_chars: Vec<char> = compiled_line.chars().collect();
+            // The column as a character index in the compiled line, and
+            // how far past its end it points (an `expected ';'` at the end).
+            let wanted = column.saturating_sub(1) as usize;
+            let (index, past_end) = match unit {
+                ColumnUnit::CodePoints => (wanted.min(compiled_chars.len()), wanted.saturating_sub(compiled_chars.len())),
+                ColumnUnit::Bytes => {
+                    let mut bytes = 0;
+                    let mut chars = 0;
+                    while chars < compiled_chars.len() && bytes + compiled_chars[chars].len_utf8() <= wanted {
+                        bytes += compiled_chars[chars].len_utf8();
+                        chars += 1;
+                    }
+                    let inside = chars < compiled_chars.len();
+                    (chars, if inside { 0 } else { wanted - bytes })
+                }
+            };
+            let source_chars: Vec<char> = source_line.chars().collect();
+            let source_index = if compiled_line == source_line {
+                index
+            } else {
+                match align_inserted(&compiled_chars, &source_chars) {
+                    Some(map) => map[index],
+                    None => index.min(source_chars.len()),
+                }
+            };
+            let utf16: usize = source_chars[..source_index.min(source_chars.len())]
+                .iter()
+                .map(|c| c.len_utf16())
+                .sum();
+            (utf16 + past_end + 1) as u32
+        };
+        let line = diagnostic.line;
+        diagnostic.column = convert(line, diagnostic.column);
+        if let Some(end_column) = diagnostic.end_column {
+            diagnostic.end_column = Some(convert(diagnostic.end_line.unwrap_or(line), end_column));
+        }
+    }
+}
+
 pub fn dedupe_diagnostics(diagnostics: Vec<AppDiagnostic>) -> Vec<AppDiagnostic> {
     let mut seen = std::collections::HashSet::new();
     diagnostics
@@ -786,5 +930,77 @@ mod crash_location_tests {
         // Not the project: another tree that merely has a `src/`.
         let other = "/usr/src/debug/glibc/assert.c:101: oops\n";
         assert_eq!(crash_location(other, Path::new(ROOT), &files(&["assert.c"]), "c"), None);
+    }
+}
+
+#[cfg(test)]
+mod editor_column_tests {
+    use super::*;
+    use crate::protocol::ProjectFile;
+
+    fn diagnostic(line: u32, column: u32) -> AppDiagnostic {
+        AppDiagnostic {
+            message: String::new(),
+            path: Some("src/main.go".into()),
+            severity: Severity::Error,
+            line,
+            column,
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: None,
+        }
+    }
+
+    fn project(source: &str, generated: Option<&str>) -> (std::path::PathBuf, Vec<ProjectFile>) {
+        let root = std::env::temp_dir().join(format!("atomis-columns-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        if let Some(generated) = generated {
+            std::fs::write(root.join("generated/main.go"), generated).unwrap();
+        }
+        let files = vec![ProjectFile { path: "main.go".into(), uri: String::new(), source: source.into() }];
+        (root, files)
+    }
+
+    #[test]
+    fn byte_columns_become_utf16_columns() {
+        // go: `undefined: undefinedVar` at byte column 29; Monaco's is 24.
+        let source = "package main\n\nfunc main() {\n\tfmt.Println(\"año 日本\", undefinedVar)\n}\n";
+        let (root, files) = project(source, None);
+        let mut diagnostics = vec![diagnostic(4, 29)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, false);
+        assert_eq!(diagnostics[0].column, 24);
+        // rustc counts code points: only an astral character differs.
+        let mut astral = vec![diagnostic(4, 1)];
+        let (root2, files2) = project("a\nb\nc\nlet s = \"😀\"; nope\n", None);
+        astral[0].column = 14;
+        editor_columns(&mut astral, &root2, &files2, ColumnUnit::CodePoints, false);
+        assert_eq!(astral[0].column, 15);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn columns_in_the_instrumented_copy_map_back_to_the_source() {
+        // Verbatim golive-instrument output for the same line.
+        let source = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; fmt.Println(x); y := undefinedVar\n}\n";
+        let generated = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 1; __atomis_probe(\"28df883d9db99ba499b6f22d0f9ad28e\", 6, 2, \"x\", x); fmt.Println(x); __atomis_log(1, 1, 6, 10); y := undefinedVar; __atomis_probe(\"562a98d7dee6f517aa13570769714db9\", 6, 26, \"y\", y)\n}\n";
+        let (root, files) = project(source, Some(generated));
+        let compiled_column = generated.split('\n').nth(5).unwrap().find("undefinedVar").unwrap() as u32 + 1;
+        assert_eq!(compiled_column, 124, "what go reports");
+        let mut diagnostics = vec![diagnostic(6, compiled_column)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, 31);
+        // `fmt` follows a probe whose id has an `f` in it: still `fmt`.
+        let generated_line = generated.split('\n').nth(5).unwrap();
+        let mut call = vec![diagnostic(6, generated_line.find("fmt.").unwrap() as u32 + 1)];
+        editor_columns(&mut call, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(call[0].column, source.split('\n').nth(5).unwrap().find("fmt.").unwrap() as u32 + 1);
+        // A column past the end of the line keeps its distance from it.
+        let end = generated.split('\n').nth(5).unwrap().len() as u32 + 1;
+        let mut at_end = vec![diagnostic(6, end)];
+        editor_columns(&mut at_end, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(at_end[0].column, source.split('\n').nth(5).unwrap().len() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
