@@ -16,7 +16,7 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    classify_execution, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
+    crash_location, classify_execution, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -47,18 +47,7 @@ pub fn discover_ts_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase
                 continue;
             };
             let raw = capture.get(1).map(|m| m.as_str()).unwrap_or("\"\"");
-            let inner = &raw[1..raw.len() - 1];
-            let mut name = String::new();
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    if let Some(next) = chars.next() {
-                        name.push(next);
-                    }
-                } else {
-                    name.push(c);
-                }
-            }
+            let name = unescape_js_string(&raw[1..raw.len() - 1]);
             let indent = line.len() - line.trim_start().len();
             tests.push(TestCase {
                 test_id: format!("{}:{}", file.path, index + 1),
@@ -72,7 +61,91 @@ pub fn discover_ts_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase
     tests
 }
 
+/// The value of a JS string literal's body: `'a\nb'` names a test with a
+/// line break in it, and dropping the backslash (`anb`) named one that
+/// node never reports.
+fn unescape_js_string(inner: &str) -> String {
+    let mut name = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            name.push(c);
+            continue;
+        }
+        let Some(next) = chars.next() else { break };
+        let code = |chars: &mut std::iter::Peekable<std::str::Chars>, digits: usize| {
+            let hex: String = (0..digits).map_while(|_| chars.next_if(char::is_ascii_hexdigit)).collect();
+            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+        };
+        let decoded = match next {
+            'n' => Some('\n'),
+            't' => Some('\t'),
+            'r' => Some('\r'),
+            'b' => Some('\u{8}'),
+            'f' => Some('\u{c}'),
+            'v' => Some('\u{b}'),
+            '0' => Some('\0'),
+            'x' => code(&mut chars, 2),
+            'u' if chars.next_if_eq(&'{').is_some() => {
+                let decoded = code(&mut chars, 6);
+                chars.next_if_eq(&'}');
+                decoded
+            }
+            'u' => code(&mut chars, 4),
+            // A line continuation adds nothing.
+            '\n' => None,
+            other => Some(other),
+        };
+        name.extend(decoded);
+    }
+    name
+}
+
+/// A test name as node's TAP reporter writes it: control characters as
+/// escapes, then every backslash doubled and `#` escaped. The mapping is
+/// not reversible (`a\nb` and `a<newline>b` both print `a\\nb`), so the
+/// catalog is matched by escaping its names, never by unescaping node's.
+fn tap_escape(name: &str) -> String {
+    let mut escaped = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\u{8}' => escaped.push_str("\\\\b"),
+            '\u{c}' => escaped.push_str("\\\\f"),
+            '\t' => escaped.push_str("\\\\t"),
+            '\n' => escaped.push_str("\\\\n"),
+            '\r' => escaped.push_str("\\\\r"),
+            '\u{b}' => escaped.push_str("\\\\v"),
+            '\\' => escaped.push_str("\\\\"),
+            '#' => escaped.push_str("\\#"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+/// The catalog entry a TAP result reports on.
+fn catalog_entry<'c>(catalog: &'c [TestCase], tap_name: &str) -> Option<&'c TestCase> {
+    catalog.iter().find(|entry| tap_escape(&entry.name) == tap_name)
+}
+
+/// What a TAP name reads as, for a result no catalog entry claims.
+fn tap_unescape(name: &str) -> String {
+    let mut unescaped = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next @ ('\\' | '#')) if c == '\\' => {
+                unescaped.push(next);
+                chars.next();
+            }
+            _ => unescaped.push(c),
+        }
+    }
+    unescaped
+}
+
 struct TapResult {
+    /// As node wrote it, escapes and all.
     name: String,
     status: TestStatus,
     duration_ms: f64,
@@ -171,27 +244,48 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
     results
 }
 
-pub fn parse_tsc_diagnostics(output: &str) -> Vec<AppDiagnostic> {
+/// tsc names files relative to its cwd, the session root (`src/a.ts`), or
+/// absolute when it is outside it. Only `src/` under the root is the
+/// project: searching for the last `/src/` mapped `src/lib/src/client.ts`
+/// to `src/client.ts`, and would have claimed any package's `src/` too.
+fn tsc_project_path(file: &str, root: &std::path::Path) -> Option<String> {
+    let normalized = file.replace('\\', "/");
+    let root = root.to_string_lossy();
+    let relative = match normalized.strip_prefix(root.trim_end_matches('/')) {
+        Some(rest) => rest.strip_prefix('/')?,
+        None => normalized.strip_prefix("./").unwrap_or(&normalized),
+    };
+    relative.starts_with("src/").then(|| relative.to_string())
+}
+
+pub fn parse_tsc_diagnostics(output: &str, root: &std::path::Path) -> Vec<AppDiagnostic> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"^(.+?)\((\d+),(\d+)\): (error|warning) TS\d+: (.+)$").expect("static")
     });
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<AppDiagnostic> = Vec::new();
+    // Whether the line before was a kept diagnostic (or its continuation).
+    let mut continues = false;
     for line in output.split('\n') {
+        let line = line.trim_end_matches('\r');
         let Some(capture) = re.captures(line.trim()) else {
+            // The indented chain under a message (`  The types of 'p.q'
+            // are incompatible…`) is part of it, as the language server
+            // shows it: dropped, the two no longer deduped.
+            match diagnostics.last_mut() {
+                Some(last) if continues && line.starts_with("  ") => {
+                    last.message.push('\n');
+                    last.message.push_str(line.trim_end());
+                }
+                _ => continues = false,
+            }
             continue;
         };
-        let mut normalized = capture
-            .get(1)
-            .map(|m| m.as_str())
-            .unwrap_or("")
-            .replace('\\', "/");
-        if let Some(marker) = normalized.rfind("/src/") {
-            normalized = normalized[marker + 1..].to_string();
-        }
-        if !normalized.starts_with("src/") {
+        continues = false;
+        let Some(normalized) = tsc_project_path(capture.get(1).map_or("", |m| m.as_str()), root) else {
             continue;
-        }
+        };
+        continues = true;
         diagnostics.push(AppDiagnostic {
             message: capture.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
             path: Some(normalized),
@@ -221,9 +315,9 @@ pub fn parse_tsc_diagnostics(output: &str) -> Vec<AppDiagnostic> {
 /// any about the user's files, one saying so. A tsc that could not start
 /// (a missing platform package) or that stopped at a global error (a
 /// `types` entry it cannot find) used to read as "no type errors".
-fn typecheck_diagnostics(result: &supervisor::ProcessResult) -> Vec<AppDiagnostic> {
+fn typecheck_diagnostics(result: &supervisor::ProcessResult, root: &std::path::Path) -> Vec<AppDiagnostic> {
     let output = format!("{}\n{}", result.stdout, result.stderr);
-    let diagnostics = parse_tsc_diagnostics(&output);
+    let diagnostics = parse_tsc_diagnostics(&output, root);
     if !diagnostics.is_empty() || result.exit_code == Some(0) {
         return diagnostics;
     }
@@ -317,7 +411,8 @@ pub async fn run(
     // strips types regardless, matching the language's semantics. So the
     // two run side by side — they used to run one after the other, ~67 ms
     // of checking before ~49 ms of running — and the type diagnostics
-    // arrive when tsc is done.
+    // arrive when tsc is done, not when the program is: a server runs for
+    // up to an hour, and its type errors were hidden all that time.
     emit(RunnerEvent::State(RunState::Running));
     let tsc_entry = packs::project_root().join("node_modules/typescript/bin/tsc");
     let tsc_args: [String; 5] = [
@@ -327,7 +422,7 @@ pub async fn run(
         "--pretty".into(),
         "false".into(),
     ];
-    let typecheck = supervisor::run(
+    let typecheck = typecheck_and_report(supervisor::run(
         "node",
         &tsc_args,
         RunOptions {
@@ -339,7 +434,7 @@ pub async fn run(
             sandbox: session.sandbox(settings),
             callbacks: StreamCallbacks::default(),
         },
-    );
+    ), &session.root, &cancel, &events);
     let runtime_module = session.root.join("generated/__atomis_runtime.mjs");
     let entry = session.root.join("generated/main.ts");
     let execution = execute_program(
@@ -364,42 +459,21 @@ pub async fn run(
     );
     let (typecheck, execution) = tokio::join!(typecheck, execution);
     metrics.compilation_ms = typecheck.duration_ms;
-    if !typecheck.cancelled && !cancel.is_cancelled() {
-        emit(RunnerEvent::Diagnostic {
-            owner: "compiler".to_string(),
-            diagnostics: typecheck_diagnostics(&typecheck),
-        });
-    }
     if let Some(outcome) = classify_execution(&mut metrics, &execution, &cancel) {
         return outcome;
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        static LOC: OnceLock<Regex> = OnceLock::new();
-        let re = LOC.get_or_init(|| {
-            Regex::new(r"(?:generated|src)[/\\]([\w./-]+\.(?:ts|js|mjs|cjs)):(\d+)(?::(\d+))?")
-                .expect("static")
-        });
-        let location = re.captures(&result.stderr);
+        let location =
+            crash_location(&result.stderr, &session.root, &snapshot.files, "ts|js|mjs|cjs");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
                 message: "Program threw or exited abnormally".to_string(),
-                path: location
-                    .as_ref()
-                    .and_then(|c| c.get(1))
-                    .map(|m| format!("src/{}", m.as_str())),
+                path: location.as_ref().map(|(path, _, _)| path.clone()),
                 severity: Severity::Error,
-                line: location
-                    .as_ref()
-                    .and_then(|c| c.get(2))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
-                column: location
-                    .as_ref()
-                    .and_then(|c| c.get(3))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
+                line: location.as_ref().map_or(1, |(_, line, _)| *line),
+                column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
                 end_line: None,
                 end_column: None,
                 code: None,
@@ -422,6 +496,24 @@ pub async fn run(
         result: metrics,
         terminal_state: TerminalState::Succeeded,
     }
+}
+
+/// Waits for tsc and reports its diagnostics the moment it is done, while
+/// the program it runs beside may still be going.
+async fn typecheck_and_report(
+    typecheck: impl std::future::Future<Output = supervisor::ProcessResult>,
+    root: &std::path::Path,
+    cancel: &CancellationToken,
+    events: &Events,
+) -> supervisor::ProcessResult {
+    let typecheck = typecheck.await;
+    if !typecheck.cancelled && !cancel.is_cancelled() {
+        let _ = events.send(RunnerEvent::Diagnostic {
+            owner: "compiler".to_string(),
+            diagnostics: typecheck_diagnostics(&typecheck, root),
+        });
+    }
+    typecheck
 }
 
 /// `node --test` for the visible test files, started with the run rather
@@ -506,13 +598,13 @@ async fn run_tests(
             TestStatus::Failed => counts.1 += 1,
             _ => counts.2 += 1,
         }
-        let matched = catalog.iter().find(|c| c.name == result.name);
+        let matched = catalog_entry(catalog, &result.name);
         if let Some(matched) = matched {
             reported.insert(matched.test_id.clone());
         }
         let _ = events.send(RunnerEvent::TestResult {
             test_id: matched.map(|m| m.test_id.clone()),
-            name: result.name.clone(),
+            name: matched.map_or_else(|| tap_unescape(&result.name), |m| m.name.clone()),
             status: result.status,
             duration_ms: result.duration_ms,
             message: result.message.clone(),
@@ -551,14 +643,14 @@ mod typecheck_failure_tests {
             stdout: "error TS2688: Cannot find type definition file for 'node'.\n".into(),
             ..Default::default()
         };
-        let diagnostics = super::typecheck_diagnostics(&result);
+        let diagnostics = super::typecheck_diagnostics(&result, std::path::Path::new("/ws"));
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].message.contains("TS2688"), "{}", diagnostics[0].message);
         result.stdout.clear();
         result.stderr = "Error: Unable to resolve @typescript/typescript-linux-x64\n".into();
-        assert!(super::typecheck_diagnostics(&result)[0].message.contains("Unable to resolve"));
+        assert!(super::typecheck_diagnostics(&result, std::path::Path::new("/ws"))[0].message.contains("Unable to resolve"));
         result.exit_code = Some(0);
-        assert!(super::typecheck_diagnostics(&result).is_empty());
+        assert!(super::typecheck_diagnostics(&result, std::path::Path::new("/ws")).is_empty());
     }
 }
 
@@ -654,3 +746,147 @@ ok 4 - skipped one # SKIP
         assert!(by_name("inner passes").duration_ms > 0.0);
     }
 }
+
+#[cfg(test)]
+mod typecheck_tests {
+    use super::*;
+
+    /// A program that is still running (a server, an interactive prompt)
+    /// must not hold back the type errors: the run side waits here for
+    /// them, and only finishes once it has seen them.
+    #[tokio::test]
+    async fn type_errors_arrive_while_the_program_still_runs() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let tsc = async {
+            supervisor::ProcessResult {
+                stdout: "src/main.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.\n".into(),
+                exit_code: Some(2),
+                ..Default::default()
+            }
+        };
+        let program = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match received.recv().await {
+                        Some(RunnerEvent::Diagnostic { owner, diagnostics }) if owner == "compiler" => {
+                            break diagnostics;
+                        }
+                        Some(_) => continue,
+                        None => panic!("events closed"),
+                    }
+                }
+            })
+            .await
+        };
+        let (typecheck, seen) = tokio::join!(typecheck_and_report(tsc, std::path::Path::new("/ws"), &cancel, &events), program);
+        assert_eq!(typecheck.exit_code, Some(2));
+        let seen = seen.expect("the diagnostics must arrive before the program ends");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path.as_deref(), Some("src/main.ts"));
+        assert_eq!((seen[0].line, seen[0].column), (2, 7));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_reports_no_type_errors() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let tsc = async {
+            supervisor::ProcessResult {
+                stdout: "src/main.ts(2,7): error TS2322: nope\n".into(),
+                ..Default::default()
+            }
+        };
+        typecheck_and_report(tsc, std::path::Path::new("/ws"), &cancel, &events).await;
+        drop(events);
+        assert!(received.recv().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_nested_src_directory_keeps_its_whole_path() {
+        let output = "src/lib/src/client.ts(3,7): error TS2322: Type 'string' is not assignable to type 'number'.\n\
+                      /ws/src/a.ts(1,2): error TS2304: Cannot find name 'x'.\n\
+                      ../node_modules/pkg/src/x.ts(1,1): error TS1005: ';' expected.\n";
+        let diagnostics = parse_tsc_diagnostics(output, Path::new("/ws"));
+        let paths: Vec<_> = diagnostics.iter().map(|d| d.path.as_deref().unwrap_or("")).collect();
+        assert_eq!(paths, vec!["src/lib/src/client.ts", "src/a.ts"]);
+    }
+
+    #[test]
+    fn the_elaboration_chain_stays_with_its_error() {
+        // Verbatim `tsc --pretty false`.
+        let output = "src/a.ts(2,7): error TS2322: Type '{ p: { q: string; }; }' is not assignable to type 'A'.\n  \
+                      The types of 'p.q' are incompatible between these types.\n    \
+                      Type 'string' is not assignable to type 'number'.\n\
+                      src/a.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.\n";
+        let diagnostics = parse_tsc_diagnostics(output, Path::new("/ws"));
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(
+            diagnostics[0].message,
+            "Type '{ p: { q: string; }; }' is not assignable to type 'A'.\n  \
+             The types of 'p.q' are incompatible between these types.\n    \
+             Type 'string' is not assignable to type 'number'."
+        );
+        assert_eq!(diagnostics[1].message, "Type 'string' is not assignable to type 'number'.");
+    }
+
+    /// Verbatim from `node --test --test-reporter=tap` (node 24): `#`, `\`
+    /// and control characters come out escaped.
+    const ESCAPED_TAP: &str = r#"TAP version 13
+ok 1 - parses a\#b
+  ---
+  duration_ms: 0.4
+  type: 'test'
+  ...
+ok 2 - C:\\tmp
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+ok 3 - line\\nbreak
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+ok 4 - tab\\there
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+1..4
+"#;
+
+    #[test]
+    fn escaped_tap_names_find_their_catalog_rows() {
+        let source = "import test from 'node:test';\n\
+                      test('parses a#b', () => {});\n\
+                      test(\"C:\\\\tmp\", () => {});\n\
+                      test('line\\nbreak', () => {});\n\
+                      test(`tab\\there`, () => {});\n";
+        let catalog = discover_ts_tests(&[crate::protocol::ProjectFile {
+            path: "a.test.ts".into(),
+            uri: String::new(),
+            source: source.into(),
+        }]);
+        assert_eq!(catalog.len(), 4);
+        let results = parse_tap_output(ESCAPED_TAP);
+        assert_eq!(results.len(), 4);
+        for (result, line) in results.iter().zip(2..) {
+            let entry = catalog_entry(&catalog, &result.name)
+                .unwrap_or_else(|| panic!("no catalog row for {:?}", result.name));
+            assert_eq!(entry.line, line, "{:?}", result.name);
+        }
+        assert_eq!(catalog[1].name, "C:\\tmp");
+        assert_eq!(catalog[2].name, "line\nbreak");
+        assert_eq!(tap_unescape("parses a\\#b"), "parses a#b");
+        assert_eq!(tap_unescape("C:\\\\tmp"), "C:\\tmp");
+    }
+}
+

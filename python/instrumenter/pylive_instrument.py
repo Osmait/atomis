@@ -256,6 +256,18 @@ class Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _editor_column(source, lineno, offset):
+    """A SyntaxError's offset (code points) as the editor counts it, in
+    UTF-16 code units: an emoji before the error is two columns there."""
+    if not lineno or not offset:
+        return offset or 1
+    lines = source.split("\n")
+    if lineno > len(lines):
+        return offset
+    before = lines[lineno - 1][: offset - 1]
+    return len(before.encode("utf-16-le")) // 2 + max(0, offset - 1 - len(before)) + 1
+
+
 def instrument(source, uri, auto_inspect, manual_ids, file_id):
     if "; _atomis_probe(\"" in source or "; _atomis_log(" in source or "; _atomis_log_loop(" in source:
         return {"generated": source, "probes": [], "parseDiagnostics": []}
@@ -269,7 +281,7 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
                 {
                     "message": error.msg or "invalid syntax",
                     "line": error.lineno or 1,
-                    "column": error.offset or 1,
+                    "column": _editor_column(source, error.lineno, error.offset),
                 }
             ],
         }

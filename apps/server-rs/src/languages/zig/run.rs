@@ -23,7 +23,7 @@ use crate::languages::runtime::{
     RunnerEvent, RunnerOutcome, TerminalState,
 };
 use crate::languages::zig::compile_server;
-use crate::languages::zig::diagnostics::{discover_tests, match_runner_name, parse_compiler_diagnostics};
+use crate::languages::zig::diagnostics::{discover_tests, match_runner_name, parse_compiler_diagnostics_with_origin};
 
 fn instrument_error(path: &str, message: &str) -> AppDiagnostic {
     AppDiagnostic {
@@ -232,7 +232,7 @@ pub async fn run(
             });
             emit(RunnerEvent::Diagnostic {
                 owner: "compiler".to_string(),
-                diagnostics: parse_compiler_diagnostics(&errors, &generated_path_str),
+                diagnostics: editor_diagnostics(parse_compiler_diagnostics_with_origin(&errors, &generated_path_str), session, &snapshot.files),
             });
             metrics.exit_code = Some(1);
             metrics.reason = Some("compiler error".to_string());
@@ -241,7 +241,7 @@ pub async fn run(
                 terminal_state: TerminalState::CompileError,
             };
         }
-        None => match classic_compile(session, settings, &test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
+        None => match classic_compile(session, settings, &snapshot.files, &test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
             Ok(executable) => (executable, session.root.join("zig-out/bin/atomis-tests")),
             Err(outcome) => return outcome,
         },
@@ -311,9 +311,37 @@ async fn fast_compile(
 /// `zig build instrumented [tests]`: the path for tests, package
 /// dependencies, libc, other systems, and whenever the compile server
 /// cannot be used. On failure, the finished outcome to return.
+/// Zig counts byte columns; the editor counts UTF-16 of the source (see
+/// `editor_columns`). Only a position in the instrumented copy is mapped
+/// through its insertions: the test build compiles `src/` itself, and its
+/// columns mapped through the longer generated line landed elsewhere.
+fn editor_diagnostics(
+    diagnostics: Vec<(crate::protocol::AppDiagnostic, bool)>,
+    session: &Session,
+    files: &[crate::protocol::ProjectFile],
+) -> Vec<crate::protocol::AppDiagnostic> {
+    diagnostics
+        .into_iter()
+        .map(|(diagnostic, generated)| {
+            let mut one = [diagnostic];
+            crate::languages::common::editor_columns(
+                &mut one,
+                &session.root,
+                files,
+                crate::languages::common::ColumnUnit::Bytes,
+                generated,
+            );
+            let [diagnostic] = one;
+            diagnostic
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn classic_compile(
     session: &Session,
     settings: &SessionSettings,
+    files: &[crate::protocol::ProjectFile],
     test_catalog: &[TestCase],
     cancel: &CancellationToken,
     events: &Events,
@@ -376,7 +404,7 @@ async fn classic_compile(
     if compile.exit_code != Some(0) || compile.limit.is_some() {
         emit(RunnerEvent::Diagnostic {
             owner: "compiler".to_string(),
-            diagnostics: parse_compiler_diagnostics(&compile.stderr, generated_path_str),
+            diagnostics: editor_diagnostics(parse_compiler_diagnostics_with_origin(&compile.stderr, generated_path_str), session, files),
         });
         metrics.exit_code = compile.exit_code;
         metrics.signal = compile.signal.clone();
@@ -427,8 +455,9 @@ async fn run_executable(
     emit(RunnerEvent::State(RunState::Running));
     let mut forwarder = ProbeForwarder::new(&probes, events.clone());
     let marker_events = events.clone();
-    // Shared with the quiet callback, which releases the prompt an
-    // interactive program printed before it started waiting.
+    // Shared with the quiet callback, which releases what is held back once
+    // the program stops writing — a prompt before it waits for input, a
+    // line before a long computation (see `execute_program`).
     let stderr_parser = std::sync::Mutex::new(MarkerParser::new(
         Stream::Stderr,
         true,
@@ -450,7 +479,6 @@ async fn run_executable(
         let parser = &stderr_parser;
         let reader = &mut probe_reader;
         let stdin = session.stdin().await;
-        let interactive = matches!(stdin, supervisor::Stdin::Live(_));
         let execution = supervisor::run_with_stdin(
             &executables.program.to_string_lossy(),
             &[],
@@ -475,9 +503,7 @@ async fn run_executable(
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock(parser).push(chunk))),
                     probe: Some(Box::new(move |chunk: &[u8]| reader.push(chunk))),
-                    quiet: interactive.then(|| -> supervisor::QuietSink<'_> {
-                        Box::new(move || lock(parser).release())
-                    }),
+                    quiet: Some(Box::new(move || lock(parser).release())),
                 },
             },
             stdin,

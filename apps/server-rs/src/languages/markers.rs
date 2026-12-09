@@ -26,7 +26,7 @@ pub struct MarkerParser<'a> {
     file_ids: HashMap<u32, String>,
     emit: OutputEmit<'a>,
     buffer: String,
-    sticky_error: bool,
+    error_block: ErrorBlock,
     log_counts: HashMap<String, u32>,
 }
 
@@ -35,8 +35,33 @@ const MARKER_END: char = '\u{1f}';
 const MARKER_PREFIX: &str = "\u{1e}ATOMIS_LOG:";
 /// A real marker is well under this; a \x1e followed by this much text with
 /// no \x1f is program output that happens to contain a control character,
-/// not a marker forever in transit.
-const MAX_PENDING_MARKER: usize = 4096;
+/// not a marker forever in transit. The largest real one is Zig's loop
+/// marker: a value of up to 4 KiB plus its header (~4.3 KiB); Python's and
+/// TS's 512-character values are at most 2 KiB of UTF-8. (The cap only
+/// decides anything once a pending marker spans a line break — the line
+/// holdback keeps the rest — but it must not be smaller than a marker.)
+const MAX_PENDING_MARKER: usize = 8192;
+
+/// Whether stderr is in the middle of an error report, whose every line is
+/// shown as an error and none as the output of a source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorBlock {
+    /// Ordinary output.
+    None,
+    /// A crash report (a panic, a failed assertion). Its stack dump has no
+    /// shape worth parsing, so it lasts until the stream goes quiet: a
+    /// report is written in one burst, and a thread's panic does not end
+    /// the process — what it prints a while later is ordinary output again.
+    Crash,
+    /// A Python traceback's frames, up to the exception line: everything
+    /// indented under `Traceback (most recent call last):`.
+    TracebackFrames,
+    /// Past a traceback's exception line, which ends it unless a chained
+    /// exception (`During handling of the above exception…`) follows. A
+    /// server that logs a handled exception and goes on serving used to
+    /// show every later line of the run as an error.
+    TracebackEnd,
+}
 
 /// Where the streamable prefix of the buffer ends: everything before the
 /// most recent complete line. See the note in [`MarkerParser::push`].
@@ -95,19 +120,17 @@ fn parse_body(body: &str, start: usize, end: usize) -> Option<ParsedMarker> {
         tail = tail.strip_prefix(':')?;
         let loop_column = take_number(&mut tail)?;
         tail = tail.strip_prefix(':')?;
-        let variable: String = tail
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if variable.is_empty() || !variable.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        // The name runs to the next `:` (no identifier has one, the value
+        // may): `año`, `$el` and `r#type` are names too, and reading only
+        // ASCII word characters rejected the whole frame and showed it raw.
+        let (variable, value) = tail.split_once(':')?;
+        if variable.is_empty() || variable.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return None;
         }
-        let after = &tail[variable.len()..];
-        let value = after.strip_prefix(':')?;
         loop_info = Some(LoopInfo {
             line: loop_line,
             column: loop_column,
-            variable,
+            variable: variable.to_string(),
             value: value.to_string(),
         });
     } else if !rest.is_empty() {
@@ -193,7 +216,7 @@ impl<'a> MarkerParser<'a> {
             file_ids,
             emit,
             buffer: String::new(),
-            sticky_error: false,
+            error_block: ErrorBlock::None,
             log_counts: HashMap::new(),
         }
     }
@@ -214,15 +237,9 @@ impl<'a> MarkerParser<'a> {
                     line
                 }
             };
-            if self.detect_errors && is_panic_line(line) {
-                self.sticky_error = true;
-            }
-            let line_is_error = self.detect_errors && (self.sticky_error || line_has_error(line));
-            let source = if self.sticky_error {
-                None
-            } else {
-                location.cloned()
-            };
+            let in_block = self.detect_errors && self.advance_error_block(line);
+            let line_is_error = self.detect_errors && (in_block || line_has_error(line));
+            let source = if in_block { None } else { location.cloned() };
             (self.emit)(
                 self.stream,
                 line,
@@ -234,6 +251,48 @@ impl<'a> MarkerParser<'a> {
                 source,
             );
         }
+    }
+
+    /// Moves the error-report state past `line`; whether the line is part
+    /// of a report.
+    fn advance_error_block(&mut self, line: &str) -> bool {
+        let text = line.trim_end_matches(['\n', '\r']);
+        // A crash report runs to the quiet, whatever it quotes: a panic
+        // message holding a traceback header must not end it at the next
+        // unindented line.
+        if self.error_block == ErrorBlock::Crash {
+            return true;
+        }
+        if text.to_lowercase().contains("traceback (most recent call last)") {
+            self.error_block = ErrorBlock::TracebackFrames;
+            return true;
+        }
+        match self.error_block {
+            ErrorBlock::Crash => unreachable!("handled above"),
+            ErrorBlock::TracebackFrames => {
+                // Frames and their source lines are indented; the first line
+                // that is not is the exception itself, the block's last.
+                if !text.is_empty() && !text.starts_with(char::is_whitespace) {
+                    self.error_block = ErrorBlock::TracebackEnd;
+                }
+                return true;
+            }
+            ErrorBlock::TracebackEnd => {
+                if text.trim().is_empty()
+                    || text.starts_with("During handling of the above exception")
+                    || text.starts_with("The above exception was the direct cause")
+                {
+                    return true;
+                }
+                self.error_block = ErrorBlock::None;
+            }
+            ErrorBlock::None => {}
+        }
+        if is_panic_line(line) {
+            self.error_block = ErrorBlock::Crash;
+            return true;
+        }
+        false
     }
 
     pub fn push(&mut self, chunk: &str) {
@@ -287,6 +346,9 @@ impl<'a> MarkerParser<'a> {
     /// the program has gone quiet: a prompt with no newline (`input("Name?
     /// ")`) is held until the next line otherwise, which is after it was
     /// answered. A marker arriving later then annotates nothing.
+    ///
+    /// Quiet also ends an error report: one is written in a single burst,
+    /// and what a still-running program prints after a pause is its own.
     pub fn release(&mut self) {
         let hold = match self.buffer.rfind(MARKER_START) {
             Some(index) if !self.buffer[index..].contains(MARKER_END) => index,
@@ -296,6 +358,7 @@ impl<'a> MarkerParser<'a> {
             let ready: String = self.buffer.drain(..hold).collect();
             self.emit_text(&ready, None);
         }
+        self.error_block = ErrorBlock::None;
     }
 
     pub fn flush(&mut self) {
@@ -417,9 +480,96 @@ mod tests {
     fn a_stray_control_character_is_not_a_marker_in_transit() {
         // \x1e in program output with no terminator: after the pending cap
         // it must stream as ordinary text instead of buffering forever.
-        let noise = format!("\u{1e}{}\n", "x".repeat(5000));
+        let noise = format!("\u{1e}{}\n", "x".repeat(MAX_PENDING_MARKER + 1000));
         let lines = collect(&[noise.as_str()], false);
         assert!(!lines.is_empty());
         assert!(lines.iter().all(|(_, _, location)| location.is_none()));
+    }
+
+    #[test]
+    fn a_handled_traceback_ends_at_its_exception_line() {
+        // A FastAPI server logs a handled exception and keeps serving: the
+        // lines after the traceback are ordinary logs again.
+        let text = "ERROR:    Exception in ASGI application\n\
+                    Traceback (most recent call last):\n  File \"app.py\", line 3, in f\n    raise KeyError('x')\n\
+                    KeyError: 'x'\n\
+                    \n\
+                    During handling of the above exception, another exception occurred:\n\
+                    \n\
+                    Traceback (most recent call last):\n  File \"app.py\", line 5, in g\n    raise ValueError('y')\n\
+                    ValueError: y\n\
+                    INFO:     127.0.0.1:5000 - \"GET / HTTP/1.1\" 500\n\
+                    hola\n\u{1e}ATOMIS_LOG:1:7:5\u{1f}";
+        let lines = collect(&[text], true);
+        let by_text = |needle: &str| lines.iter().find(|(line, _, _)| line.contains(needle)).expect(needle);
+        for needle in ["Exception in ASGI", "line 3", "KeyError: 'x'", "During handling", "line 5", "ValueError: y"] {
+            assert_eq!(by_text(needle).1, OutputCategory::Error, "{needle}");
+        }
+        assert_eq!(by_text("INFO:").1, OutputCategory::Program);
+        let hola = by_text("hola");
+        assert_eq!(hola.1, OutputCategory::Program);
+        assert_eq!(hola.2.as_ref().map(|l| l.line), Some(7), "annotated again");
+    }
+
+    #[test]
+    fn a_crash_report_lasts_until_the_stream_goes_quiet() {
+        // A Rust thread's panic does not end the process: its report is
+        // one burst, and what the program prints after a pause is its own.
+        let sink: Arc<Mutex<Vec<Emitted>>> = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&sink);
+        let mut parser = MarkerParser::new(
+            Stream::Stderr,
+            true,
+            HashMap::new(),
+            Box::new(move |_, chunk, category, location| {
+                out.lock().expect("sink").push((chunk.to_string(), category, location));
+            }),
+        );
+        parser.push("thread 'worker' panicked at src/main.rs:3:5:\nboom\nnote: run with `RUST_BACKTRACE=1`\n");
+        parser.release();
+        parser.push("still serving\n");
+        parser.flush();
+        let lines = sink.lock().expect("sink").clone();
+        assert!(lines[..3].iter().all(|(_, category, _)| *category == OutputCategory::Error), "{lines:?}");
+        assert_eq!((lines[3].0.as_str(), lines[3].1), ("still serving\n", OutputCategory::Program));
+    }
+
+    #[test]
+    fn loop_variables_may_be_any_identifier() {
+        for name in ["año", "$el", "r#type", "日本"] {
+            let marker = format!("x\n\u{1e}ATOMIS_LOG:1:3:5:2:1:{name}:2020\u{1f}");
+            let lines = collect(&[marker.as_str()], false);
+            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+            let info = lines[0].2.as_ref().and_then(|l| l.loop_info.as_ref()).expect(name);
+            assert_eq!((info.variable.as_str(), info.value.as_str()), (name, "2020"));
+        }
+        // The value may hold colons; the name never does.
+        let lines = collect(&["x\n\u{1e}ATOMIS_LOG:1:3:5:2:1:t:12:30:00\u{1f}"], false);
+        let info = lines[0].2.as_ref().and_then(|l| l.loop_info.as_ref()).expect("loop");
+        assert_eq!((info.variable.as_str(), info.value.as_str()), ("t", "12:30:00"));
+    }
+
+    #[test]
+    fn a_zig_sized_loop_marker_split_late_is_still_a_marker() {
+        // Zig's loop marker carries up to 4 KiB of value plus its header;
+        // line breaks inside it are what let the line holdback release a
+        // pending marker, so the cap is the only thing keeping it whole.
+        let value = format!("{}\n\n{}", "7".repeat(2048), "7".repeat(2046));
+        let marker = format!("row\n\u{1e}ATOMIS_LOG:1:3:5:2:1:i:{value}\u{1f}");
+        let split = marker.len() - 10;
+        let lines = collect(&[&marker[..split], &marker[split..]], false);
+        assert!(
+            lines.iter().all(|(line, _, _)| !line.contains("ATOMIS_LOG")),
+            "half a marker streamed out as text"
+        );
+    }
+
+    #[test]
+    fn a_panic_quoting_a_traceback_header_stays_a_crash() {
+        let lines = collect(
+            &["thread 'main' panicked at src/main.rs:2:5:\nTraceback (most recent call last):\nExit\nmore of the dump\n"],
+            true,
+        );
+        assert!(lines.iter().all(|(_, category, _)| *category == OutputCategory::Error), "{lines:?}");
     }
 }

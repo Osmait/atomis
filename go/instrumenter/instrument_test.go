@@ -237,3 +237,18 @@ func main() {
 		t.Fatalf("a selector condition should name its receiver:\n%s", result.Generated)
 	}
 }
+
+func TestAMentionInACommentDoesNotTurnInstrumentationOff(t *testing.T) {
+	source := "package main\n\nimport \"fmt\"\n\n// prints go through __atomis_log and __atomis_probe(...)\nfunc main() {\n\tx := 1\n\tfmt.Println(x)\n}\n"
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	if !strings.Contains(result.Generated, "; __atomis_probe(") || len(result.Probes) != 1 {
+		t.Fatalf("expected instrumentation:\n%s", result.Generated)
+	}
+	if !strings.Contains(result.Generated, "fmt.Println(x); __atomis_log(1, 1, 8, 2)") {
+		t.Fatalf("expected a print marker:\n%s", result.Generated)
+	}
+	again := Instrument(result.Generated, "file:///main.go", true, nil, 1)
+	if again.Generated != result.Generated {
+		t.Fatal("instrumented output must pass through unchanged")
+	}
+}
