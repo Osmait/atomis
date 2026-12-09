@@ -39,14 +39,20 @@ fn locks_downloaded_crates(lock: &str) -> bool {
 }
 
 /// Fills the workspace's own cargo cache once, for a workspace that has
-/// dependencies but no cache yet: one whose crates were fetched into the
-/// global cargo home before each workspace kept its own. Builds run
+/// dependencies its cache does not hold: one whose crates were fetched into
+/// the global cargo home before each workspace kept its own. Builds run
 /// offline, and only adding a dependency fetches, so without this such a
-/// workspace would never build again. A failure is left to the build,
-/// which reports the missing crate.
+/// workspace would never build again.
+///
+/// Done is a stamp written after a fetch succeeded, never the directory:
+/// an interrupted fetch (or the background test build) leaves it behind
+/// half full. An offline fetch first settles a cache that is complete
+/// without touching the network; only a failed one goes online. A failure
+/// is left to the build, which reports the missing crate, and is retried
+/// on the next run.
 async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) {
-    let cache = session.root.join(".cargo-home");
-    if cache.exists() {
+    let stamp = session.root.join(".cargo-home").join(".atomis-restored");
+    if stamp.exists() {
         return;
     }
     let Ok(lock) = crate::exec::beneath::read(&session.root, &session.root.join("Cargo.lock")).await else {
@@ -55,24 +61,33 @@ async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, canc
     if !locks_downloaded_crates(&String::from_utf8_lossy(&lock)) {
         return;
     }
-    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, &session.root);
-    env.push(("CARGO_NET_OFFLINE".into(), "false".into()));
-    let _ = supervisor::run(
-        "cargo",
-        &["fetch".into()],
-        RunOptions {
-            cwd: session.root.clone(),
-            limits: ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
-            cancel: cancel.clone(),
-            probe_fd: false,
-            env,
-            sandbox: session
-                .sandbox(settings)
-                .map(|policy| std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(&policy))),
-            callbacks: StreamCallbacks::default(),
-        },
-    )
-    .await;
+    let args = vec!["fetch".to_string()];
+    let fetch = |offline: bool| {
+        let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, &session.root);
+        env.push(("CARGO_NET_OFFLINE".into(), offline.to_string()));
+        let sandbox = session.sandbox(settings);
+        supervisor::run(
+            "cargo",
+            &args,
+            RunOptions {
+                cwd: session.root.clone(),
+                limits: ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
+                cancel: cancel.clone(),
+                probe_fd: false,
+                env,
+                sandbox: if offline {
+                    sandbox
+                } else {
+                    sandbox.map(|policy| std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(&policy)))
+                },
+                callbacks: StreamCallbacks::default(),
+            },
+        )
+    };
+    let complete = fetch(true).await.exit_code == Some(0) || fetch(false).await.exit_code == Some(0);
+    if complete && !cancel.is_cancelled() {
+        let _ = crate::exec::beneath::write(&session.root, &stamp, "", None).await;
+    }
 }
 
 /// Cargo locks its target directory for the whole build, so two builds
