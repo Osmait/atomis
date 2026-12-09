@@ -242,8 +242,10 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
     }
     if compile.exit_code != Some(0) {
         // An export file the cache trimmed reads like a broken import; the
-        // configuration is stale, not the program.
-        if compile.stderr.contains("could not import") && cached {
+        // configuration is stale, not the program. So does an import the
+        // scan above missed (a raw-string path), on a first build as well:
+        // the go command reads imports properly.
+        if compile.stderr.contains("could not import") {
             RESOLVED.lock().await.remove(build.root);
             return None;
         }
@@ -309,5 +311,47 @@ mod tests {
         let found = imports(&[source.to_string()]).expect("imports");
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["embed", "fmt", "os", "strings"]);
         assert!(imports(&["package main\nimport \"C\"\n".to_string()]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    /// The import scan misses an import in a raw string; the configuration
+    /// built from it then lacks a package and the compile says "could not
+    /// import". That is the scan's mistake, not the program's: go build
+    /// must get the session, on the first build as on a cached one.
+    #[tokio::test]
+    async fn a_missed_import_falls_back_to_go_build() {
+        if toolchain().await.is_none() {
+            return; // No Go on this machine: nothing to build with.
+        }
+        let root = std::env::temp_dir().join(format!("atomis-go-direct-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("go.mod"), "module atomis\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            root.join("generated/main.go"),
+            "package main\n\nimport \"fmt\"\nimport `net/url`\n\nfunc main() { fmt.Println(url.PathEscape(\"a b\")) }\n",
+        )
+        .unwrap();
+        let executable = root.join("target/main");
+        let cancel = CancellationToken::new();
+        let result = build(&Build {
+            root: &root,
+            executable: &executable,
+            env: Vec::new(),
+            sandbox: None,
+            cancel: &cancel,
+            timeout_ms: 120_000,
+            ldflags: &[],
+        })
+        .await;
+        forget(&root).await;
+        let _ = std::fs::remove_dir_all(&root);
+        if let Some(result) = result {
+            assert_eq!(result.exit_code, Some(0), "a bogus compile error: {}", result.stderr);
+        }
     }
 }
