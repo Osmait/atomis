@@ -576,12 +576,15 @@ fn allocatesUninitialized(tree: Ast, names: *const AllocatorNames, init_node: As
         return isAllocatorExpression(tree, names, receiver) or
             (call.ast.params.len != 0 and isTypeExpression(tree, call.ast.params[0]));
     };
-    if (std.mem.eql(u8, callee, "realloc")) return isAllocatorExpression(tree, names, receiver);
+    // `Allocator.realloc(old, n)`: whatever the receiver is (a call that
+    // returns an allocator included), two arguments is its shape, and the
+    // grown tail is undefined. A missed probe is the safe side.
+    if (std.mem.eql(u8, callee, "realloc"))
+        return isAllocatorExpression(tree, names, receiver) or call.ast.params.len == 2;
+    // A list's new slots are undefined until written, managed list (no
+    // allocator argument) or unmanaged alike.
     const list_slots = [_][]const u8{ "addOne", "addManyAsSlice", "addManyAsArray", "addManyAt" };
-    for (list_slots) |name| if (std.mem.eql(u8, callee, name)) {
-        for (call.ast.params) |argument| if (isAllocatorExpression(tree, names, argument)) return true;
-        return false;
-    };
+    for (list_slots) |name| if (std.mem.eql(u8, callee, name)) return true;
     return false;
 }
 
@@ -1480,4 +1483,24 @@ test "only allocator calls count as fresh allocations" {
     for ([_]usize{ 7, 8, 9, 15, 16 }) |line| try std.testing.expect(!lines[line]);
     // `Counter.create()` / `Counter.alloc(3)` return values like any call.
     for ([_]usize{ 17, 18, 19, 20 }) |line| try std.testing.expect(lines[line]);
+}
+
+test "slots of a managed list and a realloc through any receiver are not probed before they are written" {
+    const source: [:0]const u8 =
+        "const std = @import(\"std\");\n" ++
+        "fn getMemory() std.mem.Allocator { return std.heap.page_allocator; }\n" ++
+        "fn fill(list: *std.array_list.Managed([]const u8), bytes: [][]const u8) !void {\n" ++
+        "    const slots = try list.addManyAsSlice(1);\n" ++
+        "    slots[0] = \"safe\";\n" ++
+        "    const grown = try getMemory().realloc(bytes, 8);\n" ++
+        "    _ = grown;\n" ++
+        "}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///slots.zig", true, &.{}, 0);
+    var lines: [12]bool = @splat(false);
+    for (result.probes) |probe| {
+        if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
+    }
+    try std.testing.expect(!lines[3] and !lines[5]);
 }

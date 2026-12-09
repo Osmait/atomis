@@ -82,6 +82,9 @@ inline void emit(const char *id, int line, int col, const char *name,
 template <class T>
 constexpr bool is_char_array =
     std::extent_v<T> > 0 && std::rank_v<T> == 1 &&
+    // A volatile array cannot be read through `const char *`; it keeps
+    // the general path.
+    !std::is_volatile_v<std::remove_extent_t<T>> &&
     (std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, char> ||
      std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, signed char> ||
      std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, unsigned char>);

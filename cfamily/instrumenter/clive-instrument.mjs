@@ -55,7 +55,9 @@ export function scalarArrayType(qualType) {
  * undefined. It previews as text, but bounded by its length: `_Generic` sees
  * a bare `char *`, and a full array has no NUL to stop the string probe. */
 export function charArrayType(qualType) {
-	return /^(?:(?:const|volatile) )*char\[\d+\]$/.test(qualType ?? "")
+	// Not volatile: the bounded reader takes `const char *`, and reading a
+	// volatile object through it is undefined. Those keep the plain probe.
+	return /^(?:const )?char\[\d+\]$/.test(qualType ?? "")
 		? qualType
 		: undefined;
 }

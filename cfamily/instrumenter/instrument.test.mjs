@@ -117,6 +117,7 @@ test("scalarArrayType takes flat arrays of numbers only", () => {
 test("charArrayType takes flat arrays of plain char only", () => {
 	assert.equal(charArrayType("char[3]"), "char[3]");
 	assert.equal(charArrayType("const char[3]"), "const char[3]");
+	assert.equal(charArrayType("volatile char[3]"), undefined);
 	assert.equal(charArrayType("unsigned char[3]"), undefined);
 	assert.equal(charArrayType("signed char[3]"), undefined);
 	assert.equal(charArrayType("char[2][3]"), undefined);
@@ -591,4 +592,18 @@ int main() {
 	assert.equal(byName.raw.preview, "ef");
 	assert.equal(byName.bytes.preview, "gh");
 	assert.equal(byName.padded.preview, "i");
+});
+
+test("volatile char arrays still compile and run, in C and C++", (t) => {
+	for (const [file, language] of [["main.c", "c"], ["main.cpp", "cpp"]]) {
+		const built = buildAndRun(t, {
+			[file]: `int main(void) {
+	volatile char text[3] = {'a', 'b', 'c'};
+	return text[0] == 'a' ? 0 : 1;
+}
+`,
+		}, language);
+		if (!built) return;
+		assert.ok(built.probes.some((probe) => probe.name === "text"));
+	}
 });
