@@ -171,68 +171,13 @@ async fn serve_runtime(
     }
 
     let collab_forwarder = workspace.clone().map(|workspace| {
-        let mut changes = changes;
-        let outbox_tx = outbox_tx.clone();
-        let own_id = session.id.clone();
-        let shared_state = Arc::clone(&state);
-        let peer_session = Arc::clone(&session);
-        tokio::spawn(async move {
-            loop {
-                match changes.recv().await {
-                    Ok(crate::domain::collab::WorkspaceChange::Files { workspace: which, origin }) => {
-                        if which != workspace || origin == own_id { continue; }
-                        let lock = shared_state.collab.edit_lock(&workspace).await;
-                        let _guard = lock.lock().await;
-                        if let Ok(snapshot) = peer_session.refresh_files().await {
-                            let revision = shared_state.collab.revision(&workspace).await;
-                            if outbox_tx.send(ServerEvent::ProjectChanged { files: snapshot.files, revision }).is_err() { break; }
-                        }
-                    }
-                    Ok(crate::domain::collab::WorkspaceChange::Peers {
-                        workspace: which,
-                        count,
-                    }) => {
-                        if which != workspace {
-                            continue;
-                        }
-                        if outbox_tx
-                            .send(ServerEvent::WorkspacePeers {
-                                count: count as u32,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(crate::domain::collab::WorkspaceChange::Document {
-                        workspace: which,
-                        origin,
-                        path,
-                        source,
-                        revision,
-                    }) => {
-                        // Skip our own echo: we already have it on screen.
-                        if which != workspace || origin == own_id {
-                            continue;
-                        }
-                        if outbox_tx
-                            .send(ServerEvent::DocumentChanged {
-                                path,
-                                source,
-                                revision,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    // Lagged: this peer missed an edit it will pick up on the
-                    // next one, or on its next load. Keep listening.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
+        tokio::spawn(forward_workspace_changes(
+            changes,
+            workspace,
+            Arc::clone(&state),
+            Arc::clone(&session),
+            outbox_tx.clone(),
+        ))
     });
 
     // Preferences are not session state, so they arrive out of band: every
@@ -815,6 +760,86 @@ async fn handle_message(
     Ok(())
 }
 
+/// Relays what other sessions do in this session's workspace, until the
+/// connection's outbox closes.
+async fn forward_workspace_changes(
+    mut changes: tokio::sync::broadcast::Receiver<crate::domain::collab::WorkspaceChange>,
+    workspace: String,
+    shared_state: Arc<AppState>,
+    peer_session: Arc<Session>,
+    outbox_tx: tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+) {
+    let own_id = peer_session.id.clone();
+    // The files on disk and the revision they are at, read under the edit
+    // lock so the two agree.
+    let resync = || async {
+        let lock = shared_state.collab.edit_lock(&workspace).await;
+        let _guard = lock.lock().await;
+        match peer_session.refresh_files().await {
+            Ok(snapshot) => {
+                let revision = shared_state.collab.revision(&workspace).await;
+                outbox_tx.send(ServerEvent::ProjectChanged { files: snapshot.files, revision }).is_ok()
+            }
+            Err(_) => !outbox_tx.is_closed(),
+        }
+    };
+    loop {
+        match changes.recv().await {
+            Ok(crate::domain::collab::WorkspaceChange::Files { workspace: which, origin }) => {
+                if which != workspace || origin == own_id { continue; }
+                if !resync().await { break; }
+            }
+            Ok(crate::domain::collab::WorkspaceChange::Peers {
+                workspace: which,
+                count,
+            }) => {
+                if which != workspace {
+                    continue;
+                }
+                if outbox_tx
+                    .send(ServerEvent::WorkspacePeers {
+                        count: count as u32,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(crate::domain::collab::WorkspaceChange::Document {
+                workspace: which,
+                origin,
+                path,
+                source,
+                revision,
+            }) => {
+                // Skip our own echo: we already have it on screen.
+                if which != workspace || origin == own_id {
+                    continue;
+                }
+                if outbox_tx
+                    .send(ServerEvent::DocumentChanged {
+                        path,
+                        source,
+                        revision,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            // Lagged: whatever was missed may have been an edit to a file
+            // this client then edits on top of a revision it adopts from
+            // the next event, and a peer's change would be overwritten.
+            // So the client gets the files as they are now, and the
+            // revision they are at, as on any change it did not see.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                if !resync().await { break; }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 /// A write built on a revision that has moved on: says which revision is
 /// current, and refuses the edit — a refused file operation with the files
 /// the server now holds, so the client can undo it.
@@ -1287,5 +1312,54 @@ mod tests {
         let _vanished = connect(&url).await;
         until("the silent socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
         until("the silent socket is let go", || !session.runtime_connected.load(Ordering::SeqCst)).await;
+    }
+
+    /// A peer whose forwarder fell behind missed edits it can never get
+    /// back; pre-fix it just carried on, adopted the next event's revision,
+    /// and its next edit to a file it never saw change passed the stale
+    /// write check. It gets the files as they are now instead.
+    #[tokio::test]
+    async fn a_lagged_peer_is_given_the_files_as_they_are_now() {
+        use crate::domain::collab::WorkspaceChange;
+        let state = Arc::new(AppState::new(None));
+        let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
+        tokio::fs::write(root.join("src").join("main.zig"), "from the peer").await.unwrap();
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let mut session = Arc::into_inner(session).expect("sole owner");
+        session.workspace_id = Some("w".into());
+        let session = Arc::new(session);
+
+        let (changes, receiver) = tokio::sync::broadcast::channel(2);
+        let edit = |revision| WorkspaceChange::Document {
+            workspace: "w".into(),
+            origin: "peer".into(),
+            path: "main.zig".into(),
+            source: format!("edit {revision}"),
+            revision,
+        };
+        // Five edits into room for two: the first three are lost.
+        for revision in 1..=5 {
+            changes.send(edit(revision)).unwrap();
+        }
+        drop(changes);
+        let (outbox, mut events) = tokio::sync::mpsc::unbounded_channel();
+        forward_workspace_changes(receiver, "w".into(), state, session, outbox).await;
+
+        match events.recv().await {
+            Some(ServerEvent::ProjectChanged { files, .. }) => {
+                assert_eq!(files.iter().map(|file| file.source.as_str()).collect::<Vec<_>>(), ["from the peer"]);
+            }
+            other => panic!("a lagged peer must be resynced first, got {other:?}"),
+        }
+        // What it did not miss still arrives.
+        let rest: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                ServerEvent::DocumentChanged { revision, .. } => revision,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(rest, [4, 5]);
+        tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }
