@@ -839,7 +839,9 @@ impl LspProxy {
                 if std::mem::take(&mut handshake.swallow_initialized) {
                     return None;
                 }
-                handshake.initialized_sent = true;
+                drop(state);
+                self.send_initialized(message).await;
+                return None;
             }
             Some("textDocument/didOpen") => {
                 if let Some(uri) = uri() {
@@ -863,6 +865,25 @@ impl LspProxy {
         drop(state);
         self.to_server(message).await;
         None
+    }
+
+    /// The editor's `initialized`, recorded as the server's only once it is
+    /// queued: a pump aborted while the server was slow to read leaves the
+    /// next editor's to go through.
+    async fn send_initialized(&self, message: &Value) {
+        let (generation, stdin) = {
+            let state = self.state.lock().await;
+            (state.generation, state.stdin.clone())
+        };
+        let Some(stdin) = stdin else { return };
+        let frame = LspFramer::frame(message);
+        let Some(permit) = stdin.reserve(frame.len()).await else { return };
+        let mut state = self.state.lock().await;
+        if state.generation != generation {
+            return;
+        }
+        state.handshake.initialized_sent = true;
+        permit.send(frame);
     }
 
     async fn forget_document(&self, generation: u64, uri: &str) {
@@ -1567,6 +1588,27 @@ mod proxy_tests {
         // to its own initialize.
         assert_eq!(received(&mut editor).await, answer);
         proxy.close().await;
+    }
+
+    /// The editor's initialized was recorded as the server's before it was
+    /// queued: a pump aborted while the server was slow to read left the
+    /// mark without the notification, and the next editor's was swallowed.
+    #[tokio::test]
+    async fn an_initialized_that_never_left_is_not_counted() {
+        let proxy = proxy();
+        proxy.state.lock().await.handshake.result = Some(serde_json::json!({ "capabilities": {} }));
+        let _frames = stalled_stdin(&proxy).await;
+        let sent = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                proxy
+                    .editor_sent(&serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sent.abort();
+        assert!(!proxy.state.lock().await.handshake.initialized_sent);
     }
 
     #[tokio::test]
