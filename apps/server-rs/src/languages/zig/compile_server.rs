@@ -145,34 +145,15 @@ pub async fn eligible(session_id: &str, root: &Path) -> bool {
     !declares_dependencies(&manifest)
 }
 
-/// A manifest whose `.dependencies` names any package (by `.url` or
-/// `.path`): those are wired into the module by `build.zig`. Only the
-/// block itself is searched — the rest of the file once was, and the
-/// template's `.paths` after an emptied `.dependencies = .{}` (an add and
-/// a remove) kept every later run on the slow classic build.
+/// A manifest whose `.dependencies` names any package: those are wired
+/// into the module by `build.zig`. Only the block itself is searched — the
+/// rest of the file once was, and the template's `.paths` after an emptied
+/// `.dependencies = .{}` (an add and a remove) kept every later run on the
+/// slow classic build. Scanned as the dependency list is: a `}` in a
+/// comment (`.dependencies = .{ // }`) once closed the block early, and the
+/// package on the next line was compiled for without its module.
 fn declares_dependencies(manifest: &str) -> bool {
-    let Some((_, rest)) = manifest.split_once(".dependencies") else {
-        return false;
-    };
-    let Some(open) = rest.find('{') else {
-        return false;
-    };
-    let mut depth = 0usize;
-    for (index, c) in rest[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    let block = &rest[open + 1..open + index];
-                    return block.contains(".url") || block.contains(".path") || block.contains(".hash");
-                }
-            }
-            _ => {}
-        }
-    }
-    // Unbalanced: let the classic build make sense of it.
-    true
+    crate::languages::deps::zon_names_dependencies(manifest)
 }
 
 /// The compiler refuses a program that needs libc when it was not asked
@@ -752,6 +733,16 @@ mod tests {
         assert!(declares_dependencies(
             ".{ .dependencies = .{ .zap = .{ .url = \"https://x\", .hash = \"1220\" } } }"
         ));
+        // A brace in a comment or a string closes nothing.
+        assert!(declares_dependencies(
+            ".{\n    .dependencies = .{ // }\n        .zap = .{ .url = \"https://x\", .hash = \"1220\" },\n    },\n}\n"
+        ));
+        assert!(declares_dependencies(
+            ".{ .dependencies = .{ .@\"}\" = .{ .url = \"https://x/}\", .hash = \"1220\" } } }"
+        ));
+        assert!(!declares_dependencies(".{ .dependencies = .{ // .zap = .{ .url = \"https://x\" },\n }, }"));
+        // Unbalanced: the classic build makes sense of it.
+        assert!(declares_dependencies(".{ .dependencies = .{ .zap = .{ .url = \"https://x\" }"));
         assert!(wants_libc("main.zig:1:1: error: dependency on libc must be explicitly specified in the build command"));
         assert!(!wants_libc("main.zig:1:1: error: expected expression"));
     }

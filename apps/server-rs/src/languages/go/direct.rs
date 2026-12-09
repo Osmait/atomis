@@ -23,8 +23,9 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::sandbox::SandboxPolicy;
 use crate::exec::supervisor::{self, ProcessLimits, ProcessResult, RunOptions, StreamCallbacks};
 
-/// Per session root: the import set the stored configuration was built
-/// for. The file itself lives in the session's target directory.
+/// Per session root: the go.mod and the import set the stored
+/// configuration was built for. The file itself lives in the session's
+/// target directory.
 static RESOLVED: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static TOOLCHAIN: tokio::sync::OnceCell<Option<Toolchain>> = tokio::sync::OnceCell::const_new();
 
@@ -201,7 +202,10 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
     let imports = imports(&sources)?;
     let target = build.root.join("target");
     let importcfg = target.join("importcfg");
-    let key = imports.iter().cloned().collect::<Vec<_>>().join(" ");
+    // go.mod as written, not the `-lang` taken from it: `go 1.22` raised to
+    // `go 1.22.13` compiles with the same `-lang`, and only `go list`
+    // holds the toolchain to the new minimum.
+    let key = format!("{go_mod}\0{}", imports.iter().cloned().collect::<Vec<_>>().join(" "));
 
     let mut started_ms = 0.0;
     let cached = RESOLVED.lock().await.get(build.root).is_some_and(|stored| *stored == key) && importcfg.exists();
@@ -372,5 +376,49 @@ mod build_tests {
         if let Some(result) = result {
             assert_eq!(result.exit_code, Some(0), "a bogus compile error: {}", result.stderr);
         }
+    }
+
+    /// A `go` directive raised past the toolchain at the patch level keeps
+    /// its `-lang`, but the go command refuses the module: the cached
+    /// configuration must not let it compile as before.
+    #[tokio::test]
+    async fn a_raised_go_directive_is_checked_again() {
+        if toolchain().await.is_none() {
+            return; // No Go on this machine: nothing to build with.
+        }
+        let root = std::env::temp_dir().join(format!("atomis-go-direct-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("go.mod"), "module atomis\n\ngo 1.22\n").unwrap();
+        std::fs::write(root.join("generated/main.go"), "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(1) }\n").unwrap();
+        let executable = root.join("target/main");
+        let cancel = CancellationToken::new();
+        let session = Build {
+            root: &root,
+            executable: &executable,
+            // As a run's: no toolchain download, no fetch.
+            env: vec![("GOTOOLCHAIN".into(), "local".into()), ("GOPROXY".into(), "off".into())],
+            sandbox: None,
+            cancel: &cancel,
+            timeout_ms: 120_000,
+            ldflags: &[],
+        };
+        let first = build(&session).await;
+        // The installed toolchain's own minor, at a patch level it is not.
+        let output = std::process::Command::new("go").args(["env", "GOVERSION"]).output().unwrap();
+        let version = String::from_utf8_lossy(&output.stdout).trim().trim_start_matches("go").to_string();
+        let mut parts = version.split('.');
+        let (major, minor) = (parts.next().unwrap().to_string(), parts.next().unwrap().to_string());
+        let minor: String = minor.chars().take_while(char::is_ascii_digit).collect();
+        std::fs::write(root.join("go.mod"), format!("module atomis\n\ngo {major}.{minor}.999\n")).unwrap();
+        let second = build(&session).await;
+        forget(&root).await;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(first.map(|result| result.exit_code), Some(Some(0)), "the plain module builds directly");
+        assert!(
+            second.as_ref().is_none_or(|result| result.exit_code != Some(0)),
+            "built past go.mod's minimum: {:?}",
+            second.map(|result| result.stderr)
+        );
     }
 }
