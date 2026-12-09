@@ -37,11 +37,13 @@ export const MAX_TYPED_INPUT_BYTES = 64 * 1024;
  */
 export const RUNTIME_REPLACED_CLOSE_CODE = 4409;
 /**
- * The close code of a runtime socket whose session's workspace was deleted
- * (protocol.rs WORKSPACE_DELETED_CLOSE_CODE): there is nothing to reconnect
- * to, and recovering the session would only be refused.
+ * The close code of a runtime socket whose session's workspace is being
+ * deleted (protocol.rs WORKSPACE_DELETING_CLOSE_CODE). Not the end: the
+ * deletion can still fail. The client goes on as after any drop, and
+ * recovering the session tells it how it ended — refused as gone, or a new
+ * session of the workspace that is there after all.
  */
-export const WORKSPACE_DELETED_CLOSE_CODE = 4410;
+export const WORKSPACE_DELETING_CLOSE_CODE = 4411;
 
 export const runStates = [
 	"idle",

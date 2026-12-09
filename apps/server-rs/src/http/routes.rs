@@ -134,11 +134,14 @@ pub(crate) async fn create_session(
             Err(error) => internal(error),
         },
         // A workspace that is not there is a 404, so a client can tell
-        // "gone, forget it" from "failed, try again".
-        Err(error) => if matches!(error.as_str(), "Unknown workspace" | "Invalid workspace id") {
-            ApiError::NotFound(error).into_response()
-        } else {
-            internal(error)
+        // "gone, forget it" from "failed, try again" — and one being
+        // deleted a 503: the deletion may yet fail and leave it there.
+        Err(error) => match error.as_str() {
+            "Unknown workspace" | "Invalid workspace id" => ApiError::NotFound(error).into_response(),
+            _ if error == crate::domain::workspace::WorkspaceError::Deleting.to_string() => {
+                ApiError::Unavailable(error).into_response()
+            }
+            _ => internal(error),
         },
     }
 }
@@ -388,12 +391,14 @@ fn internal(error: String) -> Response {
 }
 
 /// A failed request, by whose fault it was: the client's (400), a
-/// workspace that is not there (404), or the server's (500). Only the last
-/// is logged — it is the one nobody but the server can explain.
+/// workspace that is not there (404), one that is busy for a moment (503,
+/// to ask again), or the server's (500). Only the last is logged — it is
+/// the one nobody but the server can explain.
 #[derive(Debug)]
 pub(crate) enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Unavailable(String),
     Internal(String),
 }
 
@@ -402,6 +407,14 @@ impl IntoResponse for ApiError {
         let (status, error) = match self {
             ApiError::BadRequest(error) => (StatusCode::BAD_REQUEST, error),
             ApiError::NotFound(error) => (StatusCode::NOT_FOUND, error),
+            ApiError::Unavailable(error) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(axum::http::header::RETRY_AFTER, "1")],
+                    Json(json!({ "error": error })),
+                )
+                    .into_response();
+            }
             ApiError::Internal(error) => {
                 tracing::error!(%error, "request failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, error)
@@ -418,6 +431,7 @@ impl From<crate::domain::workspace::WorkspaceError> for ApiError {
             // The same answer `create_session` gives: gone, forget it.
             WorkspaceError::InvalidId | WorkspaceError::Unknown => ApiError::NotFound(error.to_string()),
             WorkspaceError::Invalid(message) => ApiError::BadRequest(message.to_string()),
+            WorkspaceError::Deleting => ApiError::Unavailable(error.to_string()),
             WorkspaceError::Unreadable | WorkspaceError::Io(_) => ApiError::Internal(error.to_string()),
         }
     }
@@ -590,6 +604,24 @@ mod tests {
         // The name is the client's to fix, whether or not the workspace exists.
         let (status, error) = error_of(rename_workspace(State(state()), Path(missing), same_origin(), rename("  ")).await).await;
         assert_eq!((status, error.as_str()), (StatusCode::BAD_REQUEST, "A workspace needs a name"));
+    }
+
+    /// A session asked for while its workspace is being deleted used to
+    /// get a 404, and the web forgot the workspace on it — though the
+    /// deletion could still fail and leave it there.
+    #[tokio::test]
+    async fn a_session_of_a_workspace_being_deleted_is_a_503_to_retry() {
+        let state = state();
+        let id = crate::util::random_hex(16);
+        let deletion = state.sessions.delete_workspace(&id).await;
+        let response = create_session(State(Arc::clone(&state)), same_origin(), Some(Json(json!({ "workspace": id })))).await;
+        assert_eq!(response.headers().get(axum::http::header::RETRY_AFTER).map(|value| value.as_bytes()), Some(&b"1"[..]));
+        let (status, error) = error_of(response).await;
+        assert_eq!((status, error.as_str()), (StatusCode::SERVICE_UNAVAILABLE, "This workspace is being deleted"));
+        drop(deletion);
+        // Over: a workspace that is not there is gone again.
+        let (status, _) = error_of(create_session(State(state), same_origin(), Some(Json(json!({ "workspace": id })))).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[test]

@@ -7,13 +7,14 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
-import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE } from "@atomis/protocol";
+import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETING_CLOSE_CODE } from "@atomis/protocol";
 import {
 	runtimeLimitRefusal,
 	HIDDEN_PAUSE_MS,
 	INACTIVE_PAUSE_MS,
 	shouldPauseForIdle,
 	useRuntimeSocket,
+	WorkspaceGoneError,
 } from "./useRuntimeSocket.js";
 
 interface SentMessage {
@@ -558,23 +559,69 @@ describe("useRuntimeSocket", () => {
 		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("reload"));
 	});
 
-	test("a socket whose workspace was deleted neither reconnects nor tries to recover the session", async () => {
+	test("a socket closed for its workspace's deletion waits for the outcome: stays down once it is gone", async () => {
 		vi.useFakeTimers();
-		const fetch = vi.fn();
+		// Still stopping the workspace's sessions: this one is alive. Then
+		// it is gone, and so is the workspace.
+		const fetch = vi.fn().mockResolvedValueOnce({ status: 200 }).mockResolvedValue({ status: 404 });
 		vi.stubGlobal("fetch", fetch);
 		const setStatus = vi.fn();
 		const handleRuntimeEvent = vi.fn();
-		const recover = vi.fn().mockResolvedValue(undefined);
+		const recover = vi.fn().mockRejectedValue(new WorkspaceGoneError());
 		const { socket, options } = mount(recover, { setStatus, handleRuntimeEvent });
 		options.versionRef.current = 3;
 		act(() => socket()?.opens());
-		act(() => socket()?.disconnects(WORKSPACE_DELETED_CLOSE_CODE));
+		act(() => socket()?.disconnects(WORKSPACE_DELETING_CLOSE_CODE));
+		// Not the end yet: the deletion may fail.
+		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("being deleted"));
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(FakeWebSocket.instances).toHaveLength(2);
+		act(() => socket()?.disconnects(WORKSPACE_DELETING_CLOSE_CODE));
+		await act(() => vi.advanceTimersByTimeAsync(2000));
+		// Pre-fix a recovery refused as gone was retried forever, saying
+		// "Recovery pending".
+		expect(recover).toHaveBeenCalledTimes(1);
 		expect(handleRuntimeEvent).toHaveBeenCalledWith({ type: "run.state", documentVersion: options.versionRef.current, state: "cancelled" });
+		expect(setStatus).toHaveBeenLastCalledWith("This workspace was deleted — open another one to go on");
 		await act(() => vi.advanceTimersByTimeAsync(60_000));
-		expect(FakeWebSocket.instances).toHaveLength(1);
-		expect(fetch).not.toHaveBeenCalled();
-		expect(recover).not.toHaveBeenCalled();
-		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("deleted"));
+		expect(FakeWebSocket.instances).toHaveLength(2);
+		expect(recover).toHaveBeenCalledTimes(1);
+	});
+
+	test("a socket closed for a deletion that failed gets its session back", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 404 }));
+		const recover = vi.fn().mockResolvedValue(undefined);
+		const setStatus = vi.fn();
+		const { socket } = mount(recover, { setStatus, workspace: "w" });
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(WORKSPACE_DELETING_CLOSE_CODE));
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		// Pre-fix the 4410 it was sent left it down for good, though the
+		// workspace was still there.
+		expect(recover).toHaveBeenCalledTimes(1);
+		expect(setStatus).not.toHaveBeenCalledWith(expect.stringContaining("was deleted"));
+	});
+
+	test("a tab paused while its workspace was deleted says so when it wakes", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 404 }));
+		const setStatus = vi.fn();
+		const recover = vi.fn().mockRejectedValue(new WorkspaceGoneError());
+		const { socket } = mount(recover, { setStatus, workspace: "w" });
+		act(() => socket()?.opens());
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
+		act(() => hide(false));
+		// The session went with the workspace: the server refuses the socket.
+		expect(FakeWebSocket.instances).toHaveLength(2);
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(2000));
+		expect(recover).toHaveBeenCalledTimes(1);
+		// Pre-fix: "Recovery pending: …", retried forever.
+		expect(setStatus).toHaveBeenLastCalledWith("This workspace was deleted — open another one to go on");
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		expect(FakeWebSocket.instances).toHaveLength(2);
 	});
 
 	test("a replaced socket stays down through an idle pause and the wake after it", async () => {

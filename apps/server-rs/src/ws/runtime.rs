@@ -10,7 +10,7 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
-    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE,
+    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETING_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
 use crate::domain::session::{SeatRefusal, Session, SessionSettings};
@@ -27,7 +27,7 @@ fn run_disabled_message(language: Language) -> String {
     )
 }
 
-const WORKSPACE_DELETED_REASON: &str = "This workspace was deleted";
+const WORKSPACE_DELETING_REASON: &str = "This workspace is being deleted";
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
 /// blip can pick it back up instead of losing the workspace.
@@ -93,7 +93,7 @@ async fn serve_runtime(
     let lease = match session.runtime_seat.take(tab.as_deref()).await {
         Ok(lease) => lease,
         Err(SeatRefusal::Evicted) => {
-            close_with(socket, WORKSPACE_DELETED_CLOSE_CODE, WORKSPACE_DELETED_REASON).await;
+            close_with(socket, WORKSPACE_DELETING_CLOSE_CODE, WORKSPACE_DELETING_REASON).await;
             return;
         }
         Err(SeatRefusal::Replaced | SeatRefusal::Displaced) => {
@@ -334,10 +334,12 @@ async fn serve_runtime(
     preferences.abort();
     if replaced {
         // Told, so it does not reconnect and take the session back — or,
-        // its workspace deleted, try to bring it back. A peer that is
-        // really gone never reads it; the wait is bounded.
+        // its workspace being deleted, why it lost it: whether for good is
+        // known only once the deletion is done, and the client learns it
+        // then, recovering the session. A peer that is really gone never
+        // reads it; the wait is bounded.
         let frame = if session.runtime_seat.is_evicted() {
-            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETED_CLOSE_CODE, reason: WORKSPACE_DELETED_REASON.into() }
+            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETING_CLOSE_CODE, reason: WORKSPACE_DELETING_REASON.into() }
         } else {
             axum::extract::ws::CloseFrame { code: RUNTIME_REPLACED_CLOSE_CODE, reason: REPLACED_REASON.into() }
         };
@@ -1387,7 +1389,10 @@ mod tests {
 
     /// Deleting a workspace ended its sessions but not the runtime socket
     /// attached to one: its run went on, writing into the directory being
-    /// removed and listening on a port handed back to the pool.
+    /// removed and listening on a port handed back to the pool. The socket
+    /// is told the workspace is being deleted — a code it recovers from,
+    /// since the removal may yet fail. Pre-fix it was told the workspace
+    /// was deleted (4410), and stayed down even when it was not.
     #[tokio::test]
     async fn deleting_a_workspace_stops_its_run_and_tells_the_socket_why() {
         let state = Arc::new(AppState::new(None));
@@ -1422,7 +1427,7 @@ mod tests {
             match next_frame(&mut client).await {
                 Some(Frame::Text(_)) => continue,
                 Some(Frame::Close(Some(frame))) => {
-                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE);
+                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETING_CLOSE_CODE);
                     break;
                 }
                 other => panic!("the socket must be told its workspace is gone, got {other:?}"),
@@ -1431,7 +1436,7 @@ mod tests {
         // One that authenticated just before is turned away the same way.
         let mut late = connect(&url).await;
         match next_frame(&mut late).await {
-            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE),
+            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETING_CLOSE_CODE),
             other => panic!("a late socket must be refused, got {other:?}"),
         }
     }

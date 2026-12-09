@@ -5,7 +5,7 @@ import {
 	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	RUNTIME_REPLACED_CLOSE_CODE,
-	WORKSPACE_DELETED_CLOSE_CODE,
+	WORKSPACE_DELETING_CLOSE_CODE,
 	type CreateSessionResponse,
 	type Language,
 	type RuntimeServerEvent,
@@ -88,6 +88,18 @@ function newTabId(): string {
 	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/**
+ * What `onSessionExpired` rejects with when the session's workspace is gone
+ * for good — deleted, from this tab or another: nothing is left to recover,
+ * and the tab stays down saying so.
+ */
+export class WorkspaceGoneError extends Error {
+	constructor() {
+		super("This workspace was deleted");
+		this.name = "WorkspaceGoneError";
+	}
+}
+
 /** Applied locally before the server answers, and undone if it refuses. */
 const FILE_OPERATIONS = new Set(["file.create", "file.rename", "file.delete"]);
 
@@ -142,7 +154,8 @@ interface RuntimeSocketOptions {
 	lspClientsRef: React.RefObject<Partial<Record<Language, LspClient>>>;
 	setStatus: (status: string) => void;
 	/** Called with the paths of local work the expired session never
-	 * confirmed; that work is replayed once the replacement opens. */
+	 * confirmed; that work is replayed once the replacement opens. Rejects
+	 * with `WorkspaceGoneError` when the session's workspace is gone. */
 	onSessionExpired?: (dirty: readonly string[]) => Promise<void>;
 	/** True while a run is in flight: an idle tab does not let go then. */
 	busyRef?: React.RefObject<boolean>;
@@ -198,10 +211,10 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	/** Closed for idleness; reopens at the first sign of someone. */
 	const [paused, setPaused] = useState(false);
 	const pausedRef = useRef(false);
-	/** A newer connection took this session over: nothing reconnects —
-	 * not a retry, not an idle wake, not an effect re-run — until the
-	 * session changes. Reconnecting would take it back, and the two would
-	 * trade it forever. */
+	/** A newer connection took this session over, or its workspace is
+	 * gone: nothing reconnects — not a retry, not an idle wake, not an
+	 * effect re-run — until the session changes. Reconnecting would take it
+	 * back, and the two would trade it forever; or find nothing there. */
 	const [replaced, setReplaced] = useState(false);
 	const replacedRef = useRef(false);
 	/** Between an idle tab waking and its socket opening. */
@@ -590,29 +603,33 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// left "installing", the idle pause would never let the tab sleep.
 			handleRuntimeEvent({ type: "deps.state", state: "idle" });
 
-			// A newer connection to this session took it over. Reconnecting
-			// would take it back, and the two would trade it forever. Or the
-			// workspace was deleted, from here or elsewhere: nothing is left
-			// to reconnect to. Either way the socket stays down.
-			const deleted = event.code === WORKSPACE_DELETED_CLOSE_CODE;
-			if (event.code === RUNTIME_REPLACED_CLOSE_CODE || deleted) {
+			/** For good, until the session changes. */
+			const stayDown = (status: string): void => {
 				replacedRef.current = true;
 				setReplaced(true);
 				// The server stopped this connection's run without a word,
 				// and nothing will come to say so: a tab left on "running"
 				// would go on treating a dead program as serving.
 				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
-				setStatus(deleted
-					? "This workspace was deleted — open another one to go on"
-					: "Runtime taken over by another connection to this session — reload to reconnect");
+				setStatus(status);
+			};
+			// A newer connection to this session took it over. Reconnecting
+			// would take it back, and the two would trade it forever.
+			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
+				stayDown("Runtime taken over by another connection to this session — reload to reconnect");
 				return;
 			}
 
 			const attempt = (retryRef.current += 1);
 			const delay = Math.min(1000 * 2 ** (attempt - 1), MAX_RETRY_MS);
-			setStatus(
-				`Runtime disconnected — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt})`,
-			);
+			// The workspace is being deleted, from here or elsewhere. Not
+			// the end yet: the deletion can fail. Reconnecting as after any
+			// drop finds out — the session's recovery is refused as gone
+			// once the deletion is done, or reopens the workspace if it
+			// failed.
+			setStatus(event.code === WORKSPACE_DELETING_CLOSE_CODE
+				? `This workspace is being deleted — checking again in ${Math.round(delay / 1000)}s`
+				: `Runtime disconnected — reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt})`);
 			retryTimerRef.current = setTimeout(() => {
 				void (async () => {
 					if (onSessionExpired) {
@@ -638,7 +655,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 								finally { recoveringRef.current = false; }
 							}
 						} catch (error) {
-							if (!disposed) setStatus(`Recovery pending: ${error instanceof Error ? error.message : String(error)}`);
+							if (disposed) return;
+							// Deleted: nothing to reconnect to, and recovering
+							// again would only be refused again.
+							if (error instanceof WorkspaceGoneError) {
+								stayDown("This workspace was deleted — open another one to go on");
+								return;
+							}
+							setStatus(`Recovery pending: ${error instanceof Error ? error.message : String(error)}`);
 						}
 					}
 					if (!disposed) setReconnect(previous => previous + 1);

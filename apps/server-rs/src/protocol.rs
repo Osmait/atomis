@@ -19,9 +19,11 @@ pub const MAX_TYPED_INPUT_BYTES: usize = 64 * 1024;
 /// The close code of a runtime socket that a newer one for the same
 /// session replaced: the client must not reconnect and take it back.
 pub const RUNTIME_REPLACED_CLOSE_CODE: u16 = 4409;
-/// The close code of a runtime socket whose session's workspace was
-/// deleted: there is nothing left to reconnect to.
-pub const WORKSPACE_DELETED_CLOSE_CODE: u16 = 4410;
+/// The close code of a runtime socket whose session's workspace is being
+/// deleted. Not the end: the deletion can still fail. The client goes on
+/// as after any drop, and recovering the session tells it how it ended —
+/// the workspace gone (404), or there after all, in a new session.
+pub const WORKSPACE_DELETING_CLOSE_CODE: u16 = 4411;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
