@@ -7,10 +7,12 @@ log markers ride the same stream objects `print` uses so ordering is exact.
 """
 
 import builtins
+import io
 import json
 import os
 import reprlib
 import sys
+import threading
 
 _MAX_PREVIEW = 512
 _MARKER_START = "\x1e"
@@ -92,10 +94,7 @@ def _log(fd, file_id, line, column):
         pass
 
 
-def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
-    stream = _stream(fd)
-    if stream is None:
-        return
+def _loop_marker(file_id, line, column, loop_line, loop_column, variable, value):
     preview = _preview_of(value)
     preview, _ = _truncate(preview)
     # The marker travels in-band on stdout: a preview carrying the marker's
@@ -106,15 +105,62 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
         .replace(_MARKER_END, "?")
         .replace("\n", "\\n")
     )
+    return (
+        f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
+        f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
+    )
+
+
+def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    stream = _stream(fd)
+    if stream is None:
+        return
+    marker = _loop_marker(file_id, line, column, loop_line, loop_column, variable, value)
     try:
-        stream.write(
-            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
-            f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
-        )
+        stream.write(marker)
     except Exception:  # noqa: BLE001
         pass
+
+
+# Reentrant: a signal handler that prints runs on the thread holding it.
+_print_lock = threading.RLock()
+
+
+def _marked_print(fd, marker):
+    """`print`, writing its text and the source marker in ONE write under a
+    lock. `print` itself writes each argument, separator and ending apart,
+    and the marker came after: threads printing at once interleaved them,
+    and a line took another's location and loop value."""
+
+    def marked_print(*args, sep=" ", end="\n", file=None, flush=False):
+        stream = _stream(fd)
+        target = sys.stdout if file is None else file
+        if stream is None or target is not stream:
+            # A stream of the program's own: the plain print, no marker.
+            return builtins.print(*args, sep=sep, end=end, file=file, flush=flush)
+        text = io.StringIO()
+        builtins.print(*args, sep=sep, end=end, file=text)
+        with _print_lock:
+            stream.write(text.getvalue() + marker)
+            if flush:
+                stream.flush()
+        return None
+
+    return marked_print
+
+
+def _print(fd, file_id, line, column):
+    return _marked_print(fd, f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}")
+
+
+def _print_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    return _marked_print(
+        fd, _loop_marker(file_id, line, column, loop_line, loop_column, variable, value)
+    )
 
 
 builtins._atomis_probe = _probe
 builtins._atomis_log = _log
 builtins._atomis_log_loop = _log_loop
+builtins._atomis_print = _print
+builtins._atomis_print_loop = _print_loop

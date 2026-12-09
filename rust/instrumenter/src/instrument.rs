@@ -102,6 +102,11 @@ struct Collector<'a> {
     manual_ids: &'a [String],
     probes: Vec<Probe>,
     insertions: Vec<(usize, String)>,
+    /// `(start, end, text)`: source bytes `start..end` the text replaces.
+    replacements: Vec<(usize, usize, String)>,
+    /// Print macros the program defines itself (`macro_rules! println`),
+    /// which a rewritten call would bypass.
+    own_macros: Vec<String>,
     loops: Vec<LoopMeta>,
     loop_counter: usize,
     test_depth: usize,
@@ -508,6 +513,42 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
                 (meta.line, meta.column, variable, meta.shadow.clone())
             })
         });
+        // print!/println!/eprint!/eprintln! become the runtime's, which
+        // formats the text and writes it with its marker under the
+        // stream's lock: a marker written after the print raced every
+        // other thread's output, and a line took another's location.
+        // `println!("{x}")` → `crate::atomis_print!(1, true, 7, 3, 5; "{x}")`.
+        // (`dbg!` returns its value and names its own location: it keeps
+        // the marker after it.)
+        let path_start = stmt_macro
+            .mac
+            .path
+            .leading_colon
+            .map(|colon| colon.span().byte_range().start)
+            .or_else(|| stmt_macro.mac.path.segments.first().map(|first| first.ident.span().byte_range().start));
+        let path_end = segment.ident.span().byte_range().end;
+        let open = stmt_macro.mac.delimiter.span().open().byte_range().end;
+        if macro_name != "dbg" && !self.own_macros.contains(&macro_name) {
+            if let Some(path_start) = path_start {
+                let newline = macro_name.ends_with("ln");
+                let (target, meta) = match &enclosing {
+                    Some((lline, lcolumn, variable, shadow)) => (
+                        "crate::atomis_print_loop",
+                        format!(
+                            "{fd}, {newline}, {file}, {line}, {column}, {lline}, {lcolumn}, \"{variable}\", captured &{shadow}; ",
+                            file = self.file_id,
+                        ),
+                    ),
+                    None => (
+                        "crate::atomis_print",
+                        format!("{fd}, {newline}, {file}, {line}, {column}; ", file = self.file_id),
+                    ),
+                };
+                self.replacements.push((path_start, path_end, target.to_string()));
+                self.insertions.push((open, meta));
+                return;
+            }
+        }
         let insertion = match enclosing {
             // `captured &shadow`, never `&variable`: the preview was taken
             // at the top of the body, so a print after the variable moved
@@ -545,6 +586,8 @@ pub fn instrument(
     if source.contains("crate::atomis_probe!(")
         || source.contains("crate::atomis_log!(")
         || source.contains("crate::atomis_log_loop!(")
+        || source.contains("crate::atomis_print!(")
+        || source.contains("crate::atomis_print_loop!(")
     {
         return Output {
             generated: Some(source.to_string()),
@@ -581,6 +624,12 @@ pub fn instrument(
         manual_ids,
         probes: Vec::new(),
         insertions: Vec::new(),
+        replacements: Vec::new(),
+        own_macros: ["print", "println", "eprint", "eprintln"]
+            .into_iter()
+            .filter(|name| source.contains(&format!("macro_rules! {name}")))
+            .map(str::to_string)
+            .collect(),
         loops: Vec::new(),
         loop_counter: 0,
         test_depth: 0,
@@ -589,11 +638,16 @@ pub fn instrument(
     collector.visit_file(&file);
 
     let mut generated = source.to_string();
-    let mut insertions = collector.insertions;
-    insertions.sort_by(|left, right| right.0.cmp(&left.0));
-    for (byte, text) in insertions {
-        if byte <= generated.len() && generated.is_char_boundary(byte) {
-            generated.insert_str(byte, &text);
+    let mut edits: Vec<(usize, usize, String)> = collector
+        .insertions
+        .into_iter()
+        .map(|(byte, text)| (byte, byte, text))
+        .chain(collector.replacements)
+        .collect();
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    for (start, end, text) in edits {
+        if end <= generated.len() && generated.is_char_boundary(start) && generated.is_char_boundary(end) {
+            generated.replace_range(start..end, &text);
         }
     }
     if entry {
@@ -649,10 +703,13 @@ mod tests {
             generated.contains("let __atomis_loop_v1 = crate::atomis_loop_capture!(&i);"),
             "{generated}"
         );
-        assert!(generated.contains(
-            "crate::atomis_log_loop!(1, 7, 5, 9, 4, 5, \"i\", captured &__atomis_loop_v1);"
-        ));
-        assert!(generated.contains("crate::atomis_log!(2, 7, 7, 5);"));
+        assert!(
+            generated.contains(
+                "crate::atomis_print_loop!(1, true, 7, 5, 9, 4, 5, \"i\", captured &__atomis_loop_v1; \"iter {i}\");"
+            ),
+            "{generated}"
+        );
+        assert!(generated.contains("crate::atomis_print!(2, true, 7, 7, 5; \"done\");"), "{generated}");
         must_parse(&generated);
     }
 
@@ -677,8 +734,8 @@ mod tests {
         // Markers inside the closure and the nested fn are plain logs: a
         // loop marker there would change the closure's capture set, or
         // reference a variable a nested fn cannot see at all (E0434).
-        assert!(!generated.contains("atomis_log_loop"), "{generated}");
-        assert!(generated.contains("crate::atomis_log!("));
+        assert!(!generated.contains("atomis_print_loop"), "{generated}");
+        assert!(generated.contains("crate::atomis_print!("));
         // And nothing captures the loop variable nobody printed.
         assert!(!generated.contains("atomis_loop_capture"), "{generated}");
         must_parse(&generated);
@@ -780,6 +837,63 @@ mod tests {
             "instrumented program does not compile:\n{}\n{generated}",
             String::from_utf8_lossy(&compiled.stderr)
         );
+    }
+
+    #[test]
+    fn every_print_form_is_rewritten_and_compiles() {
+        let source = "fn main() {\n    let total = 3;\n    for i in 0..total {\n        print!(\"{i} \");\n        println!(\"{}\", i,);\n    }\n    eprintln!(\"done\");\n    std::println!();\n    eprint!(\"x\");\n    dbg!(total);\n}\n";
+        let output = instrument(source, "file:///main.rs", true, &[], 1, true);
+        let generated = output.generated.unwrap();
+        for expected in [
+            "crate::atomis_print_loop!(1, false, 1, 4, 9, 3, 5, \"i\", captured &__atomis_loop_v1; \"{i} \");",
+            "crate::atomis_print_loop!(1, true, 1, 5, 9, 3, 5, \"i\", captured &__atomis_loop_v1; \"{}\", i,);",
+            "crate::atomis_print!(2, true, 1, 7, 5; \"done\");",
+            "crate::atomis_print!(1, true, 1, 8, 5; );",
+            "crate::atomis_print!(2, false, 1, 9, 5; \"x\");",
+            // dbg! returns its value: it keeps the marker after it.
+            "dbg!(total); crate::atomis_log!(2, 1, 10, 5);",
+        ] {
+            assert!(generated.contains(expected), "missing {expected}\n{generated}");
+        }
+        must_compile(source);
+        // A program with its own `println!` keeps calling it.
+        let own = "macro_rules! println { ($($t:tt)*) => {} }\nfn main() {\n    println!(\"mine\");\n}\n";
+        let generated = instrument(own, "file:///main.rs", true, &[], 1, false).generated.unwrap();
+        assert!(!generated.contains("atomis_print"), "{generated}");
+    }
+
+    /// Builds and runs an instrumented program whose threads print at once:
+    /// every line must arrive with its own marker and loop value. Text and
+    /// marker written apart, they interleaved.
+    #[test]
+    fn threads_printing_at_once_keep_their_own_markers() {
+        let source = "fn main() {\n    let workers: Vec<_> = (0..8)\n        .map(|id| std::thread::spawn(move || {\n            for k in 0..200 {\n                println!(\"worker {id} step {k}\");\n            }\n        }))\n        .collect();\n    for worker in workers {\n        worker.join().unwrap();\n    }\n}\n";
+        let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
+        let dir = std::env::temp_dir().join(format!("rustlive-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), &generated).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/atomis_runtime.rs"),
+            dir.join("atomis_runtime.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "-o"])
+            .arg(dir.join("program"))
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc");
+        assert!(compiled.status.success(), "{}\n{generated}", String::from_utf8_lossy(&compiled.stderr));
+        let run = std::process::Command::new(dir.join("program")).output().expect("run");
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        let frames: Vec<&str> = stdout.strip_suffix('\u{1f}').unwrap_or(&stdout).split('\u{1f}').collect();
+        assert_eq!(frames.len(), 8 * 200);
+        for frame in frames {
+            let (text, marker) = frame.split_once("\n\u{1e}ATOMIS_LOG:1:5:17:4:13:k:").unwrap_or_else(|| panic!("{frame:?}"));
+            let (_, step) = text.rsplit_once(' ').unwrap();
+            assert!(!text.contains('\n') && step == marker, "a line and its marker came apart: {frame:?}");
+        }
     }
 
     #[test]

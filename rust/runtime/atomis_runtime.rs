@@ -176,6 +176,67 @@ pub fn emit_log(fd: i32, file_id: u32, line: u32, column: u32) {
     write_fd(fd, marker.as_bytes());
 }
 
+fn log_marker(file_id: u32, line: u32, column: u32) -> String {
+    format!("\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}\u{1f}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_marker(
+    file_id: u32,
+    line: u32,
+    column: u32,
+    loop_line: u32,
+    loop_column: u32,
+    variable: &str,
+    value_preview: String,
+) -> String {
+    let (preview, _) = truncate_preview(value_preview);
+    // The marker travels in-band: a preview carrying the marker's own
+    // delimiters (or a newline) would cut the frame short and leak the rest
+    // of it as phantom program output.
+    let preview = preview
+        .replace('\u{1e}', "?")
+        .replace('\u{1f}', "?")
+        .replace('\n', "\\n");
+    format!(
+        "\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}:{loop_line}:{loop_column}:{variable}:{preview}\u{1f}"
+    )
+}
+
+/// An instrumented `print!`-family call: the text is formatted first (a
+/// `Display` that prints runs before any lock is taken), then written with
+/// its marker in one `write_fd`, under the stream's own lock. Printed
+/// apart, another thread's line could land between a text and its marker.
+pub fn emit_marked(fd: i32, marker: String, newline: bool, text: std::fmt::Arguments<'_>) {
+    let mut bytes = std::fmt::format(text);
+    if newline {
+        bytes.push('\n');
+    }
+    bytes.push_str(&marker);
+    write_fd(fd, bytes.as_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_marked_loop(
+    fd: i32,
+    file_id: u32,
+    line: u32,
+    column: u32,
+    loop_line: u32,
+    loop_column: u32,
+    variable: &str,
+    value_preview: String,
+    newline: bool,
+    text: std::fmt::Arguments<'_>,
+) {
+    let marker = loop_marker(file_id, line, column, loop_line, loop_column, variable, value_preview);
+    emit_marked(fd, marker, newline, text);
+}
+
+pub fn emit_marked_plain(fd: i32, file_id: u32, line: u32, column: u32, newline: bool, text: std::fmt::Arguments<'_>) {
+    emit_marked(fd, log_marker(file_id, line, column), newline, text);
+}
+
 pub fn emit_log_loop(
     fd: i32,
     file_id: u32,
@@ -186,17 +247,7 @@ pub fn emit_log_loop(
     variable: &str,
     value_preview: String,
 ) {
-    let (preview, _) = truncate_preview(value_preview);
-    // The marker travels in-band: a preview carrying the marker's own
-    // delimiters (or a newline) would cut the frame short and leak the rest
-    // of it as phantom program output.
-    let preview = preview
-        .replace('\u{1e}', "?")
-        .replace('\u{1f}', "?")
-        .replace('\n', "\\n");
-    let marker = format!(
-        "\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}:{loop_line}:{loop_column}:{variable}:{preview}\u{1f}"
-    );
+    let marker = loop_marker(file_id, line, column, loop_line, loop_column, variable, value_preview);
     write_fd(fd, marker.as_bytes());
 }
 
@@ -251,6 +302,36 @@ macro_rules! atomis_log_loop {
         let (preview, _) = (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
         $crate::__atomis_runtime::emit_log_loop($fd, $file, $line, $col, $lline, $lcol, $var, preview);
     }};
+}
+
+/// An instrumented `print!`, `println!`, `eprint!` or `eprintln!`: see
+/// `emit_marked`. `$newline` is whether it was a `…ln!`.
+#[macro_export]
+macro_rules! atomis_print {
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr;) => {
+        $crate::__atomis_runtime::emit_marked_plain($fd, $file, $line, $col, $newline, ::std::format_args!(""))
+    };
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr; $($arg:tt)+) => {
+        $crate::__atomis_runtime::emit_marked_plain($fd, $file, $line, $col, $newline, ::std::format_args!($($arg)+))
+    };
+}
+
+/// `atomis_print!` inside a loop: the marker carries the loop variable's
+/// preview, captured at the top of the body (see `atomis_log_loop!`).
+#[macro_export]
+macro_rules! atomis_print_loop {
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr, $lline:expr, $lcol:expr, $var:expr, captured $val:expr;) => {
+        $crate::__atomis_runtime::emit_marked_loop(
+            $fd, $file, $line, $col, $lline, $lcol, $var,
+            ::std::clone::Clone::clone($val), $newline, ::std::format_args!(""),
+        )
+    };
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr, $lline:expr, $lcol:expr, $var:expr, captured $val:expr; $($arg:tt)+) => {
+        $crate::__atomis_runtime::emit_marked_loop(
+            $fd, $file, $line, $col, $lline, $lcol, $var,
+            ::std::clone::Clone::clone($val), $newline, ::std::format_args!($($arg)+),
+        )
+    };
 }
 
 /// Formats a probe-style preview of `$val` RIGHT NOW, yielding the String.

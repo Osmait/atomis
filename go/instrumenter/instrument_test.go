@@ -6,6 +6,10 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -77,7 +81,7 @@ func TestProbesSimpleDeclarations(t *testing.T) {
 
 func TestLogMarkersTrackLoops(t *testing.T) {
 	result := Instrument(sample, "file:///main.go", true, nil, 7)
-	if !strings.Contains(result.Generated, `__atomis_log_loop(1, 7, 11, 3, 10, 2, "i", i)`) {
+	if !strings.Contains(result.Generated, `fmt.Fprintln(__atomis_out_loop(1, 7, 11, 3, 10, 2, "i", i), "iter", i)`) {
 		t.Fatalf("for-loop marker missing:\n%s", result.Generated)
 	}
 	if !strings.Contains(result.Generated, `"v", v)`) {
@@ -174,19 +178,22 @@ func TestEveryGeneratedSampleParses(t *testing.T) {
 	}
 }
 
-// typeChecks compiles generated code (against stub markers) the way the
-// session build would see it: a guessed loop variable that is a builtin,
-// a type or a package does not compile.
+// typeChecks compiles generated code (with the real runtime beside it) the
+// way the session build would see it: a guessed loop variable that is a
+// builtin, a type or a package does not compile.
 func typeChecks(t *testing.T, generated string) {
 	t.Helper()
-	stubs := "\nfunc __atomis_log(args ...any)      {}\nfunc __atomis_log_loop(args ...any) {}\nfunc __atomis_probe(args ...any)    {}\n"
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "main.go", generated+stubs, 0)
+	file, err := parser.ParseFile(fset, "main.go", generated, 0)
 	if err != nil {
 		t.Fatalf("generated code does not parse: %v\n%s", err, generated)
 	}
+	runtimeFile, err := parser.ParseFile(fset, runtimePath, nil, 0)
+	if err != nil {
+		t.Fatalf("runtime does not parse: %v", err)
+	}
 	config := types.Config{Importer: importer.ForCompiler(fset, "source", nil)}
-	if _, err := config.Check("main", fset, []*ast.File{file}, nil); err != nil {
+	if _, err := config.Check("main", fset, []*ast.File{file, runtimeFile}, nil); err != nil {
 		t.Fatalf("generated code does not compile: %v\n%s", err, generated)
 	}
 }
@@ -235,5 +242,124 @@ func main() {
 	}
 	if !strings.Contains(result.Generated, `"n", n)`) {
 		t.Fatalf("a selector condition should name its receiver:\n%s", result.Generated)
+	}
+}
+
+const runtimePath = "../runtime/atomis_runtime.go"
+
+func TestAMentionInACommentDoesNotTurnInstrumentationOff(t *testing.T) {
+	source := "package main\n\nimport \"fmt\"\n\n// prints go through __atomis_log and __atomis_probe(...)\nfunc main() {\n\tx := 1\n\tfmt.Println(x)\n}\n"
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	if !strings.Contains(result.Generated, "; __atomis_probe(") || len(result.Probes) != 1 {
+		t.Fatalf("expected instrumentation:\n%s", result.Generated)
+	}
+	if !strings.Contains(result.Generated, "fmt.Fprintln(__atomis_out(1, 1, 8, 2), x)") {
+		t.Fatalf("expected a marked print:\n%s", result.Generated)
+	}
+	again := Instrument(result.Generated, "file:///main.go", true, nil, 1)
+	if again.Generated != result.Generated {
+		t.Fatal("instrumented output must pass through unchanged")
+	}
+}
+
+func TestEveryPrintFormIsRewrittenAndCompiles(t *testing.T) {
+	source := `package main
+
+import (
+	"fmt"
+	"log"
+)
+
+func main() {
+	xs := []any{1, 2}
+	fmt.Print("a")
+	fmt.Println()
+	fmt.Printf("%d\n", 3)
+	fmt.Println(xs...)
+	log.Println("b")
+	log.Printf("%s", "c")
+	for i := 0; i < 2; i++ {
+		log.Print(i)
+	}
+}
+`
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	for _, want := range []string{
+		`fmt.Fprint(__atomis_out(1, 1, 10, 2), "a")`,
+		`fmt.Fprintln(__atomis_out(1, 1, 11, 2))`,
+		`fmt.Fprintf(__atomis_out(1, 1, 12, 2), "%d\n", 3)`,
+		`fmt.Fprintln(__atomis_out(1, 1, 13, 2), xs...)`,
+		`log.New(__atomis_to_log(__atomis_out(2, 1, 14, 2)), log.Prefix(), log.Flags()).Println("b")`,
+		`log.New(__atomis_to_log(__atomis_out(2, 1, 15, 2)), log.Prefix(), log.Flags()).Printf("%s", "c")`,
+		`log.New(__atomis_to_log(__atomis_out_loop(2, 1, 17, 3, 16, 2, "i", i)), log.Prefix(), log.Flags()).Print(i)`,
+	} {
+		if !strings.Contains(result.Generated, want) {
+			t.Fatalf("missing %s in:\n%s", want, result.Generated)
+		}
+	}
+	typeChecks(t, result.Generated)
+}
+
+// Builds and runs an instrumented program in which goroutines print at
+// once: every line must arrive with its own marker, carrying its own loop
+// value. Text and marker written apart, they interleaved.
+func TestConcurrentPrintsKeepTheirOwnMarkers(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a program")
+	}
+	source := `package main
+
+import (
+	"fmt"
+	"sync"
+)
+
+func main() {
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for k := 0; k < 200; k++ {
+				fmt.Println("worker", id, "step", k)
+			}
+		}(w)
+	}
+	wg.Wait()
+}
+`
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	dir := t.TempDir()
+	runtimeSource, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"go.mod":            "module atomis\n\ngo 1.22\n",
+		"main.go":           result.Generated,
+		"atomis_runtime.go": string(runtimeSource),
+	}
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := exec.Command("go", "run", ".")
+	run.Dir = dir
+	run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
+	output, err := run.Output()
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s", err, result.Generated)
+	}
+	frame := regexp.MustCompile("^worker \\d+ step (\\d+)\n\x1eATOMIS_LOG:1:15:5:14:4:k:(\\d+)$")
+	frames := strings.Split(strings.TrimSuffix(string(output), "\x1f"), "\x1f")
+	if len(frames) != 8*200 {
+		t.Fatalf("expected %d marked lines, got %d", 8*200, len(frames))
+	}
+	for _, text := range frames {
+		match := frame.FindStringSubmatch(text)
+		if match == nil || match[1] != match[2] {
+			t.Fatalf("a line and its marker came apart: %q", text)
+		}
 	}
 }

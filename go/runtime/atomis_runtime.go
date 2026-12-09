@@ -5,6 +5,8 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"reflect"
 	"strings"
@@ -150,16 +152,77 @@ func __atomis_log(fd int, fileID int, line int, column int) {
 	_, _ = __atomisMarkerTarget(fd).WriteString(marker)
 }
 
-func __atomis_log_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) {
+func __atomisLoopMarker(fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) string {
 	preview, _ := __atomisTruncate(__atomisPreview(value))
 	// The marker travels in-band: its own delimiters (or a newline) inside
 	// the preview would cut the frame short.
 	preview = strings.NewReplacer("\x1e", "?", "\x1f", "?", "\n", "\\n").Replace(preview)
-	marker := fmt.Sprintf(
+	return fmt.Sprintf(
 		"\x1eATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f",
 		fileID, line, column, loopLine, loopColumn, variable, preview,
 	)
+}
+
+// __atomis_log and __atomis_log_loop write a marker on its own: what code
+// instrumented before `__atomis_out` existed calls.
+func __atomis_log_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) {
+	marker := __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value)
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
 	_, _ = __atomisMarkerTarget(fd).WriteString(marker)
+}
+
+// __atomisMarked is the writer an instrumented print writes through: its
+// text and the source marker go out in ONE write, under the lock. Written
+// apart — the print, then the marker — four goroutines printing at once
+// interleaved them, and lines took each other's locations and loop values.
+type __atomisMarked struct {
+	fd     int
+	marker string
+	// Writes where the standard logger writes, not to the bare stream.
+	toLog bool
+}
+
+func __atomis_out(fd int, fileID int, line int, column int) __atomisMarked {
+	return __atomisMarked{fd: fd, marker: fmt.Sprintf("\x1eATOMIS_LOG:%d:%d:%d\x1f", fileID, line, column)}
+}
+
+func __atomis_out_loop(fd int, fileID int, line int, column int, loopLine int, loopColumn int, variable string, value any) __atomisMarked {
+	return __atomisMarked{fd: fd, marker: __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value)}
+}
+
+// __atomis_to_log aims `out` where the standard logger writes: an
+// instrumented `log.Println` is a one-call logger with the standard one's
+// prefix and flags, writing through it.
+func __atomis_to_log(out __atomisMarked) __atomisMarked {
+	out.toLog = true
+	return out
+}
+
+func (out __atomisMarked) Write(text []byte) (int, error) {
+	var target io.Writer = os.Stdout
+	if out.toLog {
+		target = log.Writer()
+	} else if out.fd == 2 {
+		target = os.Stderr
+	}
+	stream := __atomisMarkerTarget(out.fd)
+	if target != io.Writer(stream) {
+		// Redirected (os.Stdout swapped, log.SetOutput): the text goes where
+		// the program sent it, unlocked — that writer is the program's own
+		// code and may print — and the marker to the stream, as before.
+		n, err := target.Write(text)
+		__atomisLock.Lock()
+		defer __atomisLock.Unlock()
+		_, _ = stream.WriteString(out.marker)
+		return n, err
+	}
+	joined := make([]byte, 0, len(text)+len(out.marker))
+	joined = append(append(joined, text...), out.marker...)
+	__atomisLock.Lock()
+	defer __atomisLock.Unlock()
+	if _, err := stream.Write(joined); err != nil {
+		return 0, err
+	}
+	return len(text), nil
 }

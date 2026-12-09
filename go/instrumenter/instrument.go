@@ -51,6 +51,8 @@ type Output struct {
 type insertion struct {
 	offset int
 	text   string
+	// Bytes of the source the text replaces at offset (usually none).
+	remove int
 }
 
 type loopMeta struct {
@@ -189,26 +191,43 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 		if !ok {
 			return
 		}
+		// The print writes through a runtime writer that sends its text
+		// and the source marker in ONE write, under the runtime's lock: a
+		// marker written after the call raced every other goroutine's
+		// print, and a line took someone else's location (and loop value).
+		// `fmt.Println(a)` → `fmt.Fprintln(__atomis_out(…), a)`;
+		// `log.Println(a)` → `log.New(__atomis_to_log(__atomis_out(…)),
+		// log.Prefix(), log.Flags()).Println(a)` — `log` stays named, or
+		// its import would be unused.
 		position := c.fset.Position(node.Pos())
-		end := c.fset.Position(node.End()).Offset
+		out := fmt.Sprintf("__atomis_out(%d, %d, %d, %d)", fd, c.fileID, position.Line, position.Column)
 		if len(c.loops) > 0 && c.loops[len(c.loops)-1].variable != "" {
 			loop := c.loops[len(c.loops)-1]
+			out = fmt.Sprintf(
+				"__atomis_out_loop(%d, %d, %d, %d, %d, %d, %q, %s)",
+				fd, c.fileID, position.Line, position.Column,
+				loop.line, loop.column, loop.variable, loop.variable,
+			)
+		}
+		if pkg.Name == "log" {
 			c.insertions = append(c.insertions, insertion{
-				offset: end,
-				text: fmt.Sprintf(
-					"; __atomis_log_loop(%d, %d, %d, %d, %d, %d, %q, %s)",
-					fd, c.fileID, position.Line, position.Column,
-					loop.line, loop.column, loop.variable, loop.variable,
-				),
+				offset: c.fset.Position(selector.Sel.Pos()).Offset,
+				text:   "New(__atomis_to_log(" + out + "), log.Prefix(), log.Flags()).",
 			})
 			return
 		}
+		name := selector.Sel.Name
 		c.insertions = append(c.insertions, insertion{
-			offset: end,
-			text: fmt.Sprintf(
-				"; __atomis_log(%d, %d, %d, %d)",
-				fd, c.fileID, position.Line, position.Column,
-			),
+			offset: c.fset.Position(selector.Sel.Pos()).Offset,
+			remove: len(name),
+			text:   "Fp" + name[1:],
+		})
+		if len(call.Args) > 0 {
+			out += ", "
+		}
+		c.insertions = append(c.insertions, insertion{
+			offset: c.fset.Position(call.Lparen).Offset + 1,
+			text:   out,
 		})
 	}
 }
@@ -366,9 +385,13 @@ func (c *collector) walkChildren(node ast.Node) {
 // Instrument parses source and splices probe/log calls into the original
 // text, preserving byte order and the newline count.
 func Instrument(source string, uri string, autoInspect bool, manualIDs []string, fileID int) Output {
-	if strings.Contains(source, "__atomis_probe(") ||
-		strings.Contains(source, "__atomis_log") {
-		return Output{Generated: source, HasGenerated: true}
+	// Already instrumented: only the generated forms count, the way the
+	// other instrumenters match them. Any mention used to do — a comment
+	// naming `__atomis_log` turned the whole file's instrumentation off.
+	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "(__atomis_out(", "(__atomis_out_loop("} {
+		if strings.Contains(source, form) {
+			return Output{Generated: source, HasGenerated: true}
+		}
 	}
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "input.go", source, parser.SkipObjectResolution)
@@ -414,8 +437,8 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	})
 	generated := source
 	for _, item := range c.insertions {
-		if item.offset <= len(generated) {
-			generated = generated[:item.offset] + item.text + generated[item.offset:]
+		if item.offset+item.remove <= len(generated) {
+			generated = generated[:item.offset] + item.text + generated[item.offset+item.remove:]
 		}
 	}
 	if strings.Count(source, "\n") != strings.Count(generated, "\n") {
