@@ -123,7 +123,8 @@ pub async fn list() -> Vec<WorkspaceMeta> {
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
-        if !path.is_dir() {
+        // Not `Path::is_dir`: a blocking stat on the runtime's thread.
+        if !tokio::fs::metadata(&path).await.is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
         if let Some(meta) = read_meta(&path).await {

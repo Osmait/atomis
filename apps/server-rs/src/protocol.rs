@@ -2,10 +2,10 @@
 //! field-for-field identical JSON: the frontend must not distinguish the
 //! Rust backend from the Node one.
 
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 
+#[expect(dead_code, reason = "the wire version, mirrored from packages/protocol; nothing negotiates it yet")]
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 pub const MAX_PROJECT_FILES: usize = 64;
@@ -201,6 +201,7 @@ pub struct ProjectFile {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../../../packages/protocol/src/generated/"))]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(not(test), expect(dead_code, reason = "exported to TypeScript by the bindings test; the server still builds the map as JSON (MYP-877)"))]
 pub struct ToolchainVersions {
     pub run: String,
     pub lsp: String,
@@ -511,6 +512,7 @@ pub enum RuntimeClientMessage {
         session_id: String,
         #[cfg_attr(test, ts(type = "number"))]
         version: u64,
+        #[expect(dead_code, reason = "sent by the client for every run; no run branches on why it was asked for")]
         reason: RunReason,
         language: Option<Language>,
         /// The program reads what the user types (stdin.write) rather than

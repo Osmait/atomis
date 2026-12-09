@@ -1,7 +1,6 @@
 //! Zig compiler diagnostics + test discovery, mirrored from
 //! DiagnosticMapper.ts and TestDiscovery.ts.
 
-#![allow(dead_code)]
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -40,10 +39,6 @@ fn generated_path_aliases(generated_path: &str) -> Vec<String> {
     } else {
         vec![normalized, relative]
     }
-}
-
-fn generated_project_path(path: &str, generated_path: &str) -> Option<String> {
-    project_path_and_origin(path, generated_path).map(|(path, _)| path)
 }
 
 /// The project path a compiler location names, and whether the compiler
@@ -125,6 +120,7 @@ fn compiler_severity(level: &str) -> Severity {
     }
 }
 
+#[cfg(test)]
 pub fn parse_compiler_diagnostics(stderr: &str, generated_path: &str) -> Vec<AppDiagnostic> {
     parse_compiler_diagnostics_with_origin(stderr, generated_path)
         .into_iter()
@@ -196,24 +192,6 @@ pub fn parse_compiler_diagnostics_with_origin(stderr: &str, generated_path: &str
         ))
     });
     diagnostics
-}
-
-pub fn dedupe(diagnostics: Vec<AppDiagnostic>) -> Vec<AppDiagnostic> {
-    let mut seen = std::collections::HashSet::new();
-    diagnostics
-        .into_iter()
-        .filter(|d| {
-            let key = format!(
-                "{}:{}:{}:{:?}:{}",
-                d.path.as_deref().unwrap_or(""),
-                d.line,
-                d.column,
-                d.severity,
-                d.message
-            );
-            seen.insert(key)
-        })
-        .collect()
 }
 
 // ── Test discovery (TestDiscovery.ts) ──

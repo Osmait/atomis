@@ -1,12 +1,11 @@
 //! Language pack registry mirrored from apps/server/src/languages/registry.ts:
 //! per-language metadata, toolchain checks, scaffolding and instrumenter paths.
 
-#![allow(dead_code)]
 
 use crate::exec::beneath;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{Language, LANGUAGES};
+use crate::protocol::Language;
 
 pub struct ToolCheck {
     pub command: &'static str,
@@ -630,10 +629,6 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn all_languages() -> impl Iterator<Item = Language> {
-    LANGUAGES.iter().copied()
-}
-
 #[cfg(test)]
 mod scaffold_tests {
     #[tokio::test]
@@ -661,6 +656,7 @@ mod scaffold_tests {
         std::fs::create_dir_all(&root).unwrap();
         // A FIFO: pre-fix the comparison's open waited for a writer forever.
         let fifo = std::ffi::CString::new(root.join("build.zig").into_os_string().into_encoded_bytes()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         // A sparse 8 GiB file: pre-fix read whole into memory to compare.
         std::fs::File::create(root.join("zls.json")).unwrap().set_len(8 << 30).unwrap();

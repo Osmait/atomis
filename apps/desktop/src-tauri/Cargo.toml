@@ -24,3 +24,9 @@ log = "0.4"
 tauri = { version = "2.12.7", features = [] }
 tauri-plugin-log = "2"
 tauri-plugin-shell = "2"
+
+# As in apps/server-rs (MYP-837): every `unsafe` block says why it is
+# sound, and every `allow`/`expect` says why the lint does not apply.
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"

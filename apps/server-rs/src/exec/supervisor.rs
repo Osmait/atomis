@@ -3,7 +3,6 @@
 //! NDJSON, stream stdout/stderr with byte caps, enforce timeouts, and kill
 //! the whole process group on cancel/limit.
 
-#![allow(dead_code)]
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Stdio;
@@ -133,6 +132,9 @@ fn signal_name(code: i32) -> String {
 }
 
 fn kill_group(pid: i32, signal: i32) {
+    // SAFETY: kill(2) takes plain integers and touches no memory of ours.
+    // Callers pass the group id of a child they spawned (never 0, which
+    // would name our own group).
     unsafe {
         libc::kill(-pid, signal);
     }
@@ -323,6 +325,9 @@ async fn run_inner(
     // (PDEATHSIG fires when the spawning *thread* exits; runs are spawned
     // from the runtime's worker threads, which live as long as the server.)
     #[cfg(target_os = "linux")]
+    // SAFETY: the hook runs in the child between fork and exec, where only
+    // async-signal-safe calls are allowed; prctl is one syscall with
+    // integer arguments and allocates nothing.
     unsafe {
         cmd.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
@@ -346,8 +351,12 @@ async fn run_inner(
     if options.probe_fd {
         let mut fds = [0i32; 2];
         // pipe2 is Linux-only; macOS needs pipe + FD_CLOEXEC via fcntl.
+        // SAFETY: `fds` is a live, writable array of the two ints pipe2
+        // fills in.
         #[cfg(target_os = "linux")]
         let ok = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+        // SAFETY: as above for pipe; fcntl only reads the two descriptors
+        // pipe just returned.
         #[cfg(not(target_os = "linux"))]
         let ok = unsafe {
             libc::pipe(fds.as_mut_ptr()) == 0
@@ -359,6 +368,9 @@ async fn run_inner(
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let write_raw = write_fd;
+        // SAFETY: the hook runs in the child between fork and exec and only
+        // calls dup2 (async-signal-safe, no allocation). `write_raw` is
+        // open in the child: it is dropped in the parent only after spawn.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::dup2(write_raw, 3) < 0 {
@@ -367,7 +379,10 @@ async fn run_inner(
                 Ok(())
             });
         }
+        // SAFETY: both descriptors were just returned by pipe and nothing
+        // else owns them; each is wrapped exactly once.
         let owned_read = unsafe { OwnedFd::from_raw_fd(read_fd) };
+        // SAFETY: see above.
         let owned_write = unsafe { OwnedFd::from_raw_fd(write_fd) };
         match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_read) {
             Ok(receiver) => probe_reader = Some(receiver),
@@ -384,6 +399,9 @@ async fn run_inner(
         // about to exec has to be reachable, wherever it was installed.
         let policy = crate::exec::sandbox::with_program(policy, command);
         match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+            // SAFETY: `restrict` is the allocation-free child half (two
+            // syscalls on a ruleset fd built here in the parent), safe to
+            // run between fork and exec.
             Ok(Some(ruleset)) => unsafe {
                 cmd.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
             },
@@ -477,6 +495,8 @@ async fn run_inner(
         *backstop = Some(tokio::time::Instant::now() + Duration::from_millis(TERMINATE_BACKSTOP_MS));
         kill_group(pid, libc::SIGTERM);
         if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+            // SAFETY: kill(2) touches no memory; the child is not reaped
+            // yet, so its pid cannot have been reused.
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -492,6 +512,8 @@ async fn run_inner(
             if !finished.load(std::sync::atomic::Ordering::SeqCst) {
                 kill_group(kill_pid, libc::SIGKILL);
                 if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
+                    // SAFETY: as above: no memory involved, and the pid is
+                    // still ours while the child is unreaped.
                     unsafe {
                         libc::kill(kill_pid, libc::SIGKILL);
                     }

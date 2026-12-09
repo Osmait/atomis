@@ -1,7 +1,6 @@
 //! /api/doctor mirrored from doctor.ts: informative toolchain checks plus a
 //! native compile/run, temp-storage and fd-3 smoke test.
 
-#![allow(dead_code)]
 
 use serde::Serialize;
 

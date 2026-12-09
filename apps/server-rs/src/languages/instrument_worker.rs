@@ -222,6 +222,9 @@ fn spawn(
         }
         let policy = crate::exec::sandbox::with_program(policy, program);
         match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+            // SAFETY: `restrict` is the allocation-free child half (two
+            // syscalls on a ruleset fd built here in the parent), safe to
+            // run between fork and exec.
             Ok(Some(ruleset)) => unsafe {
                 command.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
             },
@@ -230,6 +233,8 @@ fn spawn(
         }
     }
     #[cfg(target_os = "linux")]
+    // SAFETY: the hook runs in the child between fork and exec; prctl is
+    // one async-signal-safe syscall with integer arguments.
     unsafe {
         command.pre_exec(|| {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);

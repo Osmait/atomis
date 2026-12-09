@@ -1,7 +1,6 @@
 //! Sessions and the versioned document store, mirrored from
 //! apps/server/src/sessions/{SessionManager,DocumentStore}.ts.
 
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,6 +124,7 @@ pub struct Session {
     pub entry_path: String,
     pub root: PathBuf,
     pub source_root: PathBuf,
+    #[expect(dead_code, reason = "set at creation; the client is sent the URI in CreateSessionResponse")]
     pub document_uri: String,
     pub snapshot: Mutex<Snapshot>,
     pub settings: Mutex<SessionSettings>,
@@ -719,6 +719,7 @@ impl SessionManager {
         // Per user, not shared: a fixed /tmp/atomis on a multi-user machine
         // is a directory anyone can pre-create world-writable and then swap
         // session contents under another user's build.
+        // SAFETY: getuid(2) takes nothing, touches no memory and cannot fail.
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
@@ -767,11 +768,6 @@ impl SessionManager {
         let keep: std::collections::HashSet<String> =
             self.sessions.lock().await.keys().cloned().collect();
         sweep_stale(&self.root, STALE_AFTER_MS, &keep).await
-    }
-
-    /// The session root, so a caller can keep sweeping it.
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     async fn detect_toolchain(&self) -> &HashMap<String, String> {

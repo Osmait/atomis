@@ -11,7 +11,6 @@
 //! It only matters where someone reads results they did not write, i.e.
 //! shared workspaces — treat a collaborator's code as code, not as proof.
 
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

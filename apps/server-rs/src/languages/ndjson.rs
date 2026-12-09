@@ -2,7 +2,6 @@
 //! from ProbeEventReader.ts / TestEventReader.ts: line-based JSON with size
 //! and count limits, validated field by field.
 
-#![allow(dead_code)]
 
 use serde::Deserialize;
 
@@ -108,7 +107,7 @@ impl<'a> ProbeReader<'a> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 // The Test* prefix IS the wire format: serde derives the "test_start"/
 // "test_result"/… kind tags from these names.
-#[allow(clippy::enum_variant_names)]
+#[expect(clippy::enum_variant_names, reason = "the Test* prefix is the wire format (see above)")]
 pub enum RawTestEvent {
     TestStart {
         index: u32,

@@ -337,7 +337,7 @@ fn editor_diagnostics(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the run's state, threaded through; splitting it is MYP-878's runner refactor")]
 async fn classic_compile(
     session: &Session,
     settings: &SessionSettings,
@@ -435,7 +435,7 @@ async fn classic_compile(
     Ok(session.root.join("zig-out/bin/atomis-session"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the run's state, threaded through; splitting it is MYP-878's runner refactor")]
 async fn run_executable(
     session: &Session,
     settings: &SessionSettings,
@@ -512,14 +512,13 @@ async fn run_executable(
         probe_reader.end();
         (execution, probe_reader.error.clone())
     };
-    let (execution, mut probe_error) = execution;
+    let (execution, probe_error) = execution;
     lock(&stderr_parser).flush();
     metrics.execution_ms = execution.duration_ms;
     metrics.exit_code = execution.exit_code;
     metrics.signal = execution.signal.clone();
     metrics.timed_out = execution.timed_out;
     metrics.cancelled = execution.cancelled;
-    let _ = &mut probe_error;
     if execution.cancelled || cancel.is_cancelled() {
         metrics.reason = Some("cancelled".to_string());
         return RunnerOutcome {

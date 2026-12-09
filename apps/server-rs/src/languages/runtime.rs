@@ -2,7 +2,6 @@
 //! emit on, the outcome they return, and the generated-mirror maintenance
 //! around a run. The runners themselves live one per language folder.
 
-#![allow(dead_code)]
 
 
 use std::collections::HashMap;
@@ -131,6 +130,7 @@ pub struct InstrumentationOutput {
     #[serde(default)]
     pub generated_path: Option<String>,
     #[serde(default)]
+    #[expect(dead_code, reason = "part of the instrumenter output; the runners know where they asked for the map")]
     pub source_map_path: Option<String>,
     pub probes: Vec<ProbeDescriptor>,
     #[serde(default)]
@@ -141,6 +141,7 @@ pub struct InstrumentationOutput {
 pub struct ParseDiagnostic {
     pub message: String,
     #[serde(default)]
+    #[expect(dead_code, reason = "the instrumenters report it; a parse failure is always shown as an error")]
     pub severity: Option<String>,
     #[serde(default)]
     pub line: Option<u32>,

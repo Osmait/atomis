@@ -49,6 +49,8 @@ impl SandboxSupport {
 fn landlock_abi() -> i64 {
     // create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) reports the
     // supported ABI without creating anything.
+    // SAFETY: with a null attribute pointer and size 0 the kernel reads no
+    // memory of ours; the result is a plain integer.
     let abi = unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
@@ -600,6 +602,8 @@ mod tests {
         command.args(&argv[1..]);
         command.stdout(std::process::Stdio::null());
         command.stderr(std::process::Stdio::null());
+        // SAFETY: `restrict` is the allocation-free child half, safe to run
+        // between fork and exec; the ruleset fd is moved into the hook.
         unsafe {
             command.pre_exec(move || restrict(&fd));
         }

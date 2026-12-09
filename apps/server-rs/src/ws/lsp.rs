@@ -2,7 +2,6 @@
 //! browser WebSocket to a stdio language server with Content-Length framing,
 //! one restart on crash, and the zig observed-unused diagnostic filter.
 
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -443,6 +442,8 @@ impl LspProxy {
         // ask the kernel to take the language server down with us as well —
         // one syscall, safe to make between fork and exec.
         #[cfg(target_os = "linux")]
+        // SAFETY: the hook runs in the child between fork and exec; prctl
+        // is one async-signal-safe syscall with integer arguments.
         unsafe {
             builder.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -467,6 +468,9 @@ impl LspProxy {
                 packs::pack(self.language).run.command,
             );
             match crate::exec::sandbox::prepare(&policy, crate::exec::sandbox::detect_support()) {
+                // SAFETY: `restrict` is the allocation-free child half (two
+                // syscalls on a ruleset fd built here in the parent), safe
+                // to run between fork and exec.
                 Ok(Some(ruleset)) => unsafe {
                     builder.pre_exec(move || crate::exec::sandbox::restrict(&ruleset));
                 },
@@ -697,6 +701,9 @@ impl LspProxy {
             let _ = child.start_kill();
         }
         if let Some(pid) = state.child_pid {
+            // SAFETY: kill(2) touches no memory. The watcher clears
+            // `child_pid` under this lock right after reaping, so the pid
+            // is ours but for the moment between its `wait` and that clear.
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -705,6 +712,7 @@ impl LspProxy {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 let state = proxy.state.lock().await;
                 if state.child_pid == Some(pid) {
+                    // SAFETY: as above, checked again under the lock.
                     unsafe {
                         libc::kill(pid, libc::SIGKILL);
                     }

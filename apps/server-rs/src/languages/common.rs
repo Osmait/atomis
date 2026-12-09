@@ -241,7 +241,7 @@ fn record_metadata(
 
 /// One file through the instrumenter worker, writing what the CLI would
 /// have written. `None`: the worker could not do it; use the CLI.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one per-file request; splitting it is MYP-878's runner refactor")]
 async fn instrument_with_worker(
     spec: &crate::languages::instrument_worker::WorkerSpec,
     session: &crate::domain::session::Session,
@@ -1177,6 +1177,7 @@ mod editor_column_tests {
         std::fs::create_dir_all(&generated).unwrap();
         // A FIFO in its place would block a plain read forever.
         let fifo = std::ffi::CString::new(generated.join("main.go").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (root_for_thread, files_for_thread) = (root.clone(), files.clone());

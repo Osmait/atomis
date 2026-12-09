@@ -217,6 +217,7 @@ fn process() -> Option<(f64, u64)> {
     let ticks = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     // utime, stime, cutime, cstime are fields 14-17 of the line, 11-14 here.
     let cpu_ticks = ticks(11) + ticks(12) + ticks(13) + ticks(14);
+    // SAFETY: sysconf(3) only reads a configuration value.
     let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let rss_kb = status

@@ -304,6 +304,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
         // A FIFO would block a plain open; it must be passed over.
         let fifo = std::ffi::CString::new(dir.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
         unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
         assert_eq!(release(std::slice::from_ref(&dir), &|| true), 2);
         // Activity mid-walk stops it before the next entry.
