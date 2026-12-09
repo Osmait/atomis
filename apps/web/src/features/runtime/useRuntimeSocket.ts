@@ -426,22 +426,20 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		 * left out when a local one replaces it or an operation still in
 		 * flight removes it (a delete, a rename away) — a record of unsaved
 		 * work about a file the editor no longer has must not hide the
-		 * server's. `strict`, for the catalog that undoes a refused file
-		 * operation: a local file the server does not have stays only if an
-		 * operation still in flight makes it (a create, a rename to it).
+		 * server's. `mirror` is the editor's files as the catalog should see
+		 * them: the undo of a refused file operation passes them without the
+		 * operation's own phantoms, and only those.
 		 */
-		const keepLocalWork = (files: ProjectFile[], mirror: readonly ProjectFile[] = filesRef.current, strict = false): ProjectFile[] => {
+		const keepLocalWork = (files: ProjectFile[], mirror: readonly ProjectFile[] = filesRef.current): ProjectFile[] => {
 			const pending = [...unacknowledgedRef.current.values()];
 			const dirty = new Set([
 				...pending,
 				...localOnlyRef.current.values(),
 				...conflictedRef.current.values(),
 			].flatMap(item => queuedPaths(item)));
-			if (dirty.size === 0 && !strict) return files;
+			if (dirty.size === 0) return files;
 			const leaving = new Set(pending.flatMap(item =>
 				(item.type === "file.delete" || item.type === "file.rename") && item.path !== undefined ? [item.path] : []));
-			const arriving = new Set(pending.flatMap(item =>
-				item.type === "file.create" && item.path !== undefined ? [item.path] : item.type === "file.rename" && item.newPath !== undefined ? [item.newPath] : []));
 			const local = new Map(mirror.map(file => [file.path, file]));
 			const server = new Set(files.map(file => file.path));
 			const merged = files.flatMap(file => {
@@ -451,7 +449,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				return leaving.has(file.path) ? [] : [file];
 			});
 			for (const file of mirror)
-				if (!server.has(file.path) && (strict ? arriving.has(file.path) : dirty.has(file.path))) merged.push(file);
+				if (!server.has(file.path) && dirty.has(file.path)) merged.push(file);
 			return merged;
 		};
 		socket.addEventListener("message", (message) => {
@@ -522,14 +520,23 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						}
 						if (keep && latest !== undefined && !localOnlyRef.current.has(restored))
 							conflictedRef.current.set(restored, { ...latest, path: restored });
+						// A file created under the old name since is refused in
+						// its turn (the server still has the old file): its undo
+						// must not clear the work just restored there.
+						if (keep)
+							for (const [version, pending] of unacknowledgedRef.current)
+								if (pending.type === "file.create" && pending.path === restored)
+									unacknowledgedRef.current.delete(version);
 						const uri = restored === undefined ? undefined : event.files?.find(file => file.path === restored)?.uri;
+						// The restored file in place of the phantoms, and of any
+						// file created under its name since.
 						mirror = filesRef.current.flatMap(file => {
-							if (!names.has(file.path)) return [file];
-							return keep && file === mine ? [{ ...file, path: restored, ...(uri === undefined ? {} : { uri }) }] : [];
+							if (keep && file === mine) return [{ ...file, path: restored, ...(uri === undefined ? {} : { uri }) }];
+							return names.has(file.path) || (keep && file.path === restored) ? [] : [file];
 						});
 					}
 					if (event.files === undefined) return;
-					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files, mirror, true) });
+					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files, mirror) });
 					return;
 				}
 				// A catalog (a peer's change, or the one answering a replay)

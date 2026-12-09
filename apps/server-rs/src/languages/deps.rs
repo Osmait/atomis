@@ -169,7 +169,9 @@ pub static GO: DepsSupport = DepsSupport {
 pub static TS: DepsSupport = DepsSupport {
     manifest: "package.json",
     add: &["npm", "install"],
-    remove: Some(&["npm", "uninstall"]),
+    // A removal is a local edit: --offline keeps npm (and the audit it
+    // runs by default) off the registry when the sandbox is off.
+    remove: Some(&["npm", "uninstall", "--offline"]),
     fetch_env: &[],
     // `npm install` writes node_modules as it goes.
     fetch_after_add: None,
@@ -348,6 +350,57 @@ fn zon_classify(text: &str) -> Vec<ZonByte> {
     kinds
 }
 
+/// The string literal whose opening quote is at `open`, decoded (`\n`,
+/// `\t`, `\r`, `\\`, `\'`, `\"`, `\xNN`, `\u{N…}`), and the index of
+/// its closing quote. `None` for a malformed one, or one that is not UTF-8
+/// once decoded.
+fn zon_decode_string(bytes: &[u8], open: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+    let mut decoded = Vec::new();
+    let mut escaped = false;
+    let mut at = open + 1;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => break,
+            b'\n' => return None,
+            b'\\' => {
+                escaped = true;
+                let (value, next) = match *bytes.get(at + 1)? {
+                    b'n' => (vec![b'\n'], at + 2),
+                    b'r' => (vec![b'\r'], at + 2),
+                    b't' => (vec![b'\t'], at + 2),
+                    quoted @ (b'\\' | b'\'' | b'"') => (vec![quoted], at + 2),
+                    b'x' => {
+                        let hex = std::str::from_utf8(bytes.get(at + 2..at + 4)?).ok()?;
+                        (vec![u8::from_str_radix(hex, 16).ok()?], at + 4)
+                    }
+                    b'u' if bytes.get(at + 2) == Some(&b'{') => {
+                        let length = bytes[at + 3..].iter().position(|c| *c == b'}')?;
+                        let hex = std::str::from_utf8(&bytes[at + 3..at + 3 + length]).ok()?;
+                        let character = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+                        (character.to_string().into_bytes(), at + 4 + length)
+                    }
+                    _ => return None,
+                };
+                decoded.extend(value);
+                at = next;
+                continue;
+            }
+            other => decoded.push(other),
+        }
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'"') {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes[open + 1..at]).ok()?;
+    let name = if escaped {
+        std::borrow::Cow::Owned(String::from_utf8(decoded).ok()?)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    Some((name, at))
+}
+
 /// The ZON text with what each byte is.
 struct Zon<'a> {
     text: &'a str,
@@ -405,22 +458,23 @@ impl<'a> Zon<'a> {
     }
 
     /// The field name at `at` (a code `.`): `.name` or `.@"name"`, which
-    /// Zig reads as the same identifier. The decoded name and the index
-    /// just past it.
-    fn field_name(&self, at: usize) -> Option<(&'a str, usize)> {
+    /// Zig reads as the same identifier — escapes decoded, so `.@"f\x6fo"`
+    /// is `foo`. The `.` and the name are two tokens, trivia allowed
+    /// between them. The decoded name and the index just past it.
+    fn field_name(&self, at: usize) -> Option<(std::borrow::Cow<'a, str>, usize)> {
         if !self.is_code(at, b'.') {
             return None;
         }
-        let start = at + 1;
+        let start = self.skip_trivia(at + 1);
         if self.bytes.get(start) == Some(&b'@') && self.bytes.get(start + 1) == Some(&b'"') {
-            let length = self.text[start + 2..].find('"')?;
-            return Some((&self.text[start + 2..start + 2 + length], start + 3 + length));
+            let (name, close) = zon_decode_string(self.bytes, start + 1)?;
+            return Some((name, close + 1));
         }
         let length = self.bytes[start..]
             .iter()
             .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
             .count();
-        (length > 0).then(|| (&self.text[start..start + length], start + length))
+        (length > 0).then(|| (std::borrow::Cow::Borrowed(&self.text[start..start + length]), start + length))
     }
 
     /// After `=` at `at`, an anonymous struct `.{` — `.` and `{` being two
@@ -434,7 +488,7 @@ impl<'a> Zon<'a> {
     /// The fields of the struct literal whose braces are `open`/`close`, at
     /// its own level only: each one's decoded name, where its `.` is, and
     /// where its name ends. A field of a nested struct is not one of them.
-    fn fields(&self, open: usize, close: usize) -> Vec<(&'a str, usize, usize)> {
+    fn fields(&self, open: usize, close: usize) -> Vec<(std::borrow::Cow<'a, str>, usize, usize)> {
         let mut found = Vec::new();
         let mut depth = 0usize;
         let mut at = open + 1;
@@ -483,7 +537,9 @@ impl<'a> Zon<'a> {
 /// Linear in the text: line boundaries are only looked for by the one
 /// removal that needs them.
 fn zon_dependencies(zon: &Zon) -> Vec<ZonEntry> {
-    let Some(root_open) = zon.expect(0, b".").and_then(|dot| zon.expect(dot, b"{")).map(|brace| brace - 1) else {
+    // An optional byte order mark first; edits only cut spans, so it stays.
+    let first = if zon.text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let Some(root_open) = zon.expect(first, b".").and_then(|dot| zon.expect(dot, b"{")).map(|brace| brace - 1) else {
         return Vec::new();
     };
     let Some(root_close) = zon.matching_brace(root_open) else {
@@ -1135,6 +1191,34 @@ require (
         );
         let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
         assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn spaced_and_escaped_field_names_and_a_bom_are_still_zon() {
+        // `.` and the name are two tokens; a quoted name decodes its escapes.
+        let zon = "\u{feff}.{\n    . dependencies = .{\n        . // spaced\n        foo = .{ .path = \"f\" },\n        .@\"b\\x61r\" = .{ .url = \"u\", .hash = \"bar-1.2.3-h\" },\n        .@\"\\u{71}ux\" = .{ .path = \"q\" },\n    },\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", ""), ("bar", "1.2.3"), ("qux", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        // Removal keys on the decoded name, cuts the raw text, keeps the BOM.
+        let without = manifest_without(Language::Zig, zon, "bar").expect("removed");
+        assert!(without.starts_with('\u{feff}'));
+        assert!(!without.contains("b\\x61r"), "{without}");
+        assert_eq!(
+            zon_names(&without),
+            [("foo", ""), ("qux", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        let without = manifest_without(Language::Zig, &without, "foo").expect("removed");
+        assert!(!without.contains("foo ="), "{without}");
+        assert_eq!(zon_names(&without), [("qux".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn npm_removes_offline_and_installs_online() {
+        let remove = TS.remove.expect("npm uninstall");
+        assert_eq!(remove.last(), Some(&"--offline"));
+        assert!(!TS.add.contains(&"--offline"));
     }
 
     #[test]
