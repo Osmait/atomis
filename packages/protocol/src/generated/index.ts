@@ -16,6 +16,7 @@ export type { ProjectFile } from "./ProjectFile.js";
 export type { RunReason } from "./RunReason.js";
 export type { RunResult } from "./RunResult.js";
 export type { RunState } from "./RunState.js";
+export type { RuntimeClientMessage } from "./RuntimeClientMessage.js";
 export type { ServerEvent } from "./ServerEvent.js";
 export type { Severity } from "./Severity.js";
 export type { SourceRange } from "./SourceRange.js";
