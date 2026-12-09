@@ -23,7 +23,7 @@ use crate::languages::runtime::{
     RunnerEvent, RunnerOutcome, TerminalState,
 };
 use crate::languages::zig::compile_server;
-use crate::languages::zig::diagnostics::{discover_tests, match_runner_name, parse_compiler_diagnostics};
+use crate::languages::zig::diagnostics::{discover_tests, match_runner_name, parse_compiler_diagnostics_with_origin};
 
 fn instrument_error(path: &str, message: &str) -> AppDiagnostic {
     AppDiagnostic {
@@ -232,7 +232,7 @@ pub async fn run(
             });
             emit(RunnerEvent::Diagnostic {
                 owner: "compiler".to_string(),
-                diagnostics: editor_diagnostics(parse_compiler_diagnostics(&errors, &generated_path_str), session, &snapshot.files),
+                diagnostics: editor_diagnostics(parse_compiler_diagnostics_with_origin(&errors, &generated_path_str), session, &snapshot.files),
             });
             metrics.exit_code = Some(1);
             metrics.reason = Some("compiler error".to_string());
@@ -308,21 +308,30 @@ async fn fast_compile(
 /// `zig build instrumented [tests]`: the path for tests, package
 /// dependencies, libc, other systems, and whenever the compile server
 /// cannot be used. On failure, the finished outcome to return.
-/// Zig counts byte columns of the instrumented copy; the editor counts
-/// UTF-16 of the source (see `editor_columns`).
+/// Zig counts byte columns; the editor counts UTF-16 of the source (see
+/// `editor_columns`). Only a position in the instrumented copy is mapped
+/// through its insertions: the test build compiles `src/` itself, and its
+/// columns mapped through the longer generated line landed elsewhere.
 fn editor_diagnostics(
-    mut diagnostics: Vec<crate::protocol::AppDiagnostic>,
+    diagnostics: Vec<(crate::protocol::AppDiagnostic, bool)>,
     session: &Session,
     files: &[crate::protocol::ProjectFile],
 ) -> Vec<crate::protocol::AppDiagnostic> {
-    crate::languages::common::editor_columns(
-        &mut diagnostics,
-        &session.root,
-        files,
-        crate::languages::common::ColumnUnit::Bytes,
-        true,
-    );
     diagnostics
+        .into_iter()
+        .map(|(diagnostic, generated)| {
+            let mut one = [diagnostic];
+            crate::languages::common::editor_columns(
+                &mut one,
+                &session.root,
+                files,
+                crate::languages::common::ColumnUnit::Bytes,
+                generated,
+            );
+            let [diagnostic] = one;
+            diagnostic
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +401,7 @@ async fn classic_compile(
     if compile.exit_code != Some(0) || compile.limit.is_some() {
         emit(RunnerEvent::Diagnostic {
             owner: "compiler".to_string(),
-            diagnostics: editor_diagnostics(parse_compiler_diagnostics(&compile.stderr, generated_path_str), session, files),
+            diagnostics: editor_diagnostics(parse_compiler_diagnostics_with_origin(&compile.stderr, generated_path_str), session, files),
         });
         metrics.exit_code = compile.exit_code;
         metrics.signal = compile.signal.clone();

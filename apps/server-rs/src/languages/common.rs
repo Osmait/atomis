@@ -535,7 +535,9 @@ impl<'a> ProjectPaths<'a> {
     /// `src/<path>` of the project file `path` names, if it names one.
     pub fn file(&self, path: &str) -> Option<String> {
         let normalized = path.replace('\\', "/");
-        let normalized = normalized.strip_prefix("file://").unwrap_or(&normalized);
+        // A file URL spells `José` and `My Projects` percent-encoded.
+        let decoded = normalized.strip_prefix("file://").map(|url| percent_decode(url).unwrap_or_else(|| url.to_string()));
+        let normalized = decoded.as_deref().unwrap_or(&normalized);
         let relative = if normalized.starts_with('/') {
             self.roots
                 .iter()
@@ -550,26 +552,104 @@ impl<'a> ProjectPaths<'a> {
     }
 }
 
-/// Where a crash report points into the project: the first `file:line[:col]`
-/// in `text` that is a file of the project (see [`ProjectPaths`]), with one
-/// of `extensions` (a regex alternation such as `"ts|js"`). The first match
-/// anywhere used to win, and a Go deadlock's first frame is in the runtime.
+/// `%XX` escapes decoded; `None` when they do not make UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// A path as node's `pathToFileURL` writes it.
+fn percent_encode(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_graphic() && !b"\"#<>?`{}%\\^|[]".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Where a crash report points into the project: the earliest place in
+/// `text` that spells one of the project's files (one of `extensions`, a
+/// regex-free `|` list such as `"ts|js"`) under the session root — plain,
+/// or as a percent-encoded file URL — or relative as `generated/…` /
+/// `src/…`, followed by `:line[:column]`. The first match anywhere used to
+/// win, and a Go deadlock's first frame is in the runtime; reading only up
+/// to whitespace lost every location under a root like `My Projects`.
 pub fn crash_location(
     text: &str,
     root: &std::path::Path,
     files: &[crate::protocol::ProjectFile],
     extensions: &str,
 ) -> Option<(String, u32, Option<u32>)> {
-    let pattern = format!(r#"([^\s()\[\]<>"'`]+\.(?:{extensions})):(\d+)(?::(\d+))?"#);
-    let re = regex::Regex::new(&pattern).ok()?;
     let project = ProjectPaths::new(root, files);
-    let found = re.captures_iter(text).find_map(|capture| {
-        let path = project.file(capture.get(1)?.as_str())?;
-        let line = capture.get(2)?.as_str().parse().ok()?;
-        let column = capture.get(3).and_then(|m| m.as_str().parse().ok());
-        Some((path, line, column))
-    });
-    found
+    let extensions: Vec<&str> = extensions.split('|').collect();
+    let mut best: Option<(usize, usize, String, u32, Option<u32>)> = None;
+    for file in files {
+        let has_extension = file
+            .path
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extensions.contains(&extension));
+        if !has_extension {
+            continue;
+        }
+        let mut spellings: Vec<String> = Vec::new();
+        for directory in ["generated", "src"] {
+            for root in &project.roots {
+                spellings.push(format!("{root}/{directory}/{}", file.path));
+                spellings.push(percent_encode(&format!("{root}/{directory}/{}", file.path)));
+            }
+            spellings.push(format!("{directory}/{}", file.path));
+            spellings.push(format!("./{directory}/{}", file.path));
+        }
+        for spelling in &spellings {
+            for (position, _) in text.match_indices(spelling.as_str()) {
+                let before = &text[..position];
+                // Not the tail of some other path (`/other/src/main.go`).
+                let starts_a_path = before.ends_with("file://")
+                    || before.chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || "/._-~%".contains(c)));
+                if !starts_a_path {
+                    continue;
+                }
+                let Some((line, column)) = line_and_column(&text[position + spelling.len()..]) else {
+                    continue;
+                };
+                let better = best.as_ref().is_none_or(|(at, length, ..)| {
+                    position < *at || (position == *at && spelling.len() > *length)
+                });
+                if better {
+                    best = Some((position, spelling.len(), format!("src/{}", file.path), line, column));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, path, line, column)| (path, line, column))
+}
+
+/// `:line[:column]` at the start of `rest`.
+fn line_and_column(rest: &str) -> Option<(u32, Option<u32>)> {
+    let digits = |text: &str| -> Option<(u32, usize)> {
+        let length = text.bytes().take_while(u8::is_ascii_digit).count();
+        Some((text[..length].parse().ok()?, length))
+    };
+    let after = rest.strip_prefix(':')?;
+    let (line, length) = digits(after)?;
+    let column = after[length..].strip_prefix(':').and_then(digits).map(|(column, _)| column);
+    Some((line, column))
 }
 
 /// How a compiler counts columns.
@@ -637,6 +717,36 @@ fn align_inserted(generated: &[char], source: &[char]) -> Option<Vec<usize>> {
     Some(map)
 }
 
+/// [`align_inserted`], affordable for any line: one too long to align whole
+/// is aligned on what differs, between the text both lines start and end
+/// with. Clamping the generated column instead put a squiggle after a long
+/// line's `__atomis_out(…)` insertion well past its identifier.
+fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
+    if let Some(map) = align_inserted(generated, source) {
+        return map;
+    }
+    let (g_len, s_len) = (generated.len(), source.len());
+    let prefix = generated.iter().zip(source).take_while(|(g, s)| g == s).count();
+    let suffix = generated[prefix..]
+        .iter()
+        .rev()
+        .zip(source[prefix..].iter().rev())
+        .take_while(|(g, s)| g == s)
+        .count();
+    let middle = align_inserted(&generated[prefix..g_len - suffix], &source[prefix..s_len - suffix]);
+    (0..=g_len)
+        .map(|g| {
+            if g < prefix {
+                g
+            } else if g >= g_len - suffix {
+                s_len - (g_len - g)
+            } else {
+                prefix + middle.as_ref().map_or(0, |map| map[g - prefix])
+            }
+        })
+        .collect()
+}
+
 /// Rewrites compiler columns into the editor's, so a squiggle lands on its
 /// token and dedupes against the language server's own entry: Monaco and
 /// the language servers count UTF-16 code units of the line the user
@@ -697,10 +807,7 @@ pub fn editor_columns(
             let source_index = if compiled_line == source_line {
                 index
             } else {
-                match align_inserted(&compiled_chars, &source_chars) {
-                    Some(map) => map[index],
-                    None => index.min(source_chars.len()),
-                }
+                align_line(&compiled_chars, &source_chars)[index]
             };
             let utf16: usize = source_chars[..source_index.min(source_chars.len())]
                 .iter()
@@ -951,6 +1058,31 @@ mod crash_location_tests {
         let other = "/usr/src/debug/glibc/assert.c:101: oops\n";
         assert_eq!(crash_location(other, Path::new(ROOT), &files(&["assert.c"]), "c"), None);
     }
+
+    #[test]
+    fn roots_and_files_with_spaces_or_accents_still_locate() {
+        let root = Path::new("/home/José/My Projects/abc");
+        let go = "panic: boom\n\ngoroutine 1 [running]:\nmain.main()\n\t/home/José/My Projects/abc/generated/main.go:9 +0x1d\n";
+        assert_eq!(
+            crash_location(go, root, &files(&["main.go"]), "go"),
+            Some(("src/main.go".to_string(), 9, None))
+        );
+        // node writes file URLs, percent-encoded.
+        let node = "Error: x\n    at f (file:///home/Jos%C3%A9/My%20Projects/abc/generated/my%20lib.ts:4:11)\n";
+        assert_eq!(
+            crash_location(node, root, &files(&["main.ts", "my lib.ts"]), "ts"),
+            Some(("src/my lib.ts".to_string(), 4, Some(11)))
+        );
+        let project = ProjectPaths::new(root, &[]);
+        let listed = files(&["main.ts"]);
+        let project_with = ProjectPaths { files: &listed, ..project };
+        assert_eq!(
+            project_with.file("file:///home/Jos%C3%A9/My%20Projects/abc/generated/main.ts").as_deref(),
+            Some("src/main.ts")
+        );
+        // A plain path keeps its `%`.
+        assert_eq!(project_with.file("/home/José/My Projects/abc/src/main.ts").as_deref(), Some("src/main.ts"));
+    }
 }
 
 #[cfg(test)]
@@ -1020,6 +1152,19 @@ mod editor_column_tests {
         let mut at_end = vec![diagnostic(6, end)];
         editor_columns(&mut at_end, &root, &files, ColumnUnit::Bytes, true);
         assert_eq!(at_end[0].column, source.split('\n').nth(5).unwrap().len() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_line_too_long_to_align_whole_still_maps_its_columns() {
+        let padding = "a".repeat(1200);
+        let source = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; fmt.Println(x, nope)\n}}\n");
+        let generated = format!("package main\nfunc main() {{\n\tx := \"{padding}\"; __atomis_probe(\"id\", 3, 2, \"x\", x); fmt.Fprintln(__atomis_out(1, 1, 3, 20), x, nope)\n}}\n");
+        let (root, files) = project(&source, Some(&generated));
+        let generated_line = generated.split('\n').nth(2).unwrap();
+        let mut diagnostics = vec![diagnostic(3, generated_line.find("nope").unwrap() as u32 + 1)];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, source.split('\n').nth(2).unwrap().find("nope").unwrap() as u32 + 1);
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -257,12 +257,18 @@ impl<'a> MarkerParser<'a> {
     /// of a report.
     fn advance_error_block(&mut self, line: &str) -> bool {
         let text = line.trim_end_matches(['\n', '\r']);
+        // A crash report runs to the quiet, whatever it quotes: a panic
+        // message holding a traceback header must not end it at the next
+        // unindented line.
+        if self.error_block == ErrorBlock::Crash {
+            return true;
+        }
         if text.to_lowercase().contains("traceback (most recent call last)") {
             self.error_block = ErrorBlock::TracebackFrames;
             return true;
         }
         match self.error_block {
-            ErrorBlock::Crash => return true,
+            ErrorBlock::Crash => unreachable!("handled above"),
             ErrorBlock::TracebackFrames => {
                 // Frames and their source lines are indented; the first line
                 // that is not is the exception itself, the block's last.
@@ -556,5 +562,14 @@ mod tests {
             lines.iter().all(|(line, _, _)| !line.contains("ATOMIS_LOG")),
             "half a marker streamed out as text"
         );
+    }
+
+    #[test]
+    fn a_panic_quoting_a_traceback_header_stays_a_crash() {
+        let lines = collect(
+            &["thread 'main' panicked at src/main.rs:2:5:\nTraceback (most recent call last):\nExit\nmore of the dump\n"],
+            true,
+        );
+        assert!(lines.iter().all(|(_, category, _)| *category == OutputCategory::Error), "{lines:?}");
     }
 }
