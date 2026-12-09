@@ -46,6 +46,8 @@ import { useRuntimeEvents } from "../features/runtime/useRuntimeEvents.js";
 import { useRunInput } from "../features/runtime/useRunInput.js";
 import {
 	languageForPath,
+	lspLanguageForPath,
+	monacoIdsServedBy,
 	monacoLanguageFor,
 	WEB_LANGUAGE_PACKS,
 } from "../features/editor/languagePacks.js";
@@ -374,7 +376,7 @@ export function App(): React.JSX.Element {
 					}));
 				},
 				setStatus,
-				pack.monacoId,
+				monacoIdsServedBy(language),
 				serverName,
 			);
 			lspClientsRef.current[language] = client;
@@ -399,7 +401,7 @@ export function App(): React.JSX.Element {
 
 	const openInLsp = useCallback(
 		(path: string, model: MonacoApi.editor.ITextModel): void => {
-			const language = languageForPath(path);
+			const language = lspLanguageForPath(path, sessionRef.current?.language);
 			if (!language) return;
 			const client = ensureLspClient(language, model);
 			client?.open(model, versionRef.current);
@@ -531,7 +533,7 @@ export function App(): React.JSX.Element {
 			// it directly. The runtime's document version stays put (this is
 			// not our edit, and the version gate compares exactly); the
 			// client pads its own wire version monotonic.
-			const language = languageForPath(path);
+			const language = lspLanguageForPath(path, sessionRef.current?.language);
 			if (language)
 				lspClientsRef.current[language]?.change(
 					model,
@@ -907,7 +909,11 @@ export function App(): React.JSX.Element {
 
 	const activeFile = files.find((file) => file.path === activePath) ?? files[0];
 	useEffect(() => {
-		if (!activeFile || !languageForPath(activeFile.path)) return;
+		if (
+			!activeFile ||
+			!lspLanguageForPath(activeFile.path, sessionRef.current?.language)
+		)
+			return;
 		const timer = setTimeout(() => {
 			const monaco = monacoRef.current;
 			if (!monaco) return;
@@ -934,11 +940,12 @@ export function App(): React.JSX.Element {
 			setStale(true);
 			const model = editorRef.current?.getModel();
 			const language = languageForPath(path);
-			if (model && language)
+			const lspLanguage = lspLanguageForPath(path, session.language);
+			if (model && lspLanguage)
 				(
-					lspClientsRef.current[language] ??
-					(lspPausedRef.current.has(language)
-						? ensureLspClient(language, model)
+					lspClientsRef.current[lspLanguage] ??
+					(lspPausedRef.current.has(lspLanguage)
+						? ensureLspClient(lspLanguage, model)
 						: undefined)
 				)?.change(model, version, source);
 			if (language && settingsRef.current.autoRun)
@@ -1099,7 +1106,7 @@ export function App(): React.JSX.Element {
 		sendSettings({ ...settings, autoRun: !settings.autoRun });
 	const visibleSource =
 		activeFile?.source ?? session.initialSource ?? loadEntrySource() ?? "";
-	const editorLanguage = monacoLanguageFor(activePath);
+	const editorLanguage = monacoLanguageFor(activePath, session.language);
 	const degradedMessages = Object.entries(session.degraded)
 		.filter(([key]) => key.startsWith(activeLanguage))
 		.map(([, message]) => message ?? "");

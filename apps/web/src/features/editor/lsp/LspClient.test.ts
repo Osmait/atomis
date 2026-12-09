@@ -58,12 +58,18 @@ interface CapturedHoverProvider {
 }
 
 const hoverProviders: CapturedHoverProvider[] = [];
+/** The language selector each hover provider was registered for. */
+const hoverSelectors: (string | readonly string[])[] = [];
 const disposable = { dispose: (): void => undefined };
 const fakeMonaco = {
 	languages: {
 		registerCompletionItemProvider: () => disposable,
-		registerHoverProvider: (_id: string, provider: CapturedHoverProvider) => {
+		registerHoverProvider: (
+			selector: string | readonly string[],
+			provider: CapturedHoverProvider,
+		) => {
 			hoverProviders.push(provider);
+			hoverSelectors.push(selector);
 			return disposable;
 		},
 		registerDefinitionProvider: () => disposable,
@@ -80,10 +86,15 @@ const fakeMonaco = {
 	Uri: { parse: (value: string) => ({ toString: () => value }) },
 } as object as typeof Monaco;
 
-function fakeModel(uri: string, text: string): Monaco.editor.ITextModel {
+function fakeModel(
+	uri: string,
+	text: string,
+	languageId = "zig",
+): Monaco.editor.ITextModel {
 	return {
 		uri: { toString: () => uri },
 		getValue: () => text,
+		getLanguageId: () => languageId,
 	} as object as Monaco.editor.ITextModel;
 }
 
@@ -108,8 +119,10 @@ const sentMessages = (
 			},
 	);
 
-function connectClient() {
-	const model = fakeModel("file:///ws/src/main.zig", "const x = 1;");
+function connectClient(
+	languageIds: string | readonly string[] = "zig",
+	model = fakeModel("file:///ws/src/main.zig", "const x = 1;"),
+) {
 	const statuses: string[] = [];
 	const client = new LspClient(
 		fakeMonaco,
@@ -118,7 +131,7 @@ function connectClient() {
 		() => undefined,
 		() => undefined,
 		(status) => statuses.push(status),
-		"zig",
+		languageIds,
 		"zls",
 	);
 	client.connect("ws://fake/lsp", 1);
@@ -147,6 +160,7 @@ beforeEach(() => {
 	vi.stubGlobal("WebSocket", FakeWebSocket as object as typeof WebSocket);
 	FakeWebSocket.instances = [];
 	hoverProviders.length = 0;
+	hoverSelectors.length = 0;
 });
 
 afterEach(() => {
@@ -190,6 +204,27 @@ describe("LspClient", () => {
 			(message) => message.params?.textDocument?.version ?? 0,
 		);
 		expect(versions[1]).toBeGreaterThan(versions[0]!);
+	});
+
+	it("opens each document as its own language and serves every one", async () => {
+		const { client, socket, completeHandshake } = connectClient(
+			["typescript", "javascript"],
+			fakeModel("file:///ws/src/main.ts", "export {};", "typescript"),
+		);
+		socket.opens();
+		await completeHandshake();
+		client.open(fakeModel("file:///ws/src/util.js", "export const a = 1;", "javascript"), 2);
+		const opens = sentMessages(socket)
+			.filter((message) => message.method === "textDocument/didOpen")
+			.map(
+				(message) =>
+					(message.params?.textDocument as { languageId?: string } | undefined)
+						?.languageId,
+			);
+		// A `.js` file sent as "typescript" is type-checked as TypeScript.
+		expect(opens).toEqual(["typescript", "javascript"]);
+		// And `.js` models get hover, completion and the rest as well.
+		expect(hoverSelectors).toEqual([["typescript", "javascript"]]);
 	});
 
 	it("a request nobody answers resolves null after the timeout", async () => {

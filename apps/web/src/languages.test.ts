@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { languageForPath, monacoLanguageFor } from "./features/editor/languagePacks.js";
+import {
+	languageForPath,
+	lspLanguageForPath,
+	monacoIdsServedBy,
+	monacoLanguageFor,
+} from "./features/editor/languagePacks.js";
 
 describe("languageForPath", () => {
 	it("routes by extension", () => {
@@ -26,5 +31,30 @@ describe("monacoLanguageFor", () => {
 		expect(monacoLanguageFor("lib.h")).toBe("c");
 		expect(monacoLanguageFor("lib.hpp")).toBe("cpp");
 		expect(monacoLanguageFor("input.txt")).toBe("plaintext");
+	});
+});
+
+describe("lspLanguageForPath", () => {
+	it("sends headers to clangd, as the session's C or C++", () => {
+		expect(lspLanguageForPath("lib.h")).toBe("c");
+		expect(lspLanguageForPath("lib.h", "c")).toBe("c");
+		expect(lspLanguageForPath("lib.h", "cpp")).toBe("cpp");
+		expect(lspLanguageForPath("lib.hpp", "c")).toBe("cpp");
+		// A header runs nothing: run routing does not see it.
+		expect(languageForPath("lib.h")).toBeUndefined();
+		// And it edits as the language that serves it.
+		expect(monacoLanguageFor("lib.h", "cpp")).toBe("cpp");
+		expect(monacoLanguageFor("lib.h", "c")).toBe("c");
+	});
+	it("leaves everything else to the packs", () => {
+		expect(lspLanguageForPath("main.py", "cpp")).toBe("py");
+		expect(lspLanguageForPath("input.txt", "cpp")).toBeUndefined();
+	});
+});
+
+describe("monacoIdsServedBy", () => {
+	it("covers javascript files under the TypeScript server", () => {
+		expect(monacoIdsServedBy("ts")).toEqual(["typescript", "javascript"]);
+		expect(monacoIdsServedBy("cpp")).toEqual(["cpp"]);
 	});
 });

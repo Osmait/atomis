@@ -5,7 +5,7 @@ import type { Monaco } from "@monaco-editor/react";
 import type { CreateSessionResponse, ProbeDescriptor } from "@atomis/protocol";
 import type { ProjectFile } from "../../shared/types.js";
 import type { Settings } from "../../shared/stores/settings.js";
-import { toggleProbe } from "../../shared/lib/runtimeState.js";
+import { probeOnLine, toggleProbe } from "../../shared/lib/runtimeState.js";
 import { installVimExtensions } from "./vimExtensions.js";
 
 /** What the editor needs on the way up, and who to tell once it is. */
@@ -140,13 +140,11 @@ export function useEditorMount({
 				mouse.target.position
 			) {
 				const line = mouse.target.position.lineNumber;
-				const clicked = catalogRef.current.find(
-					(candidate) =>
-						candidate.supported &&
-						candidate.originalRange.startLine === line &&
-						((candidate as ProbeDescriptor & { path?: string }).path ??
-							`src/${entryRef.current}`) ===
-							`src/${activePathRef.current}`,
+				const clicked = probeOnLine(
+					catalogRef.current,
+					line,
+					activePathRef.current,
+					entryRef.current,
 				);
 				if (clicked) {
 					setPeek((previous) =>
@@ -163,11 +161,14 @@ export function useEditorMount({
 				!mouse.target.position
 			)
 				return;
-			const probe = catalogRef.current.find(
-				(candidate) =>
-					candidate.supported &&
-					candidate.originalRange.startLine ===
-						mouse.target.position?.lineNumber,
+			// Glyphs are drawn for the active file only, so only its probes
+			// answer a click: another file's probe on the same line is not
+			// the one under the pointer.
+			const probe = probeOnLine(
+				catalogRef.current,
+				mouse.target.position.lineNumber,
+				activePathRef.current,
+				entryRef.current,
 			);
 			if (!probe) return;
 			const next = {

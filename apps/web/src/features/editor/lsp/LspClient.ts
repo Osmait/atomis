@@ -94,6 +94,13 @@ export class LspClient {
 	private capabilities: Record<string, JsonValue> = {};
 
 	/**
+	 * The Monaco languages this server answers for, providers included: the
+	 * TypeScript server serves `.js` models too, which Monaco edits as
+	 * "javascript".
+	 */
+	private readonly languageIds: string[];
+
+	/**
 	 * Fires once, when the socket closes for good. The owner caches clients
 	 * by language; a dead one handed out of that cache answers nothing, so
 	 * this is where the owner drops it and lets the next ensure build anew.
@@ -115,9 +122,12 @@ export class LspClient {
 			diagnostics: LspDiagnostic[],
 		) => void,
 		private readonly onStatus: (status: string) => void,
-		private readonly languageId: string = "zig",
+		languageIds: string | readonly string[] = "zig",
 		private readonly serverName: string = "zls",
-	) {}
+	) {
+		this.languageIds =
+			typeof languageIds === "string" ? [languageIds] : [...languageIds];
+	}
 
 	public connect(url: string, documentVersion: number): void {
 		this.socket = new WebSocket(url);
@@ -220,7 +230,9 @@ export class LspClient {
 		this.notify("textDocument/didOpen", {
 			textDocument: {
 				uri,
-				languageId: this.languageId,
+				// The model's own: a `.js` file sent as "typescript" is
+				// checked as TypeScript (strict, implicit any and all).
+				languageId: model.getLanguageId(),
 				version,
 				text: model.getValue(),
 			},
@@ -258,7 +270,7 @@ export class LspClient {
 		const capabilities = this.capabilities;
 		if (capabilities.completionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerCompletionItemProvider(this.languageId, {
+				this.monaco.languages.registerCompletionItemProvider(this.languageIds, {
 					...((
 						capabilities.completionProvider as { triggerCharacters?: string[] }
 					).triggerCharacters
@@ -329,7 +341,7 @@ export class LspClient {
 
 		if (capabilities.hoverProvider)
 			this.disposables.push(
-				this.monaco.languages.registerHoverProvider(this.languageId, {
+				this.monaco.languages.registerHoverProvider(this.languageIds, {
 					provideHover: async (model, at) => {
 						const hover = await this.request<{
 							contents?: JsonValue;
@@ -347,7 +359,7 @@ export class LspClient {
 
 		if (capabilities.definitionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerDefinitionProvider(this.languageId, {
+				this.monaco.languages.registerDefinitionProvider(this.languageIds, {
 					provideDefinition: async (model, at) => {
 						const response = await this.request<LspLocation | LspLocation[] | null>(
 							"textDocument/definition",
@@ -366,7 +378,7 @@ export class LspClient {
 
 		if (capabilities.referencesProvider)
 			this.disposables.push(
-				this.monaco.languages.registerReferenceProvider(this.languageId, {
+				this.monaco.languages.registerReferenceProvider(this.languageIds, {
 					provideReferences: async (model, at) => {
 						const response = await this.request<LspLocation[] | null>(
 							"textDocument/references",
@@ -385,7 +397,7 @@ export class LspClient {
 
 		if (capabilities.documentFormattingProvider)
 			this.disposables.push(
-				this.monaco.languages.registerDocumentFormattingEditProvider(this.languageId, {
+				this.monaco.languages.registerDocumentFormattingEditProvider(this.languageIds, {
 					provideDocumentFormattingEdits: async (model) =>
 						this.textEdits(
 							await this.request<LspTextEdit[] | null>(
@@ -408,7 +420,7 @@ export class LspClient {
 		>(capabilities.semanticTokensProvider);
 		if (semantic?.legend && semantic.full)
 			this.disposables.push(
-				this.monaco.languages.registerDocumentSemanticTokensProvider(this.languageId, {
+				this.monaco.languages.registerDocumentSemanticTokensProvider(this.languageIds, {
 					getLegend: () => ({
 						tokenTypes: semantic.legend?.tokenTypes ?? [],
 						tokenModifiers: semantic.legend?.tokenModifiers ?? [],
@@ -432,7 +444,7 @@ export class LspClient {
 
 		if (capabilities.inlayHintProvider)
 			this.disposables.push(
-				this.monaco.languages.registerInlayHintsProvider(this.languageId, {
+				this.monaco.languages.registerInlayHintsProvider(this.languageIds, {
 					provideInlayHints: async (model, requestedRange) => {
 						const hints = await this.request<
 							| {
@@ -468,7 +480,7 @@ export class LspClient {
 
 		if (capabilities.codeActionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerCodeActionProvider(this.languageId, {
+				this.monaco.languages.registerCodeActionProvider(this.languageIds, {
 					provideCodeActions: async (model, selectedRange, context) => {
 						const actions = await this.request<
 							| {

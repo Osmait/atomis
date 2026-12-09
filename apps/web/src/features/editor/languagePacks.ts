@@ -14,6 +14,8 @@ export interface WebLanguagePack {
 	entryFile: string;
 	/** Monaco language id used for models and providers */
 	monacoId: string;
+	/** Other Monaco ids of files this pack's language server serves. */
+	alsoServes?: readonly string[];
 	serverName: string;
 	runCommand: string;
 	testCommand: string;
@@ -60,6 +62,7 @@ export const WEB_LANGUAGE_PACKS: Record<Language, WebLanguagePack> = {
 		extensions: [".ts", ".js", ".mjs", ".cjs"],
 		entryFile: "main.ts",
 		monacoId: "typescript",
+		alsoServes: ["javascript"],
 		serverName: "tsserver",
 		runCommand: "node main.ts",
 		testCommand: "node --test",
@@ -106,6 +109,28 @@ export function languageForPath(path: string): Language | undefined {
 	)?.id;
 }
 
+/**
+ * The language whose server a file goes to. A header belongs to no pack —
+ * it does not run — but clangd serves it: a `.hpp` always as C++, a `.h`
+ * as the session's C or C++.
+ */
+export function lspLanguageForPath(
+	path: string,
+	sessionLanguage?: Language,
+): Language | undefined {
+	const language = languageForPath(path);
+	if (language) return language;
+	if (path.endsWith(".hpp")) return "cpp";
+	if (path.endsWith(".h")) return sessionLanguage === "cpp" ? "cpp" : "c";
+	return undefined;
+}
+
+/** Every Monaco language id a language's server answers for. */
+export function monacoIdsServedBy(language: Language): string[] {
+	const pack = WEB_LANGUAGE_PACKS[language];
+	return [pack.monacoId, ...(pack.alsoServes ?? [])];
+}
+
 export function registerAllLanguages(monaco: typeof Monaco): void {
 	for (const pack of Object.values(WEB_LANGUAGE_PACKS)) pack.register(monaco);
 }
@@ -113,9 +138,12 @@ export function registerAllLanguages(monaco: typeof Monaco): void {
 /**
  * Monaco language id for any project path: session languages by extension
  * (plain `.js`/`.mjs` files edit as javascript), plus the asset types the
- * tree can hold.
+ * tree can hold. A header edits as the language whose server serves it.
  */
-export function monacoLanguageFor(path: string): string {
+export function monacoLanguageFor(
+	path: string,
+	sessionLanguage?: Language,
+): string {
 	const language = languageForPath(path);
 	if (language)
 		return /\.(js|mjs|cjs)$/.test(path)
@@ -123,7 +151,7 @@ export function monacoLanguageFor(path: string): string {
 			: WEB_LANGUAGE_PACKS[language].monacoId;
 	if (path.endsWith(".json")) return "json";
 	if (path.endsWith(".md")) return "markdown";
-	if (path.endsWith(".h")) return "c";
-	if (path.endsWith(".hpp")) return "cpp";
+	const header = lspLanguageForPath(path, sessionLanguage);
+	if (header) return WEB_LANGUAGE_PACKS[header].monacoId;
 	return "plaintext";
 }

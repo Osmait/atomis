@@ -409,6 +409,21 @@ describe("useRuntimeSocket", () => {
 		expect(socket()?.sent.length).toBe(before);
 	});
 
+	test("a dropped socket marks the language clients it closed for restart", () => {
+		vi.useFakeTimers();
+		const dispose = vi.fn();
+		const onIdlePause = vi.fn();
+		const lspClientsRef = { current: { py: { dispose }, c: { dispose } } };
+		const { socket } = mount(undefined, { onIdlePause, lspClientsRef });
+		act(() => socket()?.opens());
+		// A screen lock or a network blip: not an idle pause, but the
+		// clients go all the same, and dispose() fires no onClose of theirs.
+		act(() => socket()?.disconnects());
+		expect(dispose).toHaveBeenCalledTimes(2);
+		expect(onIdlePause).toHaveBeenCalledWith(["py", "c"]);
+		expect(lspClientsRef.current).toEqual({});
+	});
+
 	test("a tab hidden for a while lets go of its socket, without a retry", async () => {
 		vi.useFakeTimers();
 		const dispose = vi.fn();
