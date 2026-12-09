@@ -29,9 +29,11 @@ ARG ZLS_SHA256=ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6
 ARG NODE_VERSION=22.23.3
 ARG NODE_SHA256=df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
 # The official tarball, not bookworm's golang-go: the distro ships 1.19 and
-# the go.mod files declare `go 1.22`, which 1.19 refuses to build.
-ARG GO_VERSION=1.22.12
-ARG GO_SHA256=4fa4f869b0f7fc6bb1eb2660e74657fbf04cdd290b5aef905585c86051b34d43
+# the go.mod files declare `go 1.22`, which 1.19 refuses to build. Current,
+# not the floor: sessions never switch toolchains (GOTOOLCHAIN=local), so
+# this Go is the newest any added module may ask for.
+ARG GO_VERSION=1.27.5
+ARG GO_SHA256=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 ARG UV_VERSION=0.12.7
 ARG UV_SHA256=788f18abea7c5f55d6216e4f5613fd89d4d59b631efeec117b2b07fe72f1da21
 
@@ -76,12 +78,13 @@ RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/
 # TypeScript of its own: a session has no node_modules, so it falls back to
 # whatever `require('typescript')` finds from its install — a global one
 # beside it. 5.x, because TypeScript 7 ships no tsserver.js.
-RUN rustup component add rust-analyzer \
+# rust-src too: without the standard library's sources rust-analyzer knows
+# nothing about std — no hover, no completion on anything from it.
+RUN rustup component add rust-analyzer rust-src \
     && npm install -g typescript-language-server@6.0.0 typescript@5.9.3 pyright@1.1.413
 
-# gopls for Go's editor features: the last release that builds with this
-# Go (0.17 needs 1.23).
-ARG GOPLS_VERSION=v0.16.2
+# gopls for Go's editor features, matched to the Go above (0.24 needs 1.27).
+ARG GOPLS_VERSION=v0.24.0
 RUN GOBIN=/usr/local/bin GOTOOLCHAIN=local go install "golang.org/x/tools/gopls@${GOPLS_VERSION}"
 
 WORKDIR /src
@@ -90,8 +93,22 @@ RUN corepack prepare --activate && pnpm install --frozen-lockfile && pnpm build
 
 # pnpm links packages into a content store, and COPY --from copies a symlink
 # as a symlink — which would arrive in the runtime image pointing at nothing.
+#
+# TypeScript 7's tsc is a launcher for a native binary in a per-platform
+# package, a pnpm *sibling* of `typescript` rather than something inside
+# it; and the sessions' tsconfig asks for the Node types by path. Without
+# either, tsc failed before checking anything and every TS run read as
+# "no type errors". Both are staged beside it.
 RUN cp -rL /src/node_modules/typescript /opt/typescript \
-    && cp -rL /src/node_modules/typescript-ast /opt/typescript-ast
+    && cp -rL /src/node_modules/typescript-ast /opt/typescript-ast \
+    && mkdir -p /opt/ts-support/@types \
+    && cp -rL "$(readlink -f /src/node_modules/typescript)/../@typescript" /opt/ts-support/@typescript \
+    && cp -rL /src/node_modules/@types/node /opt/ts-support/@types/node
+
+# Every Rust build is done. The registry and git checkouts are the server's
+# own dependencies — sessions keep theirs in their workspace — and were the
+# bulk of /usr/local/cargo, copied whole into the runtime image below.
+RUN rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 
 # The same trap for the launchers npm puts in /usr/local/bin: each is a
 # relative symlink into lib/node_modules, and a symlink NAMED in a COPY is
@@ -168,6 +185,7 @@ COPY --from=build /src/rust/runtime /app/rust/runtime
 COPY --from=build /src/rust/session-template /app/rust/session-template
 # TypeScript sessions type-check with this exact tsc, found by path.
 COPY --from=build /opt/typescript /app/node_modules/typescript
+COPY --from=build /opt/ts-support/ /app/node_modules/
 # The TS instrumenter parses with the `typescript-ast` alias (TypeScript 5's
 # compiler API; 7's tsc above has none). Without it every TS run failed with
 # "Instrumentation failed" — unseen while the old Node kept TS switched off.

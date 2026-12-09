@@ -20,11 +20,10 @@ fn to_json(event: &ServerEvent) -> String {
 }
 
 fn run_disabled_message(language: Language) -> String {
-    if language == Language::Rust {
-        "Run is disabled: Rust 1.75+ is required. Run pnpm run doctor.".to_string()
-    } else {
-        "Run is disabled: Zig 0.16.x is required. Run pnpm run doctor.".to_string()
-    }
+    format!(
+        "Run is disabled: {} is required. Run pnpm run doctor.",
+        crate::languages::packs::pack(language).run.expected
+    )
 }
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
@@ -230,14 +229,13 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         let version = session.current().await.version;
         scheduler.run(version, Some(session.language)).await;
     } else {
-        let message = if session.language == Language::Rust {
-            "Rust 1.75+ is unavailable; Run is disabled. Run pnpm run doctor."
-        } else {
-            "Zig 0.16.x is unavailable; Run is disabled. Run pnpm run doctor."
-        };
+        let message = format!(
+            "{} is unavailable; Run is disabled. Run pnpm run doctor.",
+            crate::languages::packs::pack(session.language).run.expected
+        );
         let _ = outbox_tx.send(ServerEvent::ServerError {
             recoverable: true,
-            message: message.to_string(),
+            message,
             details: None,
         });
     }
@@ -527,11 +525,13 @@ async fn run_deps_command(
         error: None,
     });
 
-    let mut env: Vec<(String, String)> = support
-        .fetch_env
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect();
+    let mut env = crate::languages::packs::toolchain_env(language, &session.root);
+    env.extend(
+        support
+            .fetch_env
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+    );
     if !installing {
         // Removal is a local edit; keep it offline.
         env.retain(|(key, _)| key != "CARGO_NET_OFFLINE" && key != "GOPROXY");
@@ -588,10 +588,14 @@ async fn run_deps_command(
                     limits: crate::exec::supervisor::ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
                     cancel: cancel.clone(),
                     probe_fd: false,
-                    env: support
-                        .fetch_env
-                        .iter()
-                        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    env: crate::languages::packs::toolchain_env(language, &session.root)
+                        .into_iter()
+                        .chain(
+                            support
+                                .fetch_env
+                                .iter()
+                                .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+                        )
                         .collect(),
                     sandbox: sandbox.clone(),
                     callbacks: crate::exec::supervisor::StreamCallbacks {

@@ -13,10 +13,13 @@ if [ "$(id -u)" = 0 ]; then
     mkdir -p /data
     # Only what is not ours yet gets a chown; `find` still visits every
     # inode of the volume on each start.
-    find /data -xdev ! -user atomis -exec chown atomis:atomis {} +
+    # -h: a link in the volume is re-owned itself, never what it points at.
+    find /data -xdev ! -user atomis -exec chown -h atomis:atomis {} +
     export HOME=/home/atomis USER=atomis LOGNAME=atomis
+    # no-new-privs: nothing the server starts can gain privileges through a
+    # setuid binary (su, mount…), Landlock or not.
     exec setpriv --reuid=atomis --regid=atomis --init-groups --inh-caps=-all \
-        atomis-server "$@"
+        --no-new-privs atomis-server "$@"
 fi
 
 exec atomis-server "$@"

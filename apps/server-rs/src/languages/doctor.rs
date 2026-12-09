@@ -14,7 +14,14 @@ pub struct DoctorCheck {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+    /// A failed optional check degrades one language; it does not fail the
+    /// doctor as a whole.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
 }
+
+/// Each probe gets this long: one hung tool must not hang `/api/doctor`.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn command(
     command: &str,
@@ -30,13 +37,154 @@ async fn command(
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    match cmd.output().await {
-        Ok(output) => (
+    match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) => (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).to_string(),
             String::from_utf8_lossy(&output.stderr).to_string(),
         ),
-        Err(error) => (None, String::new(), error.to_string()),
+        Ok(Err(error)) => (None, String::new(), error.to_string()),
+        Err(_) => (None, String::new(), format!("no answer within {} s", PROBE_TIMEOUT.as_secs())),
+    }
+}
+
+/// Starts a language server the way a session does and waits for its answer
+/// to `initialize`. A version flag proves little: the TS server printed one
+/// with no tsserver to load, and pyright's probe is a different binary from
+/// the server a session starts.
+async fn lsp_initializes(language: crate::protocol::Language, command: &str) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let root = std::env::temp_dir().join(format!("atomis-doctor-lsp-{}", crate::util::random_hex(6)));
+    tokio::fs::create_dir_all(&root).await.map_err(|error| error.to_string())?;
+    let outcome = async {
+        let mut child = tokio::process::Command::new(command)
+            .args(crate::languages::packs::lsp_args(language, &root))
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        let uri = format!("file://{}", root.to_string_lossy());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "processId": null,
+                "rootUri": uri,
+                "capabilities": {},
+                "workspaceFolders": [{ "uri": uri, "name": "doctor" }],
+            },
+        })
+        .to_string();
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        stdin
+            .write_all(format!("Content-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut stdout = child.stdout.take().ok_or("no stdout")?;
+        let mut seen = Vec::new();
+        let mut buffer = [0u8; 8192];
+        let answered = tokio::time::timeout(PROBE_TIMEOUT, async {
+            loop {
+                let n = stdout.read(&mut buffer).await.unwrap_or(0);
+                if n == 0 {
+                    return Err("exited before answering initialize".to_string());
+                }
+                seen.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&seen);
+                // Servers log through notifications first; the answer is
+                // the message that carries our id.
+                if text.contains("\"id\":1") || text.contains("\"id\": 1") {
+                    return if text.contains("\"error\"") && !text.contains("\"result\"") {
+                        Err("initialize failed".to_string())
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+        })
+        .await;
+        drop(stdin);
+        let _ = child.start_kill();
+        answered.unwrap_or_else(|_| Err(format!("no answer to initialize within {} s", PROBE_TIMEOUT.as_secs())))
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    outcome
+}
+
+fn language_label(language: crate::protocol::Language) -> &'static str {
+    use crate::protocol::Language;
+    match language {
+        Language::Zig => "Zig",
+        Language::Rust => "Rust",
+        Language::Go => "Go",
+        Language::Ts => "TS",
+        Language::Py => "Python",
+        Language::C => "C",
+        Language::Cpp => "C++",
+    }
+}
+
+/// One optional tool: version probe judged by the same rule sessions use,
+/// plus, for a language server, a real start.
+async fn optional_check(
+    group: &'static str,
+    check: &'static crate::languages::packs::ToolCheck,
+    server: Option<(crate::protocol::Language, &'static str)>,
+) -> DoctorCheck {
+    let (code, stdout, stderr) = command(check.command, check.args, None).await;
+    let first_line = stdout.trim().lines().next().unwrap_or("").to_string();
+    let detected = if !first_line.is_empty() {
+        first_line.clone()
+    } else if !stderr.trim().is_empty() {
+        stderr.trim().lines().next().unwrap_or("").to_string()
+    } else {
+        "not found".to_string()
+    };
+    let mut ok = code == Some(0) && (check.compatible)(&first_line);
+    let mut detected = detected;
+    if ok {
+        if let Some((language, server)) = server {
+            if let Err(error) = lsp_initializes(language, server).await {
+                ok = false;
+                detected = format!("{detected}; {server} does not start: {error}");
+            }
+        }
+    }
+    DoctorCheck {
+        name: format!("{group} {}", server.map_or(check.command, |(_, server)| server)),
+        ok,
+        detected: if ok { detected } else { format!("{detected} — {group} support degraded") },
+        expected: format!("{} (optional)", check.expected),
+        command: format!("{} {}", check.command, check.args.join(" ")),
+        help: None,
+        optional: true,
+    }
+}
+
+/// A package manager the Dependencies tab runs.
+async fn manager_check(group: &'static str, tool: &'static str) -> DoctorCheck {
+    let (code, stdout, stderr) = command(tool, &["--version"], None).await;
+    let detected = stdout
+        .trim()
+        .lines()
+        .next()
+        .filter(|line| !line.is_empty())
+        .or_else(|| stderr.trim().lines().next())
+        .unwrap_or("not found")
+        .to_string();
+    DoctorCheck {
+        name: format!("{group} {tool}"),
+        ok: code == Some(0),
+        detected,
+        expected: format!("any (optional, enables {group} dependencies)"),
+        command: format!("{tool} --version"),
+        help: None,
+        optional: true,
     }
 }
 
@@ -61,13 +209,16 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
         .next()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let _ = node_major;
     checks.push(DoctorCheck {
         name: "Node.js".to_string(),
-        ok: code == Some(0) && (22..25).contains(&node_major),
+        // The rule a TS session is judged by, so the two never disagree.
+        ok: code == Some(0) && crate::languages::packs::node_compatible(&detected),
         detected: detected.trim_start_matches('v').to_string(),
-        expected: "22.x production baseline (22–24 accepted for development)".to_string(),
+        expected: "22.18+ (TS sessions run on its type stripping)".to_string(),
         command: "node --version".to_string(),
-        help: Some("Install Node 22, then run: corepack enable && pnpm run doctor".to_string()),
+        help: Some("Install Node 22.18 or newer, then run: corepack enable && pnpm run doctor".to_string()),
+        optional: false,
     });
 
     let sandbox = crate::exec::sandbox::detect_support();
@@ -93,6 +244,7 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
             "Enable CONFIG_SECURITY_LANDLOCK and add landlock to lsm= on the kernel command line"
                 .to_string()
         }),
+        optional: false,
     });
 
     for tool in ["zig", "zls"] {
@@ -122,66 +274,30 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
             help: Some(format!(
                 "Install {tool} 0.16.x on PATH. Atomis never downloads it automatically."
             )),
+            optional: false,
         });
     }
 
-    let optional: [(&str, &str, &str); 11] = [
-        ("Rust", "rustc", "1.75+ (optional, enables Rust sessions)"),
-        ("Rust", "cargo", "1.75+ (optional, enables Rust sessions)"),
-        (
-            "Rust",
-            "rust-analyzer",
-            "any (optional, enables Rust editor features)",
-        ),
-        ("Go", "go", "1.22+ (optional, enables Go sessions)"),
-        ("Go", "gopls", "any (optional, enables Go editor features)"),
-        (
-            "TS",
-            "typescript-language-server",
-            "any (optional, enables TS/JS editor features)",
-        ),
-        ("Python", "python3", "3.9+ (optional, enables Python sessions)"),
-        (
-            "Python",
-            "pyright",
-            "any (optional, enables Python editor features)",
-        ),
-        ("C/C++", "clang", "15+ (optional, enables C sessions)"),
-        ("C/C++", "clang++", "15+ (optional, enables C++ sessions)"),
-        (
-            "C/C++",
-            "clangd",
-            "any (optional, enables C/C++ editor features)",
-        ),
-    ];
-    for (group, tool, expected) in optional {
-        let args: &[&str] = if tool == "go" {
-            &["version"]
-        } else {
-            &["--version"]
-        };
-        let (code, stdout, stderr) = command(tool, args, None).await;
-        let first_line = stdout.trim().lines().next().unwrap_or("").to_string();
-        let detected = if !first_line.is_empty() {
-            first_line
-        } else if !stderr.trim().is_empty() {
-            stderr.trim().to_string()
-        } else {
-            "not found".to_string()
-        };
-        checks.push(DoctorCheck {
-            name: format!("{group} {tool}"),
-            ok: true,
-            detected: if code == Some(0) {
-                detected
-            } else {
-                format!("{detected} — {group} support degraded")
-            },
-            expected: expected.to_string(),
-            command: format!("{tool} {}", args.join(" ")),
-            help: None,
-        });
+    // Every optional tool at once, each under its own timeout. The rules
+    // are the packs' own, so the doctor and a session never disagree.
+    let mut probes: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = DoctorCheck> + Send>>> = Vec::new();
+    for pack in crate::languages::packs::PACKS.iter() {
+        if pack.id == crate::protocol::Language::Zig {
+            continue;
+        }
+        let group = language_label(pack.id);
+        // C and C++ share clangd; checked once.
+        let shares_server = pack.id == crate::protocol::Language::Cpp;
+        probes.push(Box::pin(optional_check(group, &pack.run, None)));
+        if let (Some(lsp), Some(server)) = (pack.lsp.as_ref(), pack.lsp_command) {
+            if !shares_server {
+                probes.push(Box::pin(optional_check(group, lsp, Some((pack.id, server)))));
+            }
+        }
     }
+    probes.push(Box::pin(manager_check("TS", "npm")));
+    probes.push(Box::pin(manager_check("Python", "uv")));
+    checks.extend(futures_util::future::join_all(probes).await);
 
     // Native compile/run + writable temp storage.
     let directory = std::env::temp_dir().join(format!(
@@ -217,6 +333,7 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
         expected: "temporary binary exits 0".to_string(),
         command: "zig build-exe main.zig -femit-bin=doctor-bin".to_string(),
         help: Some("Check compiler/linker availability and executable temp mounts.".to_string()),
+        optional: false,
     });
     let writable = tokio::fs::write(directory.join(".probe"), "x").await.is_ok();
     checks.push(DoctorCheck {
@@ -226,6 +343,7 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
         expected: "writable".to_string(),
         command: format!("test -w {}", directory.to_string_lossy()),
         help: None,
+        optional: false,
     });
 
     // Probe descriptor fd 3 through the supervisor's own pipe machinery.
@@ -271,6 +389,7 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
         expected: "separate inherited pipe".to_string(),
         command: "sh fd3.sh (fd 3 = pipe)".to_string(),
         help: None,
+        optional: false,
     });
     let _ = tokio::fs::remove_dir_all(&directory).await;
     checks

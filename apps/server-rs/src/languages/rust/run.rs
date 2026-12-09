@@ -32,14 +32,16 @@ fn cargo_env(root: &std::path::Path) -> Vec<(String, String)> {
 /// Cargo locks its target directory for the whole build, so two builds
 /// meant to overlap need one each.
 fn cargo_env_in(root: &std::path::Path, target: &str) -> Vec<(String, String)> {
-    vec![
+    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, root);
+    env.extend([
         ("CARGO_NET_OFFLINE".into(), "true".into()),
         (
             "CARGO_TARGET_DIR".into(),
             root.join(target).to_string_lossy().into_owned(),
         ),
         ("CARGO_TERM_COLOR".into(), "never".into()),
-    ]
+    ]);
+    env
 }
 
 /// The rustc invocation `cargo build --bin atomis-session` amounts to, for
