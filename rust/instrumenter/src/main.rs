@@ -4,7 +4,7 @@
 //! copy, and print the probe catalog plus parse diagnostics to stdout.
 mod instrument;
 
-use instrument::{instrument, Mode, Output};
+use instrument::{instrument_with, Mode, Output};
 use std::fs;
 use std::process::ExitCode;
 
@@ -20,6 +20,7 @@ struct Options {
     file_id: u32,
     auto_inspect: bool,
     entry: bool,
+    plain_prints: bool,
     manual_ids: Vec<String>,
 }
 
@@ -120,6 +121,7 @@ fn parse_args() -> Result<Options, String> {
         match arg.as_str() {
             "--no-auto-inspect" => options.auto_inspect = false,
             "--entry" => options.entry = true,
+            "--plain-prints" => options.plain_prints = true,
             "--input" => options.input = Some(value_for("--input")?),
             "--output" => options.output = Some(value_for("--output")?),
             "--source-map" => options.source_map = Some(value_for("--source-map")?),
@@ -177,13 +179,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = instrument(
+    let result = instrument_with(
         &source,
         &options.uri,
         options.auto_inspect,
         &options.manual_ids,
         options.file_id,
         options.entry,
+        options.plain_prints,
     );
     let json = render(&result, &options);
     if let Some(generated) = &result.generated {

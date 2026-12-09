@@ -42,28 +42,48 @@ const MAX_RECORDS = 10_000;
 const MAX_PENDING_EVENT = 16 * 1024;
 var records: std.atomic.Value(u32) = .init(0);
 
-/// One probe's state. Its record, once past the first hits, waits here.
+/// One probe's state. Its newest record waits here, for whoever sends it.
+/// Threads hit a probe at once, so every field is an atomic and nothing a
+/// hit does waits on a write to fd 3.
 const Probe = struct {
     hits: std.atomic.Value(u32) = .init(0),
-    /// Held by a hit while it writes the snapshot below. Never waited on:
-    /// a hit from another thread that finds it taken leaves the snapshot to
-    /// the hit writing it.
+    /// Held by a hit while it writes the snapshot below. A hit from another
+    /// thread that finds it taken waits for it (a copy, nothing more) and
+    /// then stores its own record if it is the newer one; a hit used to
+    /// return and lose its value. See `publish`.
     busy: std.atomic.Value(bool) = .init(false),
     /// A seqlock: odd while a hit writes the snapshot, even when it is
     /// whole. A sender copies the snapshot out and checks this did not
-    /// move, so sending holds nothing a hit needs.
+    /// move, so sending holds nothing a hit needs. Every access to the
+    /// snapshot is atomic, so a copy a writer overlapped is a torn copy
+    /// thrown away, not a data race.
     version: std.atomic.Value(u32) = .init(0),
     /// The hit the snapshot is of (0: none yet) and the highest hit sent:
     /// a record and its count are one snapshot, and an older one is never
     /// sent after a newer one.
     snapshot: std.atomic.Value(u32) = .init(0),
     sent: std.atomic.Value(u32) = .init(0),
+    /// Held by the one thread writing this probe's records. Only its holder
+    /// moves `sent`, so a probe's records leave in increasing hit order:
+    /// a hit that claimed an older record could be descheduled before its
+    /// write and land after a newer one. Never waited on: a hit that finds
+    /// it taken leaves its record in the snapshot, and the holder looks
+    /// again once it lets go (see `sendLatest`).
+    sending: std.atomic.Value(bool) = .init(false),
     listed: std.atomic.Value(bool) = .init(false),
     next: ?*Probe = null,
     /// 0 when the record did not fit.
     len: std.atomic.Value(usize) = .init(0),
-    event: [MAX_PENDING_EVENT]u8 = @splat(0),
+    event: [EVENT_WORDS]usize = @splat(0),
 };
+
+const EVENT_WORDS = MAX_PENDING_EVENT / @sizeOf(usize);
+
+/// How deep this thread is in `publish`. Nothing in there calls the
+/// program, so only a signal handler that probes while its own thread
+/// holds a `busy` finds it non-zero: that hit cannot wait for a writer it
+/// interrupted, and its value is dropped.
+threadlocal var publishing: u32 = 0;
 
 /// Every probe that has had a record waiting, for `flush`.
 var waiting_probes: std.atomic.Value(?*Probe) = .init(null);
@@ -105,7 +125,15 @@ fn writeAllFd(fd: c_int, bytes: []const u8) void {
     }
 }
 
+/// Where the tests read the records instead of fd 3.
+var test_capture: if (@import("builtin").is_test) ?*std.Io.Writer else void =
+    if (@import("builtin").is_test) null else {};
+
 fn writeAllFd3(bytes: []const u8) void {
+    if (@import("builtin").is_test) if (test_capture) |capture| {
+        capture.writeAll(bytes) catch {};
+        return;
+    };
     writeAllFd(3, bytes);
 }
 
@@ -353,64 +381,161 @@ fn send(event: []const u8, hits: u32) void {
     writeAllFd3(tail.buffered());
 }
 
-/// Whether `hit` is newer than any sent: it then counts as sent.
-fn claim(probe_state: *Probe, hit: u32) bool {
-    var sent = probe_state.sent.load(.monotonic);
-    while (sent < hit) {
-        sent = probe_state.sent.cmpxchgWeak(sent, hit, .monotonic, .monotonic) orelse return true;
+/// Stores `event` as the probe's snapshot of hit `hit`, unless a newer one
+/// is there already. Writers take turns on `busy`; a contended one waits
+/// for the copy in progress, then stores its own if it is newer.
+fn publish(probe_state: *Probe, hit: u32, event: []const u8) void {
+    // Counted before `busy` is taken and after it is let go: a signal
+    // handler that probes anywhere in between finds the count non-zero
+    // and never waits for a `busy` its own thread holds.
+    publishing += 1;
+    defer publishing -= 1;
+    if (publishing > 1) {
+        // A signal handler on a thread inside `publish`: it must not wait
+        // for the writer it interrupted, so it stores only if it is free.
+        if (probe_state.busy.swap(true, .acquire)) return;
+    } else {
+        while (probe_state.busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     }
-    return false;
+    testInterrupt(probe_state);
+    defer {
+        testInterrupt(probe_state);
+        probe_state.busy.store(false, .release);
+    }
+    store(probe_state, hit, event);
 }
 
-/// Sends the probe's snapshot if no newer hit was sent. Copied out first,
-/// so the write happens with nothing held; a copy a hit wrote over
-/// meanwhile is taken again.
-fn sendSnapshot(probe_state: *Probe) void {
-    var copy: [MAX_PENDING_EVENT]u8 = undefined;
+/// Test builds: a "signal handler" run on this thread while it holds a
+/// `busy`, right after taking it and right before letting it go.
+var test_interrupt: if (@import("builtin").is_test) ?*const fn (*Probe) void else void =
+    if (@import("builtin").is_test) null else {};
+
+fn testInterrupt(probe_state: *Probe) void {
+    if (@import("builtin").is_test) if (test_interrupt) |interrupt| interrupt(probe_state);
+}
+
+/// `publish`'s copy, with `busy` held.
+fn store(probe_state: *Probe, hit: u32, event: []const u8) void {
+    if (hit <= probe_state.snapshot.load(.monotonic)) return;
+    const len = if (event.len <= MAX_PENDING_EVENT) event.len else 0;
+    // Odd: a copy taken from here on is thrown away. A read-modify-write,
+    // so the stores below cannot move before it (Zig 0.16 has no fences).
+    const version = probe_state.version.fetchAdd(1, .acq_rel);
+    var word: usize = 0;
+    while (word * @sizeOf(usize) < len) : (word += 1) {
+        var bytes: [@sizeOf(usize)]u8 = @splat(0);
+        const from = word * @sizeOf(usize);
+        const to = @min(from + @sizeOf(usize), len);
+        @memcpy(bytes[0 .. to - from], event[from..to]);
+        @atomicStore(usize, &probe_state.event[word], @bitCast(bytes), .monotonic);
+    }
+    probe_state.len.store(len, .monotonic);
+    // Sequentially consistent: a hit that stores this and then fails to
+    // take `sending` relies on the holder seeing it (see `sendLatest`).
+    probe_state.snapshot.store(hit, .seq_cst);
+    probe_state.version.store(version + 2, .release);
+}
+
+const Snapshot = struct { hit: u32, len: usize };
+
+/// Copies the snapshot into `copy`; null if writers kept overlapping it.
+fn readSnapshot(probe_state: *Probe, copy: *[EVENT_WORDS]usize) ?Snapshot {
     var attempt: u32 = 0;
     while (attempt < 64) : (attempt += 1) {
         const version = probe_state.version.load(.acquire);
-        if (version & 1 != 0) continue;
+        if (version & 1 != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
         const hit = probe_state.snapshot.load(.monotonic);
-        const len = probe_state.len.load(.monotonic);
-        @memcpy(copy[0..len], probe_state.event[0..len]);
+        const len = @min(probe_state.len.load(.monotonic), MAX_PENDING_EVENT);
+        const words = (len + @sizeOf(usize) - 1) / @sizeOf(usize);
+        for (copy[0..words], probe_state.event[0..words]) |*to, *from| to.* = @atomicLoad(usize, from, .monotonic);
         // A read-modify-write that changes nothing: unlike a load, it keeps
         // the copy above from moving after it (Zig 0.16 has no fences).
         if (probe_state.version.fetchAdd(0, .acq_rel) != version) continue;
-        if (hit == 0 or !claim(probe_state, hit)) return;
-        if (len > 0) send(copy[0..len], hit);
+        return .{ .hit = hit, .len = len };
+    }
+    return null;
+}
+
+/// A record a hit formatted itself: sent as it is when it is the newest,
+/// which also covers one too long for the snapshot.
+const Own = struct { hit: u32, event: []const u8 };
+
+/// With `sending` held: writes the newest of `own` and the snapshot if it
+/// is newer than every record sent.
+fn sendNewest(probe_state: *Probe, own: ?Own) void {
+    const sent = probe_state.sent.load(.monotonic);
+    if (own) |mine| if (probe_state.snapshot.load(.seq_cst) <= mine.hit) {
+        if (mine.hit <= sent) return;
+        probe_state.sent.store(mine.hit, .monotonic);
+        send(mine.event, mine.hit);
         return;
+    };
+    var copy: [EVENT_WORDS]usize = undefined;
+    if (readSnapshot(probe_state, &copy)) |snapshot| {
+        if (snapshot.hit <= sent) return;
+        probe_state.sent.store(snapshot.hit, .monotonic);
+        if (snapshot.len > 0) send(std.mem.sliceAsBytes(copy[0..])[0..snapshot.len], snapshot.hit);
+        return;
+    }
+    // Writers kept overlapping the copy: what this hit has, if newer; the
+    // snapshot is sent by a later pass.
+    if (own) |mine| if (mine.hit > sent) {
+        probe_state.sent.store(mine.hit, .monotonic);
+        send(mine.event, mine.hit);
+    };
+}
+
+/// Sends the probe's newest record if no newer one was sent, from the one
+/// thread holding `sending`. The caller has spent the first record of the
+/// budget (or this is the final flush). A thread that finds `sending`
+/// taken returns at once: the holder, once it lets go, looks at the
+/// snapshot again and sends a newer one it finds there. The release and
+/// that look, like the hit's store of the snapshot and its attempt to take
+/// `sending`, are sequentially consistent, so one of the two always sees
+/// the other.
+fn sendLatest(probe_state: *Probe, own: ?Own, final: bool) void {
+    var mine = own;
+    var round: u32 = 0;
+    while (round < 8) : (round += 1) {
+        if (probe_state.sending.swap(true, .seq_cst)) return;
+        sendNewest(probe_state, mine);
+        probe_state.sending.store(false, .seq_cst);
+        mine = null;
+        if (probe_state.snapshot.load(.seq_cst) <= probe_state.sent.load(.monotonic)) return;
+        if (!final and !spend()) return;
     }
 }
 
 fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
     const probe_state = &ProbeState(probe_id).state;
     const hits = probe_state.hits.fetchAdd(1, .monotonic) + 1;
-    if (hits <= MAX_HITS_PER_PROBE and spend()) {
-        var event_buffer: [MAX_EVENT]u8 = undefined;
-        var event_writer: std.Io.Writer = .fixed(&event_buffer);
-        writeEvent(&event_writer, probe_id, value_ptr, meta) catch return;
-        send(event_writer.buffered(), hits);
-        return;
-    }
-    if (probe_state.busy.swap(true, .acquire)) return;
-    if (hits > probe_state.snapshot.load(.monotonic) and hits > probe_state.sent.load(.monotonic)) {
-        const version = probe_state.version.fetchAdd(1, .acq_rel);
-        var event_writer: std.Io.Writer = .fixed(&probe_state.event);
+    const direct = hits <= MAX_HITS_PER_PROBE and spend();
+    // A hit older than the record waiting is not even formatted.
+    const stale = !direct and (hits <= probe_state.snapshot.load(.monotonic) or hits <= probe_state.sent.load(.monotonic));
+    var event_buffer: [MAX_EVENT]u8 = undefined;
+    var event: []const u8 = &.{};
+    if (!stale) {
+        var event_writer: std.Io.Writer = .fixed(if (direct) &event_buffer else event_buffer[0..MAX_PENDING_EVENT]);
         const fits = if (writeEvent(&event_writer, probe_id, value_ptr, meta)) true else |_| false;
-        probe_state.len.store(if (fits) event_writer.buffered().len else 0, .monotonic);
-        probe_state.snapshot.store(hits, .monotonic);
-        probe_state.version.store(version + 2, .release);
-    }
-    probe_state.busy.store(false, .release);
-    if (!probe_state.listed.swap(true, .acq_rel)) {
-        var head = waiting_probes.load(.acquire);
-        while (true) {
-            probe_state.next = head;
-            head = waiting_probes.cmpxchgWeak(head, probe_state, .acq_rel, .acquire) orelse break;
+        if (direct and !fits) return;
+        if (fits) event = event_writer.buffered();
+        publish(probe_state, hits, event);
+        if (!probe_state.listed.swap(true, .acq_rel)) {
+            var head = waiting_probes.load(.acquire);
+            while (true) {
+                probe_state.next = head;
+                head = waiting_probes.cmpxchgWeak(head, probe_state, .acq_rel, .acquire) orelse break;
+            }
         }
     }
-    if (hits & (hits - 1) == 0 and spend()) sendSnapshot(probe_state);
+    if (direct) {
+        sendLatest(probe_state, .{ .hit = hits, .event = event }, false);
+    } else if (hits & (hits - 1) == 0 and spend()) {
+        sendLatest(probe_state, null, false);
+    }
 }
 
 /// Sends what the probes still hold. Deferred at the top of `main` by the
@@ -426,7 +551,7 @@ pub fn flush() void {
         var next = waiting_probes.load(.acquire);
         while (next) |probe_state| : (next = probe_state.next) {
             if (probe_state.snapshot.load(.monotonic) <= probe_state.sent.load(.monotonic)) continue;
-            sendSnapshot(probe_state);
+            sendLatest(probe_state, null, true);
             sent_any = true;
         }
         if (!sent_any) return;
@@ -561,11 +686,11 @@ test "past its first hundred hits a probe keeps its latest record for the flush"
     const state = &ProbeState("probe-a").state;
     try std.testing.expectEqual(@as(u32, 300), state.hits.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 300), state.snapshot.load(.monotonic));
-    try std.testing.expect(std.mem.indexOf(u8, state.event[0..state.len.load(.monotonic)], "\"preview\":\"299\"") != null);
-    // Another id has a state of its own.
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceAsBytes(state.event[0..])[0..state.len.load(.monotonic)], "\"preview\":\"299\"") != null);
+    // Another id has a state of its own. Its one hit was sent as it came.
     emit("probe-b", &@as(u32, 7), .{ .line = 1, .column = 1, .name = "b" });
     try std.testing.expectEqual(@as(u32, 1), ProbeState("probe-b").state.hits.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 0), ProbeState("probe-b").state.snapshot.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), ProbeState("probe-b").state.sent.load(.monotonic));
     flush();
     try std.testing.expectEqual(@as(u32, 300), state.sent.load(.monotonic));
     // A hundred and one more ids of a hundred hits each overrun the run:
@@ -578,4 +703,106 @@ test "past its first hundred hits a probe keeps its latest record for the flush"
     }
     try std.testing.expect(records.load(.monotonic) >= MAX_RECORDS);
     try std.testing.expect(ProbeState("budget-100").state.snapshot.load(.monotonic) > ProbeState("budget-100").state.sent.load(.monotonic));
+}
+
+/// The `"hits":N` of each record `name` sent, in the order they were written.
+fn sentHits(records_text: []const u8, name: []const u8, into: []u32) ![]u32 {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, records_text, '\n');
+    var needle_buffer: [64]u8 = undefined;
+    const needle = try std.fmt.bufPrint(&needle_buffer, "\"name\":\"{s}\"", .{name});
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, needle) == null) continue;
+        const at = std.mem.indexOf(u8, line, "\"hits\":") orelse return error.NoHits;
+        const digits = line[at + 7 ..];
+        const end = std.mem.indexOfScalar(u8, digits, ',') orelse return error.NoHits;
+        into[count] = try std.fmt.parseInt(u32, digits[0..end], 10);
+        count += 1;
+    }
+    return into[0..count];
+}
+
+fn hammer(times: u32) void {
+    var n: u32 = 0;
+    while (n < times) : (n += 1) emit("stress", &n, .{ .line = 1, .column = 1, .name = "stress" });
+}
+
+test "threads hitting one probe: its records leave in hit order, and the last has the true count" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const buffer = try std.testing.allocator.alloc(u8, 8 << 20);
+    defer std.testing.allocator.free(buffer);
+    var capture: std.Io.Writer = .fixed(buffer);
+    test_capture = &capture;
+    defer test_capture = null;
+    // A fresh run's budget: an earlier test spent it.
+    records.store(0, .monotonic);
+    const threads = 8;
+    const per_thread = 20_000;
+    var workers: [threads]std.Thread = undefined;
+    for (&workers) |*worker| worker.* = try std.Thread.spawn(.{}, hammer, .{per_thread});
+    for (workers) |worker| worker.join();
+    flush();
+    var hits_buffer: [4096]u32 = undefined;
+    const sent = try sentHits(capture.buffered(), "stress", &hits_buffer);
+    // Not a count of records: a hit can find another's newer value already
+    // stored (or the sender busy) and leave it to that one, so how many of
+    // the first hundred go out depends on the schedule. Their order and the
+    // last count do not.
+    try std.testing.expect(sent.len > 0);
+    for (sent[0 .. sent.len - 1], sent[1..]) |before, after| {
+        if (after <= before) {
+            std.debug.print("records out of hit order: {d} then {d}\n", .{ before, after });
+            return error.OutOfOrder;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, threads * per_thread), sent[sent.len - 1]);
+}
+
+fn hitOnce(value: u32) void {
+    emit("contended", &value, .{ .line = 1, .column = 1, .name = "contended" });
+}
+
+test "a hit that finds another writing the snapshot stores its own value after it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const state = &ProbeState("contended").state;
+    // Past the direct hits, so the next one only waits in the snapshot.
+    state.hits.store(1000, .monotonic);
+    // Another writer holds the snapshot.
+    state.busy.store(true, .release);
+    const worker = try std.Thread.spawn(.{}, hitOnce, .{@as(u32, 42)});
+    while (state.hits.load(.monotonic) == 1000) std.atomic.spinLoopHint();
+    std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+    state.busy.store(false, .release);
+    worker.join();
+    try std.testing.expectEqual(@as(u32, 1001), state.snapshot.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceAsBytes(state.event[0..])[0..state.len.load(.monotonic)], "\"preview\":\"42\"") != null);
+}
+
+fn interruptOnce(probe_state: *Probe) void {
+    // The handler runs once per window, and not inside itself.
+    const self = struct {
+        var depth: u32 = 0;
+    };
+    if (self.depth > 0) return;
+    self.depth += 1;
+    defer self.depth -= 1;
+    interrupted += 1;
+    publish(probe_state, 1_000_000 + interrupted, "{}");
+}
+var interrupted: u32 = 0;
+
+test "a signal handler that probes while its thread holds the snapshot does not wait for it" {
+    const state = &ProbeState("interrupted").state;
+    test_interrupt = &interruptOnce;
+    defer test_interrupt = null;
+    interrupted = 0;
+    // Hangs here, on a `busy` this very thread holds, if the handler can
+    // find the count at zero.
+    publish(state, 7, "{\"preview\":\"7\"}");
+    // Interrupted right after taking `busy` and right before letting it go.
+    try std.testing.expectEqual(@as(u32, 2), interrupted);
+    // The handler's values were dropped; the interrupted store stands.
+    try std.testing.expectEqual(@as(u32, 7), state.snapshot.load(.monotonic));
+    try std.testing.expect(!state.busy.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), publishing);
 }

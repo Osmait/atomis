@@ -42,6 +42,11 @@ pub struct Site {
     hits: AtomicU64,
     listed: AtomicBool,
     pending: Mutex<Waiting>,
+    /// The highest hit written to fd 3, moved only under LOCK: a record
+    /// is checked against it where it is written, so a site's records
+    /// leave in hit order. Taking a hit in order is not enough — two
+    /// flushes, or a first hit still formatting, write in any order.
+    written: AtomicU64,
 }
 
 /// A site's latest hit not yet sent, with its number: its value and its
@@ -70,6 +75,7 @@ impl Site {
             hits: AtomicU64::new(0),
             listed: AtomicBool::new(false),
             pending: Mutex::new(Waiting { hit: None, sent: 0 }),
+            written: AtomicU64::new(0),
         }
     }
 
@@ -81,7 +87,7 @@ impl Site {
             && RECORDS.load(Ordering::Relaxed) < MAX_RECORDS
             && RECORDS.fetch_add(1, Ordering::Relaxed) < MAX_RECORDS
         {
-            emit_probe(hit, hits);
+            emit_probe(self, hit, hits);
             return;
         }
         if let Ok(mut waiting) = self.pending.lock() {
@@ -130,7 +136,7 @@ fn flush(final_flush: bool) {
             Some((number, hit))
         });
         match hit {
-            Some((number, hit)) => emit_probe(hit, number),
+            Some((number, hit)) => emit_probe(site, hit, number),
             None if !final_flush => {
                 RECORDS.fetch_sub(1, Ordering::Relaxed);
             }
@@ -274,7 +280,7 @@ impl<T> FallbackProbe for &Wrap<&T> {
     }
 }
 
-fn emit_probe(hit: Hit, hits: u64) {
+fn emit_probe(site: &Site, hit: Hit, hits: u64) {
     let (preview, truncated) = truncate_preview(hit.preview);
     let mut record = String::with_capacity(preview.len() + 200);
     record.push_str("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"");
@@ -286,6 +292,12 @@ fn emit_probe(hit: Hit, hits: u64) {
     record.push_str("\",\"preview\":\"");
     push_json_escaped(&mut record, &preview);
     let guard = LOCK.lock();
+    // An older hit than one already written comes too late: the editor
+    // shows the last record of a probe, which must be its newest.
+    if site.written.load(Ordering::Relaxed) >= hits {
+        return;
+    }
+    site.written.store(hits, Ordering::Relaxed);
     // Numbered under the write lock, so records leave in sequence order.
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     record.push_str(&format!(
@@ -304,6 +316,86 @@ pub fn emit_log(fd: i32, file_id: u32, line: u32, column: u32) {
     write_fd(fd, marker.as_bytes());
 }
 
+fn log_marker(file_id: u32, line: u32, column: u32) -> String {
+    format!("\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}\u{1f}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn loop_marker(
+    file_id: u32,
+    line: u32,
+    column: u32,
+    loop_line: u32,
+    loop_column: u32,
+    variable: &str,
+    value_preview: String,
+) -> String {
+    let (preview, _) = truncate_preview(value_preview);
+    // The marker travels in-band: a preview carrying the marker's own
+    // delimiters (or a newline) would cut the frame short and leak the rest
+    // of it as phantom program output.
+    let preview = preview
+        .replace('\u{1e}', "?")
+        .replace('\u{1f}', "?")
+        .replace('\n', "\\n");
+    format!(
+        "\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}:{loop_line}:{loop_column}:{variable}:{preview}\u{1f}"
+    )
+}
+
+/// An instrumented `print!`-family call: the text is formatted first (a
+/// `Display` that prints runs before any lock is taken), then written with
+/// its marker in one `write_fd`, under the stream's own lock. Printed
+/// apart, another thread's line could land between a text and its marker.
+pub fn emit_marked(fd: i32, marker: String, newline: bool, text: std::fmt::Arguments<'_>) {
+    let mut bytes = std::fmt::format(text);
+    if newline {
+        bytes.push('\n');
+    }
+    bytes.push_str(&marker);
+    write_marked(fd, bytes.as_bytes());
+}
+
+/// `write_fd` for a print's own text: a failed write panics the way
+/// `println!` does ("failed printing to stdout: …") — the program asked
+/// for that print, and quietly dropping it changed what it did. The flush
+/// only hurries the marker along: `print!` never surfaced its errors.
+fn write_marked(fd: i32, bytes: &[u8]) {
+    if fd == 2 {
+        if let Err(error) = std::io::stderr().lock().write_all(bytes) {
+            panic!("failed printing to stderr: {error}");
+        }
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    if let Err(error) = out.write_all(bytes) {
+        drop(out);
+        panic!("failed printing to stdout: {error}");
+    }
+    let _ = out.flush();
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_marked_loop(
+    fd: i32,
+    file_id: u32,
+    line: u32,
+    column: u32,
+    loop_line: u32,
+    loop_column: u32,
+    variable: &str,
+    value_preview: String,
+    newline: bool,
+    text: std::fmt::Arguments<'_>,
+) {
+    let marker = loop_marker(file_id, line, column, loop_line, loop_column, variable, value_preview);
+    emit_marked(fd, marker, newline, text);
+}
+
+pub fn emit_marked_plain(fd: i32, file_id: u32, line: u32, column: u32, newline: bool, text: std::fmt::Arguments<'_>) {
+    emit_marked(fd, log_marker(file_id, line, column), newline, text);
+}
+
 pub fn emit_log_loop(
     fd: i32,
     file_id: u32,
@@ -314,17 +406,7 @@ pub fn emit_log_loop(
     variable: &str,
     value_preview: String,
 ) {
-    let (preview, _) = truncate_preview(value_preview);
-    // The marker travels in-band: a preview carrying the marker's own
-    // delimiters (or a newline) would cut the frame short and leak the rest
-    // of it as phantom program output.
-    let preview = preview
-        .replace('\u{1e}', "?")
-        .replace('\u{1f}', "?")
-        .replace('\n', "\\n");
-    let marker = format!(
-        "\u{1e}ATOMIS_LOG:{file_id}:{line}:{column}:{loop_line}:{loop_column}:{variable}:{preview}\u{1f}"
-    );
+    let marker = loop_marker(file_id, line, column, loop_line, loop_column, variable, value_preview);
     write_fd(fd, marker.as_bytes());
 }
 
@@ -379,6 +461,36 @@ macro_rules! atomis_log_loop {
         let (preview, _) = (&$crate::__atomis_runtime::Wrap($val)).atomis_preview();
         $crate::__atomis_runtime::emit_log_loop($fd, $file, $line, $col, $lline, $lcol, $var, preview);
     }};
+}
+
+/// An instrumented `print!`, `println!`, `eprint!` or `eprintln!`: see
+/// `emit_marked`. `$newline` is whether it was a `…ln!`.
+#[macro_export]
+macro_rules! atomis_print {
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr;) => {
+        $crate::__atomis_runtime::emit_marked_plain($fd, $file, $line, $col, $newline, ::std::format_args!(""))
+    };
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr; $($arg:tt)+) => {
+        $crate::__atomis_runtime::emit_marked_plain($fd, $file, $line, $col, $newline, ::std::format_args!($($arg)+))
+    };
+}
+
+/// `atomis_print!` inside a loop: the marker carries the loop variable's
+/// preview, captured at the top of the body (see `atomis_log_loop!`).
+#[macro_export]
+macro_rules! atomis_print_loop {
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr, $lline:expr, $lcol:expr, $var:expr, captured $val:expr;) => {
+        $crate::__atomis_runtime::emit_marked_loop(
+            $fd, $file, $line, $col, $lline, $lcol, $var,
+            ::std::clone::Clone::clone($val), $newline, ::std::format_args!(""),
+        )
+    };
+    ($fd:expr, $newline:expr, $file:expr, $line:expr, $col:expr, $lline:expr, $lcol:expr, $var:expr, captured $val:expr; $($arg:tt)+) => {
+        $crate::__atomis_runtime::emit_marked_loop(
+            $fd, $file, $line, $col, $lline, $lcol, $var,
+            ::std::clone::Clone::clone($val), $newline, ::std::format_args!($($arg)+),
+        )
+    };
 }
 
 /// Formats a probe-style preview of `$val` RIGHT NOW, yielding the String.

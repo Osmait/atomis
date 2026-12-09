@@ -36,7 +36,22 @@ impl ProcessLimits {
             probe_bytes: 16 * 1024 * 1024,
         }
     }
+
+    /// A test runner's run: its fd 3 carries test records, not a run's
+    /// worth of inline values, and has no cap handler, so past
+    /// [`TEST_PROBE_BYTES`] the run ends as the `probes` limit. The 16 MiB
+    /// a program run keeps for its values is far more than a channel of
+    /// results ever needs.
+    pub fn for_test_runner(timeout_ms: u64) -> Self {
+        ProcessLimits {
+            probe_bytes: TEST_PROBE_BYTES,
+            ..ProcessLimits::new(timeout_ms.max(3000), 512 * 1024, 512 * 1024)
+        }
+    }
 }
+
+/// What a test runner's fd 3 may carry; see [`ProcessLimits::for_test_runner`].
+pub const TEST_PROBE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub struct ProcessResult {
@@ -1082,6 +1097,20 @@ mod tests {
         options.callbacks.probe = Some(Box::new(|_: &[u8]| {}));
         let result = run("sh", &["-c".into(), PROBE_FLOOD.into()], options).await;
         assert_eq!(result.limit, Some("probes"));
+    }
+
+    #[tokio::test]
+    async fn a_test_runner_s_channel_stops_at_one_mib() {
+        // Twice the cap, a tenth of a program run's: a test runner's channel
+        // gave a runaway test sixteen times what its results need.
+        let mut options = options(10_000, 1024);
+        options.limits = ProcessLimits::for_test_runner(10_000);
+        options.probe_fd = true;
+        options.callbacks.probe = Some(Box::new(|_: &[u8]| {}));
+        let flood = "yes 0123456789abcdef0123456789abcdef | head -c 2200000 >&3; echo done";
+        let result = run("sh", &["-c".into(), flood.into()], options).await;
+        assert_eq!(result.limit, Some("probes"));
+        assert_eq!(ProcessLimits::for_test_runner(0).timeout_ms, 3000);
     }
 
     #[tokio::test]

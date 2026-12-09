@@ -6,6 +6,7 @@
 #ifndef ATOMIS_RUNTIME_H
 #define ATOMIS_RUNTIME_H
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -63,27 +64,83 @@ __attribute__((weak)) int __atomis_records = 0;
 /* One probe site. Each site passes its own string literal, so the
  * literal's address names it: a lock-free table (atomics only, safe from
  * threads and signal handlers alike) finds the slot without reading the
- * string. Weak, so every translation unit shares one table. */
+ * string. Weak, so every translation unit shares one table.
+ *
+ * Its latest hit is a snapshot under a seqlock: `version` is odd while a
+ * hit stores it, even when it is whole, and every field of it is read and
+ * written with atomic operations, so a reader that copies it while a hit
+ * stores it gets a torn copy it throws away, never a data race. */
 struct __atomis_slot {
 	const char *id;
 	int hits;
-	/* Held by a hit while it writes the snapshot below. Never waited on:
-	 * a hit from another thread (or a signal handler) that finds it taken
-	 * leaves the snapshot to the hit writing it. */
-	char busy;
-	/* A seqlock: odd while a hit writes the snapshot, even when it is
-	 * whole. A sender copies the snapshot out and checks this did not
-	 * move, so sending holds nothing a hit needs. */
+	/* Held by the hit storing the snapshot: one at a time, and each waits
+	 * its turn (the store is a short copy, no I/O), so no hit's value is
+	 * lost to another's. */
+	char writing;
+	/* Held by the one sender of this slot's records. Nobody waits for it:
+	 * a hit that finds it taken leaves its value in the snapshot, and the
+	 * holder looks again after letting go. One sender at a time, and only
+	 * newer hits than the last one sent: the slot's records leave in hit
+	 * order, with the write itself outside of anything a hit waits for. */
+	char sending;
 	unsigned version;
-	/* The hit the snapshot is of (0: none yet) and the highest hit sent:
-	 * a value and its count are one snapshot, and an older one is never
-	 * sent after a newer one. */
-	int snapshot, sent;
+	/* The hit stored in the snapshot (0: none yet), the same number
+	 * published once the snapshot is whole, and the highest hit sent. */
+	int hit, snapshot, sent;
 	int line, col, size, align, bits;
 	const char *name, *type;
-	char preview[__ATOMIS_MAX_PREVIEW];
+	unsigned long long preview[__ATOMIS_MAX_PREVIEW / 8];
 };
 __attribute__((weak)) struct __atomis_slot __atomis_slots[__ATOMIS_PROBE_SLOTS];
+
+/* The slot this thread is storing a snapshot of: a signal handler that
+ * interrupts that store and hits the same probe must not wait for it (it
+ * would wait forever), and its value is dropped. Weak, so every
+ * translation unit sees the same one. */
+__attribute__((weak)) __thread struct __atomis_slot *__atomis_storing;
+
+/* Declared here, not through <pthread.h> and <sched.h>: those bring
+ * <time.h>, which would collide with a program's own `time` or `clock`. */
+extern int pthread_atfork(void (*)(void), void (*)(void), void (*)(void));
+extern int sched_yield(void);
+
+/* A forked child has only the thread that forked: a flag another thread
+ * held at that moment would stay held, and a store it was in the middle
+ * of would stay odd. That store's fields are half replaced: the slot keeps
+ * nothing to send (its snapshot drops to what was sent) rather than pass
+ * them off as a whole hit; its next hit stores a whole one. A whole
+ * snapshot still waiting is still sent. */
+static void __atomis_after_fork(void) {
+	for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
+		struct __atomis_slot *slot = &__atomis_slots[i];
+		__atomic_store_n(&slot->writing, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->sending, 0, __ATOMIC_RELAXED);
+		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+		if (version & 1) {
+			__atomic_store_n(&slot->snapshot, __atomic_load_n(&slot->sent, __ATOMIC_RELAXED),
+			                 __ATOMIC_RELAXED);
+			__atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
+		}
+	}
+}
+__attribute__((weak)) int __atomis_fork_handler = 0;
+static void __atomis_watch_forks(void) __attribute__((constructor));
+static void __atomis_watch_forks(void) {
+	if (!__atomic_exchange_n(&__atomis_fork_handler, 1, __ATOMIC_RELAXED))
+		pthread_atfork(NULL, NULL, __atomis_after_fork);
+}
+
+static void __atomis_pause(unsigned spin) {
+	if (spin % 64 == 63) {
+		sched_yield();
+		return;
+	}
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
 
 static struct __atomis_slot *__atomis_slot_of(const char *id) {
 	unsigned long long start =
@@ -138,35 +195,92 @@ static void __atomis_send(const char *id, int line, int col, const char *name,
 	}
 }
 
-/* Whether `hit` is newer than any sent: it then counts as sent. */
-static int __atomis_claim(struct __atomis_slot *slot, int hit) {
-	int sent = __atomic_load_n(&slot->sent, __ATOMIC_RELAXED);
-	while (sent < hit)
-		if (__atomic_compare_exchange_n(&slot->sent, &sent, hit, 1,
-			__ATOMIC_RELAXED, __ATOMIC_RELAXED))
-			return 1;
-	return 0;
+/* Stores a hit as the slot's snapshot, unless a newer one is stored. A hit
+ * that finds another storing waits for it; once a newer hit is stored it
+ * has nothing left to do. */
+static void __atomis_store(struct __atomis_slot *slot, int hits, int line, int col,
+                           const char *name, const char *type, const char *preview,
+                           int size, int align, int bits) {
+	unsigned spin = 0;
+	while (__atomic_test_and_set(&slot->writing, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&__atomis_storing, __ATOMIC_RELAXED) == slot) return;
+		if (__atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED) >= hits) return;
+		/* A bound, not a wait for ever: a store takes microseconds. */
+		if (++spin == (1u << 20)) return;
+		__atomis_pause(spin);
+	}
+	struct __atomis_slot *outer = __atomis_storing;
+	__atomic_store_n(&__atomis_storing, slot, __ATOMIC_RELAXED);
+	if (hits > __atomic_load_n(&slot->hit, __ATOMIC_RELAXED)) {
+		unsigned long long words[__ATOMIS_MAX_PREVIEW / 8] = {0};
+		size_t length = strlen(preview);
+		if (length > sizeof words - 1) length = sizeof words - 1;
+		memcpy(words, preview, length);
+		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		__atomic_store_n(&slot->hit, hits, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->line, line, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->col, col, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->name, name, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->type, type, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->size, size, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->align, align, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->bits, bits, __ATOMIC_RELAXED);
+		for (size_t i = 0; i <= length / 8; i++)
+			__atomic_store_n(&slot->preview[i], words[i], __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->version, version + 2, __ATOMIC_RELEASE);
+		/* Published once whole; seq_cst, for the hand-off in __atomis_drain. */
+		__atomic_store_n(&slot->snapshot, hits, __ATOMIC_SEQ_CST);
+	}
+	__atomic_store_n(&__atomis_storing, outer, __ATOMIC_RELAXED);
+	__atomic_clear(&slot->writing, __ATOMIC_RELEASE);
 }
 
-/* Sends the slot's snapshot if no newer hit was sent. Copied out first,
- * so the write happens with nothing held; a copy a hit wrote over meanwhile
- * is taken again. */
-static void __atomis_send_snapshot(struct __atomis_slot *slot) {
-	for (int attempt = 0; attempt < 64; attempt++) {
-		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_ACQUIRE);
-		if (version & 1) continue;
-		int hit = __atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED);
-		int line = slot->line, col = slot->col, size = slot->size;
-		int align = slot->align, bits = slot->bits;
-		const char *name = slot->name, *type = slot->type;
-		char preview[__ATOMIS_MAX_PREVIEW];
-		memcpy(preview, slot->preview, sizeof preview);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		if (__atomic_load_n(&slot->version, __ATOMIC_RELAXED) != version) continue;
-		preview[sizeof preview - 1] = '\0';
-		if (hit > 0 && __atomis_claim(slot, hit))
-			__atomis_send(slot->id, line, col, name, type, preview, size, align, bits, hit);
-		return;
+/* Sends the slot's snapshot while it is newer than the last record sent,
+ * if this thread can be the slot's sender: see `sending`. The first record
+ * is paid for by the caller (or is the exit flush's); any further one, a
+ * hit another thread stored meanwhile, comes out of the run's budget. The
+ * flag is let go before looking again, and both are seq_cst, as is the
+ * snapshot's publication: a hit that stored a newer snapshot and then
+ * found the flag taken is seen by that second look. */
+static void __atomis_drain(struct __atomis_slot *slot, int final) {
+	for (int round = 0; round < 8; round++) {
+		if (__atomic_load_n(&slot->snapshot, __ATOMIC_SEQ_CST) <=
+		    __atomic_load_n(&slot->sent, __ATOMIC_RELAXED))
+			return;
+		if (__atomic_test_and_set(&slot->sending, __ATOMIC_SEQ_CST)) return;
+		for (unsigned attempt = 0; attempt < 1024; attempt++) {
+			unsigned version = __atomic_load_n(&slot->version, __ATOMIC_ACQUIRE);
+			if (version & 1) {
+				__atomis_pause(attempt);
+				continue;
+			}
+			int hit = __atomic_load_n(&slot->hit, __ATOMIC_RELAXED);
+			int line = __atomic_load_n(&slot->line, __ATOMIC_RELAXED);
+			int col = __atomic_load_n(&slot->col, __ATOMIC_RELAXED);
+			const char *name = __atomic_load_n(&slot->name, __ATOMIC_RELAXED);
+			const char *type = __atomic_load_n(&slot->type, __ATOMIC_RELAXED);
+			int size = __atomic_load_n(&slot->size, __ATOMIC_RELAXED);
+			int align = __atomic_load_n(&slot->align, __ATOMIC_RELAXED);
+			int bits = __atomic_load_n(&slot->bits, __ATOMIC_RELAXED);
+			unsigned long long words[__ATOMIS_MAX_PREVIEW / 8];
+			for (size_t i = 0; i < __ATOMIS_MAX_PREVIEW / 8; i++)
+				words[i] = __atomic_load_n(&slot->preview[i], __ATOMIC_RELAXED);
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&slot->version, __ATOMIC_RELAXED) != version) continue;
+			if (hit > __atomic_load_n(&slot->sent, __ATOMIC_RELAXED) &&
+			    (round == 0 || final || __atomis_spend())) {
+				char preview[__ATOMIS_MAX_PREVIEW];
+				memcpy(preview, words, sizeof preview);
+				preview[sizeof preview - 1] = '\0';
+				__atomic_store_n(&slot->sent, hit, __ATOMIC_RELAXED);
+				__atomis_send(__atomic_load_n(&slot->id, __ATOMIC_RELAXED), line, col,
+					name, type, preview, size, align, bits, hit);
+			}
+			break;
+		}
+		__atomic_clear(&slot->sending, __ATOMIC_SEQ_CST);
 	}
 }
 
@@ -177,34 +291,21 @@ static void __atomis_emit(const char *id, int line, int col, const char *name,
                            const char *type, const char *preview,
                            int size, int align, int bits) {
 	struct __atomis_slot *slot = __atomis_slot_of(id);
-	/* (A full table leaves only the run-wide bound.) */
-	int hits = slot ? __atomic_add_fetch(&slot->hits, 1, __ATOMIC_RELAXED) : 1;
-	if ((hits <= __ATOMIS_MAX_HITS_PER_PROBE || slot == NULL) && __atomis_spend()) {
-		__atomis_send(id, line, col, name, type, preview, size, align, bits, hits);
+	/* A full table leaves only the run-wide bound. */
+	if (slot == NULL) {
+		if (__atomis_spend())
+			__atomis_send(id, line, col, name, type, preview, size, align, bits, 1);
 		return;
 	}
-	if (slot == NULL || __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE)) return;
-	if (hits > __atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED) &&
-	    hits > __atomic_load_n(&slot->sent, __ATOMIC_RELAXED)) {
-		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
-		__atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		slot->line = line;
-		slot->col = col;
-		slot->name = name;
-		slot->type = type;
-		slot->size = size;
-		slot->align = align;
-		slot->bits = bits;
-		snprintf(slot->preview, sizeof slot->preview, "%s", preview);
-		__atomic_store_n(&slot->snapshot, hits, __ATOMIC_RELAXED);
-		__atomic_store_n(&slot->version, version + 2, __ATOMIC_RELEASE);
-	}
-	__atomic_clear(&slot->busy, __ATOMIC_RELEASE);
-	/* On the way, sent from this hit's own copy; a newer snapshot stored
-	 * meanwhile stays for a later send. */
-	if ((hits & (hits - 1)) == 0 && __atomis_spend() && __atomis_claim(slot, hits))
-		__atomis_send(id, line, col, name, type, preview, size, align, bits, hits);
+	int hits = __atomic_add_fetch(&slot->hits, 1, __ATOMIC_RELAXED);
+	/* Every hit is stored, and its first ones are sent as they happen; past
+	 * those, on the way when the count reaches a power of two. What is
+	 * sent is the slot's latest: this hit's own, unless another thread's
+	 * newer one came in between. */
+	int now = (hits <= __ATOMIS_MAX_HITS_PER_PROBE || (hits & (hits - 1)) == 0) &&
+		__atomis_spend();
+	__atomis_store(slot, hits, line, col, name, type, preview, size, align, bits);
+	if (now) __atomis_drain(slot, 0);
 }
 
 /* Every translation unit has one; the first to run sends it all. A hit
@@ -216,9 +317,9 @@ static void __atomis_flush(void) {
 		int sent_any = 0;
 		for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
 			struct __atomis_slot *slot = &__atomis_slots[i];
-			if (__atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED) >
+			if (__atomic_load_n(&slot->snapshot, __ATOMIC_SEQ_CST) >
 			    __atomic_load_n(&slot->sent, __ATOMIC_RELAXED)) {
-				__atomis_send_snapshot(slot);
+				__atomis_drain(slot, 1);
 				sent_any = 1;
 			}
 		}
@@ -410,5 +511,77 @@ static void __atomis_log_loop_any(int fd, int file_id, int line, int col,
 		unsigned int: __atomis_log_loop_long, \
 		unsigned long: __atomis_log_loop_long, \
 		default: __atomis_log_loop_any)(fd, file_id, line, col, lline, lcol, var, (v))
+
+/* Prints a thread may share with others. An instrumented statement that is
+ * exactly `printf(…)`, `puts(…)` or `fprintf(stdout|stderr, …)` becomes
+ * `__atomis_printf_held(…), __atomis_log_held(…)`: the print takes the
+ * stream's lock and returns still holding it, and the marker is written
+ * under the same lock before it is released, so another thread's line can
+ * never land between a line and its marker. The FILE lock is recursive, so
+ * the print itself and the marker take it again freely. Arguments are all
+ * evaluated before the call; only the loop variable a loop marker reads
+ * runs between the two, as it did before. Declared by hand: strict ISO C
+ * (`-std=c17`) leaves them out of <stdio.h>. */
+extern void flockfile(FILE *);
+extern void funlockfile(FILE *);
+
+__attribute__((format(printf, 1, 2)))
+static int __atomis_printf_held(const char *format, ...) {
+	flockfile(stdout);
+	va_list args;
+	va_start(args, format);
+	int written = vprintf(format, args);
+	va_end(args);
+	return written;
+}
+
+static int __atomis_puts_held(const char *text) {
+	flockfile(stdout);
+	return puts(text);
+}
+
+__attribute__((format(printf, 2, 3)))
+static int __atomis_fprintf_held(FILE *stream, const char *format, ...) {
+	flockfile(stream);
+	va_list args;
+	va_start(args, format);
+	int written = vfprintf(stream, format, args);
+	va_end(args);
+	return written;
+}
+
+static void __atomis_log_held(int fd, int file_id, int line, int col) {
+	__atomis_log(fd, file_id, line, col);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+static void __atomis_log_loop_long_held(int fd, int file_id, int line,
+                                        int col, int loop_line, int loop_col,
+                                        const char *variable, long value) {
+	__atomis_log_loop_long(fd, file_id, line, col, loop_line, loop_col,
+	                       variable, value);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+static void __atomis_log_loop_any_held(int fd, int file_id, int line, int col,
+                                       int loop_line, int loop_col,
+                                       const char *variable, ...) {
+	__atomis_log_loop_any(fd, file_id, line, col, loop_line, loop_col,
+	                      variable);
+	funlockfile(fd == 1 ? stdout : stderr);
+}
+
+#define __atomis_log_loop_held(fd, file_id, line, col, lline, lcol, var, v) \
+	_Generic((v), \
+		_Bool: __atomis_log_loop_long_held, char: __atomis_log_loop_long_held, \
+		short: __atomis_log_loop_long_held, int: __atomis_log_loop_long_held, \
+		long: __atomis_log_loop_long_held, \
+		long long: __atomis_log_loop_long_held, \
+		unsigned char: __atomis_log_loop_long_held, \
+		unsigned short: __atomis_log_loop_long_held, \
+		unsigned int: __atomis_log_loop_long_held, \
+		unsigned long: __atomis_log_loop_long_held, \
+		default: __atomis_log_loop_any_held)(fd, file_id, line, col, lline, \
+			lcol, var, (v))
 
 #endif /* ATOMIS_RUNTIME_H */
