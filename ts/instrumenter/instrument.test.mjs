@@ -176,3 +176,51 @@ if (!ok) var shown = 1; else var hidden = 2;
 `);
 	assert.deepEqual(run.logs, ["no", "0", "1"]);
 });
+
+// The real runtime, the way the server runs a program: `node --import` it,
+// probe records on fd 3.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+const RUNTIME = new URL("../runtime/atomis_runtime.mjs", import.meta.url).href;
+const runWithRuntime = (source) => {
+	const result = instrument(source, "file:///main.mjs", true, [], 1);
+	assert.ok(result.generated, JSON.stringify(result.parseDiagnostics));
+	const dir = mkdtempSync(join(tmpdir(), "tslive-runtime-"));
+	try {
+		const entry = join(dir, "main.mjs");
+		writeFileSync(entry, result.generated);
+		const ran = spawnSync(process.execPath, ["--import", RUNTIME, entry], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe", "pipe"],
+			maxBuffer: 64 * 1024 * 1024,
+		});
+		assert.equal(ran.status, 0, ran.stderr);
+		const records = String(ran.output[3]).split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line));
+		return { stdout: ran.stdout, records };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+};
+test("runtime: a plain object with many keys is previewed from its first keys", () => {
+	const run = runWithRuntime(`
+const wide = {};
+for (let i = 0; i < 100000; i++) wide["k" + i] = "x".repeat(200);
+const start = performance.now();
+for (let i = 0; i < 5; i++) { const copy = wide; }
+console.log(performance.now() - start);
+function looped() { const inner = { a: 1 }; inner.self = inner; return inner; }
+const cycle = looped();
+const getter = { get boom() { throw new Error("ran a getter"); }, n: 1 };
+`);
+	// Inspecting all 100k keys took over 200 ms a probe, for 512 characters.
+	assert.ok(Number(run.stdout.split("\n")[0]) < 500, run.stdout);
+	const previews = Object.fromEntries(run.records.map((record) => [record.name, record]));
+	assert.equal(previews.copy.truncated, true);
+	assert.ok(previews.copy.preview.startsWith(`{ k0: '${"x".repeat(200)}', k1: '`));
+	// What the cut keeps is what the whole object showed.
+	assert.equal(previews.cycle.preview, "<ref *1> { a: 1, self: [Circular *1] }");
+	assert.equal(previews.getter.preview, "{ boom: [Getter], n: 1 }");
+});

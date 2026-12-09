@@ -382,5 +382,77 @@ class InstrumentTests(unittest.TestCase):
             self.assertIn("error", answers[1])
 
 
+def _run_instrumented(source):
+    """Instruments `source` and runs it the way the server does: the real
+    runtime on PYTHONPATH and fd 3 open for probe records. Returns stdout
+    and the probe records."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory() as directory:
+        result = instrument(source, "file:///main.py", True, [], 0)
+        main = os.path.join(directory, "main.py")
+        with open(main, "w", encoding="utf-8") as handle:
+            handle.write(result["generated"])
+        shutil.copy(
+            os.path.join(here, "..", "runtime", "sitecustomize.py"), directory
+        )
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end, "rb") as probes:
+            process = subprocess.Popen(
+                [sys.executable, main],
+                cwd=directory,
+                env={**os.environ, "PYTHONPATH": directory},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                # The pipe ends are close-on-exec; only the inheritable
+                # copy made on fd 3 survives into the program.
+                close_fds=False,
+                preexec_fn=lambda: os.dup2(write_end, 3),
+            )
+            os.close(write_end)
+            records = probes.read()
+        stdout, stderr = process.communicate()
+        if process.returncode != 0:
+            raise AssertionError(stderr.decode())
+    return stdout.decode(), [json.loads(line) for line in records.splitlines()]
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_bytes_previews_slice_before_repr(self):
+        stdout, records = _run_instrumented(
+            "import time\n"
+            "data = bytes(50_000_000)\n"
+            "buffer = bytearray(data)\n"
+            "start = time.perf_counter()\n"
+            "for _ in range(10): copy = data\n"
+            "for _ in range(10): other = buffer\n"
+            "print(time.perf_counter() - start)\n"
+        )
+        # Twenty full reprs of 50 MB took over a second; sliced first, the
+        # probes cost microseconds.
+        self.assertLess(float(stdout.split()[0]), 0.4)
+        previews = {r["name"]: r["preview"] for r in records}
+        self.assertTrue(previews["copy"].startswith("b'\\x00"), previews["copy"])
+        self.assertTrue(previews["other"].startswith("bytearray(b'\\x00"))
+        self.assertLessEqual(len(previews["data"]), 513)
+
+    def test_a_user_class_named_bytes_is_not_sliced(self):
+        stdout, records = _run_instrumented(
+            "class bytes:\n"
+            "    def __getitem__(self, index): raise SystemExit('sliced')\n"
+            "    def __repr__(self): return '<mine>'\n"
+            "mine = bytes()\n"
+            "print('ok')\n"
+        )
+        self.assertTrue(stdout.startswith("ok"))
+        self.assertEqual([r["preview"] for r in records if r["name"] == "mine"], ["<mine>"])
+
+
 if __name__ == "__main__":
     unittest.main()

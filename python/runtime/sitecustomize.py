@@ -17,10 +17,25 @@ _MARKER_START = "\x1e"
 _MARKER_END = "\x1f"
 _sequence = 0
 
+class _BoundedRepr(reprlib.Repr):
+    """reprlib has no handler for bytes or bytearray, so its fallback built
+    the full repr() of a 50 MB buffer before cutting it to 512 characters.
+    These slice first, the way reprlib's own handler for str does."""
+
+    def repr_bytes(self, value, level):
+        # reprlib dispatches on the type's NAME: a user class called
+        # `bytes` must not be sliced (its __getitem__ is user code).
+        if type(value) is not bytes and type(value) is not bytearray:
+            return self.repr_instance(value, level)
+        return reprlib.Repr.repr_str(self, value, level)
+
+    repr_bytearray = repr_bytes
+
+
 # A bounded repr, not repr-then-truncate: a 100MB string or a hundred-million
 # element list must not be materialized in full just to keep 512 characters —
 # in a hot loop that is a stall or an OOM inside the user's own program.
-_repr = reprlib.Repr()
+_repr = _BoundedRepr()
 _repr.maxstring = _MAX_PREVIEW
 _repr.maxother = _MAX_PREVIEW
 _repr.maxlist = _repr.maxtuple = _repr.maxset = _repr.maxfrozenset = 64
