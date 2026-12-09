@@ -134,6 +134,9 @@ async fn write_synced(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
     use tokio::io::AsyncWriteExt;
     let mut file = tokio::fs::File::create(path).await?;
     file.write_all(bytes).await?;
+    // Flushed first: tokio may still be writing in the background, and
+    // `sync_all` would report the sync, not that write's failure.
+    file.flush().await?;
     file.sync_all().await
 }
 

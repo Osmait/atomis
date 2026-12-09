@@ -244,11 +244,24 @@ impl Sources {
     }
 }
 
-/// A `beneath::write` temporary a crash left before its rename: never a
-/// file of the project, whatever it holds.
+/// A `beneath::write` temporary a crash left before its rename:
+/// `.atomis-{pid}-{16 hex}.tmp` exactly, never a file of the project,
+/// whatever it holds. A user's `.atomis-notes.tmp` is not one.
 fn is_write_leftover(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| name.starts_with(".atomis-") && name.ends_with(".tmp"))
+    let Some(middle) = name
+        .to_str()
+        .and_then(|name| name.strip_prefix(".atomis-"))
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((pid, hex)) = middle.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Visible sources of a workspace, as the session snapshot wants them.
@@ -369,6 +382,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_the_writers_own_temporaries_are_leftovers() {
+        let leftover = |name: &str| is_write_leftover(std::ffi::OsStr::new(name));
+        assert!(leftover(".atomis-4242-0123456789abcdef.tmp"));
+        for user_file in [".atomis-notes.tmp", ".atomis-.tmp", ".atomis-12-xyz.tmp", ".atomis-12-0123456789ABCDEF.tmp", ".atomis-a-0123456789abcdef.tmp"] {
+            assert!(!leftover(user_file), "{user_file}");
+        }
+    }
 
     #[test]
     fn ids_must_be_generated_hex() {
