@@ -18,6 +18,8 @@ pub struct AppState {
     pub preference_changes: tokio::sync::broadcast::Sender<PreferencesPatch>,
     /// Read once at startup: an empty value means no token is required.
     pub access_token: Option<String>,
+    /// The origins and hosts the guards accept, read once at startup.
+    pub origins: crate::util::OriginConfig,
     /// Who shares which persistent workspace, and what revision it is on.
     pub collab: Collab,
 }
@@ -30,6 +32,7 @@ impl AppState {
             port: std::sync::atomic::AtomicU16::new(0),
             preference_changes: tokio::sync::broadcast::channel(PREFERENCES_BACKLOG).0,
             access_token,
+            origins: crate::util::OriginConfig::from_env(),
             collab: Collab::new(),
         }
     }

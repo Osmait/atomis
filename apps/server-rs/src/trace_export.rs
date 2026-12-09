@@ -147,7 +147,9 @@ where
             .find(|(field, _)| field == "label")
             .map(|(_, value)| format!("{} {value}", span.name()))
             .unwrap_or_else(|| span.name().to_string());
-        let Ok(mut out) = self.out.lock() else { return };
+        // Recovered like every other poisoned lock in the server: one
+        // panicking span must not end the trace.
+        let mut out = self.out.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = out.rows.len() as u64 + 1;
         let (tid, new_row) = match out.rows.get(&recorded.row) {
             Some(tid) => (*tid, false),

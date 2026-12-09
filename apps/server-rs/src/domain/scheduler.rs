@@ -574,7 +574,7 @@ impl RunScheduler {
                     let outcome = (scheduler.runner)(
                         target,
                         Arc::clone(&session),
-                        snapshot.clone(),
+                        snapshot,
                         settings,
                         token.clone(),
                         events_tx.clone(),

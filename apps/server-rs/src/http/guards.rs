@@ -24,7 +24,7 @@ use crate::util;
 /// us in the browser's eyes, but its requests still say `Host: evil.com`,
 /// and that the browser cannot forge. Mutations keep the strict check.
 pub(crate) fn origin_ok_read(state: &AppState, headers: &HeaderMap) -> bool {
-    if !host_ok(headers) {
+    if !host_ok(state, headers) {
         return false;
     }
     match headers.get("origin") {
@@ -34,20 +34,16 @@ pub(crate) fn origin_ok_read(state: &AppState, headers: &HeaderMap) -> bool {
 }
 
 pub(crate) fn origin_ok(state: &AppState, headers: &HeaderMap) -> bool {
-    if !host_ok(headers) {
+    if !host_ok(state, headers) {
         return false;
     }
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
-    util::valid_origin(origin, state.port.load(Ordering::SeqCst))
+    state.origins.allows_origin(origin, state.port.load(Ordering::SeqCst))
 }
 
-fn host_ok(headers: &HeaderMap) -> bool {
+fn host_ok(state: &AppState, headers: &HeaderMap) -> bool {
     let host = headers.get("host").and_then(|v| v.to_str().ok());
-    util::valid_host(
-        host,
-        &std::env::var("ATOMIS_ALLOWED_ORIGINS").unwrap_or_default(),
-        &std::env::var("ATOMIS_DEV_ORIGIN").unwrap_or_default(),
-    )
+    state.origins.allows_host(host)
 }
 
 /// The Origin guard says the request came from the page; this says it came
@@ -103,7 +99,10 @@ mod tests {
     use axum::http::HeaderValue;
 
     fn state_on(port: u16) -> AppState {
-        let state = AppState::new(None);
+        let mut state = AppState::new(None);
+        // Whatever the shell running the tests exports, these judge the
+        // default configuration.
+        state.origins = util::OriginConfig::default();
         state.port.store(port, Ordering::SeqCst);
         state
     }
@@ -164,6 +163,18 @@ mod tests {
         ]);
         assert!(!allowed(&state, &request));
         assert!(!allowed_read(&state, &request));
+    }
+
+    #[test]
+    fn the_configured_remote_origin_comes_from_the_state() {
+        // Read once at startup into the state; the guards no longer go back
+        // to the environment on every request.
+        let mut state = state_on(4317);
+        let request = headers(&[("host", "atomis.tail.ts.net"), ("origin", "https://atomis.tail.ts.net")]);
+        assert!(!allowed(&state, &request));
+        state.origins.remote = "https://atomis.tail.ts.net".into();
+        assert!(allowed(&state, &request));
+        assert!(allowed_read(&state, &request));
     }
 
     #[test]

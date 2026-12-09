@@ -123,8 +123,12 @@ async fn instrument_inner(
     sandbox: Option<&Arc<SandboxPolicy>>,
     request: &Request<'_>,
 ) -> Option<Answer> {
-    // An escape hatch, and the A side of any comparison with the CLI.
-    if std::env::var("ATOMIS_INSTRUMENT_WORKERS").is_ok_and(|value| value.trim() == "0") {
+    // An escape hatch, and the A side of any comparison with the CLI. Read
+    // once: this runs for every instrumented file.
+    static DISABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("ATOMIS_INSTRUMENT_WORKERS").is_ok_and(|value| value.trim() == "0")
+    });
+    if *DISABLED {
         return None;
     }
     let scope = if spec.per_session { session.to_string() } else { String::new() };
