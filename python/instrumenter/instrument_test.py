@@ -683,6 +683,27 @@ class RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(stdout, "value worker\ndone\n\x1eATOMIS_LOG:0:8:1\x1f")
 
+    def test_a_flush_flag_that_waits_on_a_printing_thread_does_not_hang(self):
+        # `flush=` of the program's own: its truthiness is its code, and it
+        # waits for a thread that prints. Run under the print lock, it
+        # would wait forever.
+        stdout, _ = _run_instrumented(
+            "import threading\n"
+            "def work():\n"
+            "    print('worker')\n"
+            "class Flag:\n"
+            "    def __bool__(self):\n"
+            "        worker = threading.Thread(target=work)\n"
+            "        worker.start()\n"
+            "        worker.join()\n"
+            "        return True\n"
+            "print('value', flush=Flag())\n",
+            timeout=20,
+        )
+        self.assertEqual(
+            stdout, "worker\n\x1eATOMIS_LOG:0:3:5\x1fvalue\n\x1eATOMIS_LOG:0:10:1\x1f"
+        )
+
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(
             "".join(f"def f{n}(i): v{n} = i; return v{n}\n" for n in range(150))

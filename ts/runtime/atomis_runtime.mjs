@@ -179,8 +179,13 @@ function settle() {
 	// Rendering runs the program's inspect hooks, and a probe hit there can
 	// flush (and so settle) again: that nested pass must not render the
 	// value being rendered, or a hook that takes long enough recurses. What
-	// the hook adds waits for the next pass.
-	if (settling) return;
+	// the hook adds waits for the next pass, which a timer makes sure of:
+	// the program may not probe again for a while (and the nested probe's
+	// flush took the place of its own timer).
+	if (settling) {
+		if (timer === undefined) timer = setTimeout(onTimer, FLUSH_MS).unref();
+		return;
+	}
 	settling = true;
 	try {
 		const waiting = keys(pending);

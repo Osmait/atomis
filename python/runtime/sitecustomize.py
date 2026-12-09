@@ -279,6 +279,10 @@ def _plain_print(args, kwargs):
         _PRINT_KEYWORDS.issuperset(kwargs)
         and all(type(arg) in _PLAIN_TYPES for arg in args)
         and all(type(kwargs.get(key)) in (str, type(None)) for key in ("sep", "end"))
+        # Only a literal `flush=True`/`False`: any other is truthy or not by
+        # the program's own code, which must not run under the lock (it
+        # could wait on a printing thread).
+        and type(kwargs.get("flush", False)) is bool
     )
 
 

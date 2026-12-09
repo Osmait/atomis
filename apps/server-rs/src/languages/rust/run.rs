@@ -508,8 +508,10 @@ fn panic_report(stderr: &str) -> &str {
 /// Whether any file of the project may bring a print macro of its own: a
 /// `macro_rules! println`, a `use` that binds a print-family name (`use
 /// custom as println;`, `pub use crate::log::println;`, which a `use
-/// crate::*` elsewhere then carries), or a `#[macro_use]` (an extern
-/// crate's macros). Its scope reaches other files, where the instrumenter,
+/// crate::*` elsewhere then carries), a `#[macro_use]` (an extern
+/// crate's macros), or a macro that may define one on expansion (a
+/// `macro_rules!` named by a metavariable, a call naming a print bare:
+/// `define!(println)`). Its scope reaches other files, where the instrumenter,
 /// which sees one file, must keep every print as written
 /// (`--plain-prints`). Whitespace and comments may sit between the tokens;
 /// a match in a comment or string only costs the single-write marker.
@@ -519,7 +521,7 @@ fn defines_print_macro(files: &[crate::protocol::ProjectFile]) -> bool {
         let gap = r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)*";
         let name = r"(?:r#)?e?print(?:ln)?\b";
         regex::Regex::new(&format!(
-            r"\bmacro_rules{gap}!{gap}{name}|\buse\b[^;]*?[\s:{{,]{name}|#{gap}!?{gap}\[{gap}macro_use\b"
+            r"\bmacro_rules{gap}!{gap}(?:{name}|\$)|\buse\b[^;]*?[\s:{{,]{name}|#{gap}!?{gap}\[{gap}macro_use\b|!{gap}[(\[{{](?:[^;]*?[(\[{{,\s])?{name}{gap}[,)\]}}]"
         ))
         .expect("static regex")
     });
@@ -1090,10 +1092,20 @@ not json
             "use custom\n    as /* mine */ r#println;",
             "#[macro_use]\nextern crate helpers;",
             "#![macro_use]",
+            // A macro that defines macros, and a call naming a print bare:
+            // its expansion may define one.
+            "macro_rules! define { ($name:ident) => { macro_rules! $name { () => {} } } }",
+            "define!(println);",
+            "other::define! { eprint }",
         ] {
             assert!(defines_print_macro(&[plain.clone(), file("macros.rs", import)]), "{import}");
         }
-        for unrelated in ["use std::fmt::Write;", "use printer::Printer;", "use crate::printing::*;"] {
+        for unrelated in [
+            "use std::fmt::Write;",
+            "use printer::Printer;",
+            "use crate::printing::*;",
+            "fn f() { println!(\"{}\", 1); eprintln!(\"print\"); let v = vec![print_it(1)]; }",
+        ] {
             assert!(!defines_print_macro(&[plain.clone(), file("lib.rs", unrelated)]), "{unrelated}");
         }
     }

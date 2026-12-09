@@ -331,6 +331,36 @@ console.log(calls);
 	assert.equal(held[0].preview, "slow");
 });
 
+test("runtime: a value an inspect hook adds past the budget is let go without another probe", () => {
+	const functions = Array.from({ length: 101 }, (_, n) => `function f${n}(i) { const v${n} = i; return v${n}; }`);
+	const run = runWithRuntime(`${functions.join("\n")}
+const fs = [${functions.map((_, n) => `f${n}`).join(", ")}];
+for (let i = 0; i < 100; i++) for (const f of fs) f(i);
+const refs = [];
+// No probe in the hook but \`big\`'s: its own is the one that flushes.
+function spin(until = Date.now() + 150) { while (Date.now() < until); }
+function kept(value) { refs.push(new WeakRef(value)); return value; }
+function make() { const big = kept({ payload: "p".repeat(1000) }); }
+function hold() {
+	const s = { [Symbol.for("nodejs.util.inspect.custom")]() { spin(); make(); return "slow"; } };
+	return s;
+}
+// The budget's own flush timer has fired: none is waiting.
+await new Promise((resolve) => setTimeout(resolve, 300));
+spin();
+hold();
+await new Promise((resolve) => setTimeout(resolve, 400));
+globalThis.gc();
+console.log(refs[0].deref() === undefined ? "freed" : "held");
+`, ["--expose-gc"]);
+	// \`big\` was hit inside the hook, while its value was being settled:
+	// that nested pass was put off, and nothing else came to settle it.
+	assert.match(run.stdout, /^freed\n/);
+	const big = run.records.filter((record) => record.name === "big");
+	assert.equal(big.length, 1);
+	assert.ok(big[0].preview.startsWith("{ payload: 'ppp"), big[0].preview);
+});
+
 test("runtime: a plain object with many keys is previewed from its first keys", () => {
 	const run = runWithRuntime(`
 const wide = {};

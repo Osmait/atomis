@@ -659,9 +659,46 @@ fn own_print_macros(file: &syn::File) -> Vec<String> {
             syn::visit::visit_item_macro(self, item);
         }
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // Macros can define macros: a `macro_rules!` that holds another
+            // (`($name:ident) => { macro_rules! $name … }`) may define any
+            // print, and a call that names a print bare (`define!(println)`,
+            // not a `println!(…)` call in its arguments) may be one. Which,
+            // only expansion knows: every such name is taken as the
+            // program's own.
+            fn names(tokens: proc_macro2::TokenStream, found: &mut Vec<String>, nested_rules: &mut bool) {
+                let mut tokens = tokens.into_iter().peekable();
+                while let Some(token) = tokens.next() {
+                    match token {
+                        proc_macro2::TokenTree::Group(group) => names(group.stream(), found, nested_rules),
+                        proc_macro2::TokenTree::Ident(ident) => {
+                            let called = matches!(tokens.peek(), Some(proc_macro2::TokenTree::Punct(punct)) if punct.as_char() == '!');
+                            if ident == "macro_rules" {
+                                *nested_rules = true;
+                            } else if !called {
+                                found.push(ident.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let (mut found, mut nested_rules) = (Vec::new(), false);
+            let mut tokens = mac.tokens.clone().into_iter();
             if mac.path.is_ident("macro_rules") {
-                if let Some(proc_macro2::TokenTree::Ident(ident)) = mac.tokens.clone().into_iter().next() {
+                if let Some(proc_macro2::TokenTree::Ident(ident)) = tokens.next() {
                     self.add(&ident.to_string());
+                }
+                names(tokens.collect(), &mut Vec::new(), &mut nested_rules);
+                if nested_rules {
+                    self.all();
+                }
+            } else {
+                names(tokens.collect(), &mut found, &mut nested_rules);
+                if nested_rules {
+                    self.all();
+                }
+                for name in &found {
+                    self.add(name);
                 }
             }
             syn::visit::visit_macro(self, mac);
@@ -1287,6 +1324,9 @@ mod tests {
             // under that name: `std::println!` is theirs.
             ("mod std {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
             ("mod out {\n    macro_rules! say { ($($t:tt)*) => {} }\n    pub(crate) use say as println;\n}\nuse out as std;\nfn main() {\n    std::println!(token);\n}\n", "std::println!(token);"),
+            // A print defined by expanding a macro of the program's (where
+            // std's prints are not in scope to make the name ambiguous).
+            ("mod m {\n    #![no_implicit_prelude]\n    macro_rules! define {\n        ($name:ident) => { macro_rules! $name { (token) => {} } };\n    }\n    define!(println);\n    pub fn run() {\n        println!(token);\n    }\n}\nfn main() {\n    m::run();\n}\n", "println!(token);"),
         ] {
             let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();
             assert!(!generated.contains("atomis_print"), "{generated}");
@@ -1296,6 +1336,7 @@ mod tests {
         for (source, why) in [
             ("use other::println;\nfn main() {\n    println!(\"x\");\n}\n", "an imported print"),
             ("use other::prelude::*;\nfn main() {\n    println!(\"x\");\n}\n", "a foreign glob"),
+            ("other::define!(println);\nfn main() {\n    println!(\"x\");\n}\n", "a print a macro call may define"),
             ("#[macro_use]\nextern crate other;\nfn main() {\n    println!(\"x\");\n}\n", "macro_use"),
         ] {
             let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.unwrap();

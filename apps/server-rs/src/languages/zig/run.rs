@@ -745,14 +745,14 @@ async fn run_tests(
     if execution.timed_out {
         state.counts.1 += crate::languages::common::report_timed_out_remainder(
             catalog,
-            &state.reported,
+            &mut state.reported,
             events,
         );
     }
     if let Some(limit) = execution.limit {
         // Stopped at a limit: what the runner summed up so far is not the
         // run's result.
-        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &state.reported, events);
+        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
         state.summary = None;
     }
     if let Some(message) = read_error.lock().expect("read error").clone() {

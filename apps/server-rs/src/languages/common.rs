@@ -962,7 +962,7 @@ pub fn report_aborted_tests(
 pub fn report_limit_remainder(
     limit: &str,
     catalog: &[crate::protocol::TestCase],
-    reported_ids: &std::collections::HashSet<String>,
+    reported_ids: &mut std::collections::HashSet<String>,
     events: &Events,
 ) -> u32 {
     let _ = events.send(RunnerEvent::Output {
@@ -973,7 +973,9 @@ pub fn report_limit_remainder(
     });
     let mut reported = 0;
     for test in catalog {
-        if reported_ids.contains(&test.test_id) {
+        // Each test gets one result, whichever stop reports it first (a
+        // run can both time out and outgrow a limit).
+        if !reported_ids.insert(test.test_id.clone()) {
             continue;
         }
         reported += 1;
@@ -990,12 +992,14 @@ pub fn report_limit_remainder(
 
 pub fn report_timed_out_remainder(
     catalog: &[crate::protocol::TestCase],
-    reported_ids: &std::collections::HashSet<String>,
+    reported_ids: &mut std::collections::HashSet<String>,
     events: &Events,
 ) -> u32 {
     let mut reported = 0;
     for test in catalog {
-        if reported_ids.contains(&test.test_id) {
+        // Each test gets one result, whichever stop reports it first (a
+        // run can both time out and outgrow a limit).
+        if !reported_ids.insert(test.test_id.clone()) {
             continue;
         }
         reported += 1;
