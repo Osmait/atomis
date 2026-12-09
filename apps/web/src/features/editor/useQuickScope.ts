@@ -4,9 +4,12 @@ import { charMatchPositions } from "../../shared/lib/quickScope.js";
 import type { CursorStore } from "../../shared/stores/cursor.js";
 
 interface QuickScopeOptions {
-	editorRef: React.RefObject<
-		MonacoApi.editor.IStandaloneCodeEditor | undefined
-	>;
+	/**
+	 * The mounted editor, as state: the shell has none on its first renders,
+	 * and a ref filling in later would re-run nothing — the keys would go
+	 * unheard until vim's mode next changed.
+	 */
+	editor: MonacoApi.editor.IStandaloneCodeEditor | undefined;
 	/** Followed by subscription, not by re-rendering whoever holds it. */
 	cursor: CursorStore;
 	vimEnabled: boolean;
@@ -26,16 +29,20 @@ type Phase =
  * clears the overlay; insert mode never arms it.
  */
 export function useQuickScope(options: QuickScopeOptions): void {
-	const { editorRef, cursor, vimEnabled, vimModeLabel, activePath } = options;
+	const { editor, cursor, vimEnabled, vimModeLabel, activePath } = options;
 	const [phase, setPhase] = useState<Phase>({ kind: "idle" });
 	const phaseRef = useRef<Phase>(phase);
 	phaseRef.current = phase;
+	/** The overlay, drawn on the editor it was made for. */
 	const decorationsRef = useRef<
-		MonacoApi.editor.IEditorDecorationsCollection | undefined
+		| {
+				editor: MonacoApi.editor.IStandaloneCodeEditor;
+				collection: MonacoApi.editor.IEditorDecorationsCollection;
+		  }
+		| undefined
 	>(undefined);
 
 	useEffect(() => {
-		const editor = editorRef.current;
 		if (!editor) return;
 		const armed = vimEnabled && vimModeLabel === "NORMAL";
 		const listener = editor.onKeyDown((event) => {
@@ -66,13 +73,16 @@ export function useQuickScope(options: QuickScopeOptions): void {
 			if (current.kind !== "idle") setPhase({ kind: "idle" });
 		});
 		return () => listener.dispose();
-	}, [editorRef, vimEnabled, vimModeLabel]);
+	}, [editor, vimEnabled, vimModeLabel]);
 
 	useEffect(() => {
-		const editor = editorRef.current;
 		if (!editor) return;
-		decorationsRef.current ??= editor.createDecorationsCollection();
-		const decorations = decorationsRef.current;
+		if (decorationsRef.current?.editor !== editor)
+			decorationsRef.current = {
+				editor,
+				collection: editor.createDecorationsCollection(),
+			};
+		const decorations = decorationsRef.current.collection;
 		if (phase.kind !== "active" || !vimEnabled || vimModeLabel !== "NORMAL") {
 			decorations.set([]);
 			return;
@@ -105,5 +115,5 @@ export function useQuickScope(options: QuickScopeOptions): void {
 		};
 		paint();
 		return cursor.subscribe(paint);
-	}, [activePath, cursor, editorRef, phase, vimEnabled, vimModeLabel]);
+	}, [activePath, cursor, editor, phase, vimEnabled, vimModeLabel]);
 }

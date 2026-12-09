@@ -764,7 +764,7 @@ async fn handle_message(
             Some(collab.edit_lock(workspace).await),
         _ => None,
     };
-    let guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
+    let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
     if let Some(workspace) = session.workspace_id.as_deref() {
         if let Some((path, _, base)) = &shared {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
@@ -777,7 +777,7 @@ async fn handle_message(
         }
         if lock.is_some() { session.sync_files().await?; }
     }
-    let run = handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
+    handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
     if let Some(version) = version {
         if let (Some(workspace), Some((path, source, base))) = (session.workspace_id.as_deref(), shared) {
             let revision = match source {
@@ -788,29 +788,7 @@ async fn handle_message(
         }
         let _ = outbox.send(ServerEvent::DocumentSaved { document_version: version });
     }
-    // A run is started with the workspace unlocked: starting one waits up
-    // to SUPERSEDED_GRACE for the run it replaces, and every tab on the
-    // workspace would wait as long to save a keystroke. Nothing it needs is
-    // the lock's to guard — the files were re-read above, the run starts
-    // from this session's own snapshot, and runs in one root take turns on
-    // the scheduler's root lock. A debounced auto run starts unlocked too.
-    drop(guard);
-    if let Some(run) = run {
-        if run.interactive {
-            scheduler.run_interactive(run.version, Some(run.language)).await;
-        } else {
-            scheduler.run(run.version, Some(run.language)).await;
-        }
-    }
     Ok(())
-}
-
-/// A run request that passed its checks, started once the workspace lock
-/// is released.
-struct RequestedRun {
-    version: u64,
-    language: Language,
-    interactive: bool,
 }
 
 async fn handle_message_inner(
@@ -818,17 +796,17 @@ async fn handle_message_inner(
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
     first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
-) -> Result<Option<RequestedRun>, String> {
+) -> Result<(), String> {
     match message {
         RuntimeClientMessage::DepsList { .. } => {
             send_deps_catalog(session, outbox).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::DepsAdd { name, .. } => {
-            spawn_deps_command(session, outbox, deps, name, true).map(|()| None)
+            spawn_deps_command(session, outbox, deps, name, true)
         }
         RuntimeClientMessage::DepsRemove { name, .. } => {
-            spawn_deps_command(session, outbox, deps, name, false).map(|()| None)
+            spawn_deps_command(session, outbox, deps, name, false)
         }
         RuntimeClientMessage::DocumentUpdate {
             version,
@@ -838,7 +816,7 @@ async fn handle_message_inner(
         } => {
             let version = session.update(version, &path, source).await?;
             after_store_change(session, scheduler, outbox, version, None, &path).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::FileCreate {
             version,
@@ -848,7 +826,7 @@ async fn handle_message_inner(
         } => {
             let snapshot = session.create_file(version, &path, &source).await?;
             after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::FileRename {
             version,
@@ -858,18 +836,18 @@ async fn handle_message_inner(
         } => {
             let snapshot = session.rename_file(version, &path, &new_path).await?;
             after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::FileDelete { version, path, .. } => {
             let snapshot = session.delete_file(version, &path).await?;
             after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::WorkspaceReset { version, scaffold, .. } => {
             scheduler.cancel().await;
             let snapshot = session.reset_files(version, scaffold).await?;
             after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), packs::pack(session.language).entry_file).await;
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::RunRequest {
             version, language, interactive, ..
@@ -881,11 +859,12 @@ async fn handle_message_inner(
             if version != session.version().await {
                 return Err("Run version is not current".to_string());
             }
-            Ok(Some(RequestedRun {
-                version,
-                language: target,
-                interactive: interactive.unwrap_or(false),
-            }))
+            if interactive.unwrap_or(false) {
+                scheduler.run_interactive(version, Some(target)).await;
+            } else {
+                scheduler.run(version, Some(target)).await;
+            }
+            Ok(())
         }
         RuntimeClientMessage::StdinWrite { data, eof, .. } => {
             use crate::exec::supervisor::LiveInput;
@@ -895,7 +874,7 @@ async fn handle_message_inner(
             if eof.unwrap_or(false) {
                 scheduler.write_stdin(LiveInput::Eof).await?;
             }
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::InputUpdate { text, .. } => {
             // New input is a new program run, like an edit: Auto Run picks
@@ -903,7 +882,7 @@ async fn handle_message_inner(
             if session.set_input(text).await? {
                 scheduler.document_updated(None).await;
             }
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::RunCancel { .. } => {
             scheduler.cancel().await;
@@ -913,7 +892,7 @@ async fn handle_message_inner(
                 run_id: None,
                 state: RunState::Cancelled,
             });
-            Ok(None)
+            Ok(())
         }
         RuntimeClientMessage::SettingsUpdate {
             auto_run,
@@ -965,7 +944,7 @@ async fn handle_message_inner(
                 // the running server stops — the same path an edit takes.
                 scheduler.document_updated(None).await;
             }
-            Ok(None)
+            Ok(())
         }
     }
 }
@@ -1134,79 +1113,6 @@ mod tests {
             Box::pin(async { None }) as RunnerFuture
         });
         (runner, runs)
-    }
-
-    /// Starting a run waits up to SUPERSEDED_GRACE for the run it replaces;
-    /// it used to wait holding the workspace's edit lock, so every tab on
-    /// the workspace waited as long to save a keystroke.
-    #[tokio::test]
-    async fn a_run_request_waits_for_its_predecessor_without_the_workspace_lock() {
-        let root = std::env::temp_dir().join(format!("atomis-ws-lock-test-{}", crate::util::random_hex(8)));
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/main.zig"), "pub fn main() void {}\n").unwrap();
-        let mut session = Arc::try_unwrap(crate::domain::scheduler::tests::test_session_in(
-            SessionSettings::default(),
-            root.clone(),
-        ))
-        .ok()
-        .expect("a fresh session");
-        session.workspace_id = Some("w".into());
-        let session = Arc::new(session);
-
-        // The first run ignores its cancellation until released, as a
-        // runner past its last check does.
-        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let runner: Runner = {
-            let started = Arc::clone(&started);
-            let release = Arc::clone(&release);
-            Arc::new(move |_, _, _, _, _, _| {
-                let first = started.fetch_add(1, Ordering::SeqCst) == 0;
-                let release = Arc::clone(&release);
-                Box::pin(async move {
-                    if first {
-                        release.notified().await;
-                    }
-                    None
-                }) as RunnerFuture
-            })
-        };
-        let (outbox, _events) = tokio::sync::mpsc::unbounded_channel();
-        let scheduler = RunScheduler::with_runner(Arc::clone(&session), outbox.clone(), runner);
-        let collab = Arc::new(crate::domain::collab::Collab::new());
-        scheduler.run(1, Some(Language::Zig)).await;
-        until("the first run starts", || started.load(Ordering::SeqCst) == 1).await;
-
-        let request = {
-            let (session, scheduler, collab) = (Arc::clone(&session), Arc::clone(&scheduler), Arc::clone(&collab));
-            tokio::spawn(async move {
-                let deps = DepsControl {
-                    gate: Arc::new(tokio::sync::Mutex::new(())),
-                    cancel: tokio_util::sync::CancellationToken::new(),
-                };
-                let mut first = FirstSettings { run: false, arrived: tokio_util::sync::CancellationToken::new() };
-                let message = RuntimeClientMessage::RunRequest {
-                    session_id: "test-session".into(),
-                    version: 1,
-                    reason: crate::protocol::RunReason::Manual,
-                    language: Some(Language::Zig),
-                    interactive: None,
-                };
-                handle_message(&session, &scheduler, &outbox, &collab, &deps, &mut first, message).await
-            })
-        };
-        // The request is now waiting for the first run to wind down.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(!request.is_finished(), "the request waits for the run it supersedes");
-        let lock = collab.edit_lock("w").await;
-        let edit = tokio::time::timeout(std::time::Duration::from_secs(1), lock.lock()).await;
-        assert!(edit.is_ok(), "a peer's edit had to wait for the superseded run");
-        drop(edit);
-
-        release.notify_waiters();
-        request.await.unwrap().expect("the run request");
-        until("the second run starts", || started.load(Ordering::SeqCst) == 2).await;
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The first run used to start before the client's settings were read:

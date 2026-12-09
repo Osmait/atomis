@@ -763,7 +763,10 @@ export function App(): React.JSX.Element {
 		selectFile,
 	});
 
-	const handleMount = useEditorMount({
+	// The editor as state, for what must re-run once it exists.
+	const [mountedEditor, setMountedEditor] =
+		useState<MonacoApi.editor.IStandaloneCodeEditor>();
+	const handleEditorMount = useEditorMount({
 		session,
 		editorRef,
 		monacoRef,
@@ -786,6 +789,14 @@ export function App(): React.JSX.Element {
 		sendSettingsRef,
 		runRef,
 	});
+	const handleMount = useCallback<typeof handleEditorMount>(
+		(editor, monaco) => {
+			handleEditorMount(editor, monaco);
+			// Whatever the mount kept: it keeps nothing without a session.
+			setMountedEditor(editorRef.current);
+		},
+		[handleEditorMount],
+	);
 
 	useEffect(() => {
 		updateVimAppCommands({
@@ -805,7 +816,7 @@ export function App(): React.JSX.Element {
 	}, [activePathRef, project, run, selectFile]);
 
 	useQuickScope({
-		editorRef,
+		editor: mountedEditor,
 		cursor: cursorStore,
 		vimEnabled,
 		vimModeLabel,

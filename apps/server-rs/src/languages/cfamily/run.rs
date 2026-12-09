@@ -26,17 +26,9 @@ use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, Runn
 const COMPILE_TIMEOUT_MS: u64 = 60_000;
 
 /// The test build's objects, one `clang -c` per user source (renaming its
-/// `main`), compiled side by side and started with the run rather than
-/// after it: they read only `src/`, so they build while the program is
-/// instrumented, compiled and executed. Killed if the run ends early.
-struct TestObjects(tokio::task::JoinHandle<ObjectsBuilt>);
-
-impl Drop for TestObjects {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
+/// `main`). Built after the program, inside the run, as they always were:
+/// they read `src/` together with the test sources the link reads, and no
+/// compiler outlives the run that holds the root. Side by side, though.
 enum ObjectsBuilt {
     /// Every object, in the order of the sources.
     Ready(Vec<String>),
@@ -45,7 +37,7 @@ enum ObjectsBuilt {
     Cancelled,
 }
 
-/// What one object compile needs, owned: it runs on a task of its own.
+/// What the object compiles need.
 struct ObjectBuild {
     compiler: String,
     std: &'static str,
@@ -56,33 +48,6 @@ struct ObjectBuild {
     cancel: CancellationToken,
 }
 
-fn start_test_objects(
-    session: &Session,
-    snapshot: &Snapshot,
-    settings: &SessionSettings,
-    cancel: &CancellationToken,
-    config: &CFamilyConfig,
-) -> TestObjects {
-    // The run's snapshot, not `session.current()`: an edit landing during
-    // the run must not swap the file list under a catalog whose ids were
-    // already announced for the old one.
-    let sources = snapshot
-        .files
-        .iter()
-        .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
-        .map(|f| session.root.join("src").join(&f.path))
-        .collect();
-    TestObjects(tokio::spawn(compile_objects(ObjectBuild {
-        compiler: config.compiler.to_string(),
-        std: config.std,
-        root: session.root.clone(),
-        sources,
-        object_dir: session.root.join("target").join(format!("{}-obj", lang_flag(config))),
-        sandbox: session.sandbox(settings),
-        cancel: cancel.clone(),
-    })))
-}
-
 /// At most this many compiles at once per run: a project may have 64
 /// files, and a run is not the machine's only work.
 fn object_jobs() -> usize {
@@ -90,11 +55,12 @@ fn object_jobs() -> usize {
 }
 
 async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
+    use futures_util::StreamExt;
     let _ = tokio::fs::create_dir_all(&build.object_dir).await;
-    let jobs = Arc::new(tokio::sync::Semaphore::new(object_jobs()));
-    // Dropped with this task, aborting every compile still running.
-    let mut compiles = tokio::task::JoinSet::new();
-    for (index, source) in build.sources.iter().enumerate() {
+    // Futures of this one, not spawned tasks: every compile has ended
+    // (cancelled ones included, through the token) before this returns,
+    // and dropping it drops them with their process groups.
+    let compiles: Vec<_> = build.sources.iter().enumerate().map(|(index, source)| {
         let object = build.object_dir.join(format!("{index}.o"));
         let args = vec![
             format!("-std={}", build.std),
@@ -116,24 +82,16 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
             callbacks: StreamCallbacks::default(),
         };
         let compiler = build.compiler.clone();
-        let jobs = Arc::clone(&jobs);
-        compiles.spawn(async move {
-            let _job = jobs.acquire_owned().await;
+        async move {
             let compile = supervisor::run(&compiler, &args, options).await;
-            (index, object, compile)
-        });
-    }
-    let mut built: Vec<Option<(std::path::PathBuf, supervisor::ProcessResult)>> =
-        build.sources.iter().map(|_| None).collect();
-    while let Some(joined) = compiles.join_next().await {
-        match joined {
-            Ok((index, object, compile)) => built[index] = Some((object, compile)),
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => return ObjectsBuilt::Cancelled,
+            (object, compile)
         }
-    }
+    }).collect();
+    // In source order, whichever finishes first.
+    let built: Vec<(std::path::PathBuf, supervisor::ProcessResult)> =
+        futures_util::stream::iter(compiles).buffered(object_jobs()).collect().await;
     let mut objects = Vec::with_capacity(built.len());
-    for (object, compile) in built.into_iter().flatten() {
+    for (object, compile) in built {
         if compile.cancelled || build.cancel.is_cancelled() {
             return ObjectsBuilt::Cancelled;
         }
@@ -519,8 +477,6 @@ pub async fn run(
 
     emit(RunnerEvent::State(RunState::Instrumenting));
     let test_catalog = discover_cfamily_tests(&snapshot.files, &config);
-    let test_objects = (!test_catalog.is_empty())
-        .then(|| start_test_objects(session, snapshot, settings, &cancel, &config));
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(config.language);
@@ -723,7 +679,7 @@ pub async fn run(
                 source: Some("runtime".to_string()),
             }],
         });
-        run_tests(session, snapshot, settings, &test_catalog, test_objects, &cancel, &events, &config).await;
+        run_tests(session, snapshot, settings, &test_catalog, &cancel, &events, &config).await;
         metrics.reason = Some("abnormal exit".to_string());
         return RunnerOutcome {
             result: metrics,
@@ -734,20 +690,18 @@ pub async fn run(
         owner: "runtime".to_string(),
         diagnostics: Vec::new(),
     });
-    run_tests(session, snapshot, settings, &test_catalog, test_objects, &cancel, &events, &config).await;
+    run_tests(session, snapshot, settings, &test_catalog, &cancel, &events, &config).await;
     RunnerOutcome {
         result: metrics,
         terminal_state: TerminalState::Succeeded,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_tests(
     session: &Session,
     snapshot: &Snapshot,
     settings: &SessionSettings,
     catalog: &[TestCase],
-    objects: Option<TestObjects>,
     cancel: &CancellationToken,
     events: &Events,
     config: &CFamilyConfig,
@@ -759,7 +713,9 @@ async fn run_tests(
     let lang_flag = lang_flag(config);
     let test_main_path = session.root.join("generated").join(config.test_main_name);
     let _ = crate::exec::beneath::write(&session.root, &test_main_path, build_test_main(catalog, config), None).await;
-    // The run's snapshot, not `session.current()` (see `start_test_objects`).
+    // The run's snapshot, not `session.current()`: an edit landing during
+    // the Running phase must not swap the file list under a catalog whose
+    // ids were already announced for the old one.
     let test_sources: Vec<&ProjectFile> = snapshot
         .files
         .iter()
@@ -772,13 +728,21 @@ async fn run_tests(
         leaked: 0,
         duration_ms: duration,
     };
-    let mut objects =
-        objects.unwrap_or_else(|| start_test_objects(session, snapshot, settings, cancel, config));
-    let built = match (&mut objects.0).await {
-        Ok(built) => built,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        Err(_) => ObjectsBuilt::Cancelled,
-    };
+    let built = compile_objects(ObjectBuild {
+        compiler: config.compiler.to_string(),
+        std: config.std,
+        root: session.root.clone(),
+        sources: snapshot
+            .files
+            .iter()
+            .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
+            .map(|f| session.root.join("src").join(&f.path))
+            .collect(),
+        object_dir: session.root.join("target").join(format!("{lang_flag}-obj")),
+        sandbox: session.sandbox(settings),
+        cancel: cancel.clone(),
+    })
+    .await;
     let objects = match built {
         ObjectsBuilt::Ready(objects) => objects,
         ObjectsBuilt::Cancelled => return,
@@ -1059,6 +1023,43 @@ mod tests {
             }
             ObjectsBuilt::Failed(compile) => panic!("compiled one at a time: {}", compile.stderr),
             ObjectsBuilt::Cancelled => panic!("cancelled"),
+        }
+    }
+
+    /// A stopped run must not leave a compiler writing `target/c-obj/`
+    /// under the next run, which uses the same object names.
+    #[tokio::test]
+    async fn no_object_compile_outlives_a_stopped_build() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        let script = fixture.0.join("cc.sh");
+        std::fs::write(&script, "#!/bin/sh\necho $$ > \"$8.pid\"\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let build = object_build(&fixture.0, script.to_string_lossy().into_owned(), &["a.c", "b.c"]);
+        let cancel = build.cancel.clone();
+        let object_dir = build.object_dir.clone();
+        let pids = |dir: &Path| -> Vec<i32> {
+            (0..2)
+                .filter_map(|index| std::fs::read_to_string(dir.join(format!("{index}.o.pid"))).ok())
+                .filter_map(|pid| pid.trim().parse().ok())
+                .collect()
+        };
+        let stop = async {
+            for _ in 0..200 {
+                if pids(&object_dir).len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        };
+        let (built, ()) = tokio::join!(compile_objects(build), stop);
+        assert!(matches!(built, ObjectsBuilt::Cancelled));
+        let started = pids(&object_dir);
+        assert_eq!(started.len(), 2, "both compiles ran side by side");
+        for pid in started {
+            // Reaped by the time the build returned: the pid is gone.
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "compiler {pid} outlived the build");
         }
     }
 
