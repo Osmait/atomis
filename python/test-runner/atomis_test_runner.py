@@ -7,7 +7,9 @@ reports NDJSON events on fd 3 with the same schema as the Zig custom runner
 reader and stderr-correlation for failure messages.
 """
 
+import asyncio
 import importlib.util
+import inspect
 import json
 import os
 import sys
@@ -26,7 +28,8 @@ def emit(payload):
 def collect_tests(module, module_name):
     """`test_*` functions, plus the methods of `unittest.TestCase` classes —
     the standard shape a Python test file takes, which used to be skipped in
-    silence and summarized as 0/0."""
+    silence and summarized as 0/0. Each test comes with the TestCase class
+    it belongs to (None for a function), for the class fixtures."""
     for name, value in list(vars(module).items()):
         if isinstance(value, type):
             if issubclass(value, unittest.TestCase) and value is not unittest.TestCase:
@@ -38,11 +41,48 @@ def collect_tests(module, module_name):
                     yield (
                         f"{name}.{method_name}",
                         _bound_case(value, method_name),
+                        value,
                     )
             # A class merely named test_* is not a callable test.
             continue
         if name.startswith("test_") and callable(value):
-            yield name, value
+            yield name, value, None
+
+
+class _ClassFixtures:
+    """setUpClass before a TestCase class's first test, tearDownClass after
+    its last — what unittest's suite does, and what running one case at a
+    time skipped: a class that prepared shared state there failed every
+    test."""
+
+    def __init__(self):
+        self.current = None
+        self.error = None
+
+    def enter(self, case_class):
+        if case_class is self.current:
+            return
+        self.leave()
+        self.current = case_class
+        self.error = None
+        if case_class is None or getattr(case_class, "__unittest_skip__", False):
+            return
+        try:
+            case_class.setUpClass()
+        except Exception as error:  # noqa: BLE001
+            traceback.print_exc()
+            self.error = error
+
+    def leave(self):
+        case_class, self.current = self.current, None
+        if case_class is None or getattr(case_class, "__unittest_skip__", False):
+            return
+        try:
+            if self.error is None:
+                case_class.tearDownClass()
+            case_class.doClassCleanups()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
 
 
 def _bound_case(case_class, method_name):
@@ -75,7 +115,9 @@ def main(paths):
         except Exception:  # noqa: BLE001 - report and continue with other files
             traceback.print_exc()
             continue
-        for name, value in list(collect_tests(module, module_name)):
+        fixtures = _ClassFixtures()
+        for name, value, case_class in list(collect_tests(module, module_name)):
+            fixtures.enter(case_class)
             qualified = f"{module_name}.{name}"
             emit(
                 {
@@ -89,10 +131,15 @@ def main(paths):
             status = "passed"
             error_name = None
             try:
+                if fixtures.error is not None:
+                    raise fixtures.error
                 outcome = value()
                 # A generator named test_* "passes" without running a line;
-                # drive it so its asserts actually execute.
-                if hasattr(outcome, "__next__"):
+                # drive it so its asserts actually execute. An `async def`
+                # test is a coroutine nobody awaited: run it.
+                if inspect.iscoroutine(outcome):
+                    asyncio.run(outcome)
+                elif hasattr(outcome, "__next__"):
                     for _ in outcome:
                         pass
             except unittest.SkipTest:
@@ -125,6 +172,7 @@ def main(paths):
             else:
                 failed += 1
             index += 1
+        fixtures.leave()
     emit(
         {
             "protocolVersion": 1,

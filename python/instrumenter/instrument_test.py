@@ -107,6 +107,108 @@ class InstrumentTests(unittest.TestCase):
         self.assertIn("debug", seen)
         self.assertIn("total", seen)
 
+    def _run(self, source):
+        result = instrument(source, "file:///main.py", True, [], 1)
+        generated = result["generated"]
+        self.assertIsNotNone(generated, result["parseDiagnostics"])
+        markers = []
+        namespace = {
+            "_atomis_probe": lambda *args: None,
+            "_atomis_log": lambda *args: markers.append(args[0]),
+            "_atomis_log_loop": lambda *args: markers.append(args[0]),
+        }
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            exec(compile(generated, "main.py", "exec"), namespace)  # noqa: S102
+        return generated, markers, namespace
+
+    def test_a_for_else_and_a_nested_def_never_read_an_unbound_loop_variable(self):
+        # An empty list: the else runs and `item` never existed.
+        _, _, namespace = self._run(
+            "found = None\n"
+            "for item in []:\n"
+            "    break\n"
+            "else:\n"
+            "    print('not found')\n"
+            "for item in [1]:\n"
+            "    def later():\n"
+            "        print('inside')\n"
+            "        item = 2\n"
+            "        return item\n"
+            "    result = later()\n"
+        )
+        self.assertEqual(namespace["result"], 2)
+
+    def test_stderr_prints_get_stderr_markers_and_a_file_of_the_programs_none(self):
+        generated, markers, _ = self._run(
+            "import sys, io\n"
+            "buf = io.StringIO()\n"
+            "print('out')\n"
+            "print('err', file=sys.stderr)\n"
+            "print('mine', file=buf)\n"
+        )
+        self.assertEqual(markers, [1, 2])
+        self.assertNotIn("_atomis_log(1, 1, 5", generated)
+
+    def test_a_while_condition_names_its_leftmost_plain_name(self):
+        generated, _, _ = self._run(
+            "queue = [1, 2]\n"
+            "while len(queue) > 0:\n"
+            "    print(queue.pop())\n"
+            "n = 2\n"
+            "while n > 0:\n"
+            "    print(n)\n"
+            "    n -= 1\n"
+        )
+        self.assertNotIn('"len"', generated)
+        self.assertIn('"n", n)', generated)
+
+    def test_the_runner_awaits_async_tests_and_runs_class_fixtures(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        runner = os.path.join(os.path.dirname(__file__), "..", "test-runner", "atomis_test_runner.py")
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "sample_test.py")
+            with open(path, "w") as handle:
+                handle.write(
+                    "import unittest\n"
+                    "async def test_async_fails():\n"
+                    "    assert False\n"
+                    "class Shared(unittest.TestCase):\n"
+                    "    @classmethod\n"
+                    "    def setUpClass(cls):\n"
+                    "        cls.value = 41\n"
+                    "    def test_uses(self):\n"
+                    "        self.assertEqual(self.value + 1, 42)\n"
+                )
+            read, write = os.pipe()
+            subprocess.run(
+                [sys.executable, runner, path],
+                # 3 too: the descriptor the child dup2s the pipe onto.
+                pass_fds=(write, 3),
+                preexec_fn=lambda: os.dup2(write, 3),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            os.close(write)
+            with os.fdopen(read) as events:
+                results = {
+                    event["name"]: event["status"]
+                    for event in map(json.loads, events)
+                    if event["kind"] == "test_result"
+                }
+        self.assertEqual(
+            results,
+            {"sample_test.test_async_fails": "failed", "sample_test.Shared.test_uses": "passed"},
+        )
+
     def test_a_file_with_a_bom_still_instruments(self):
         # Editors on Windows prepend U+FEFF; CPython runs such a file, so
         # the instrumenter must too — read with plain utf-8 the BOM reached

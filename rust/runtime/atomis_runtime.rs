@@ -97,9 +97,39 @@ pub trait FallbackProbe {
     fn atomis_preview(&self) -> (String, String);
 }
 
+/// Collects formatted text up to a bound, then refuses the rest: `{:?}` of
+/// a ten-million-element Vec used to build ~100 MB to keep 512 bytes of it,
+/// and in a loop that was quadratic. Twice the preview, so the cut is still
+/// seen (and marked) by `truncate_preview`.
+struct Bounded(String);
+
+impl std::fmt::Write for Bounded {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let room = (2 * MAX_PREVIEW).saturating_sub(self.0.len());
+        if text.len() <= room {
+            self.0.push_str(text);
+            return Ok(());
+        }
+        let mut end = room;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.push_str(&text[..end]);
+        Err(std::fmt::Error)
+    }
+}
+
+fn bounded_debug<T: std::fmt::Debug + ?Sized>(value: &T) -> String {
+    use std::fmt::Write as _;
+    let mut out = Bounded(String::new());
+    // An error here is our own refusal; what was kept is the preview.
+    let _ = write!(out, "{value:?}");
+    out.0
+}
+
 impl<T: std::fmt::Debug> DebugProbe for Wrap<&T> {
     fn atomis_preview(&self) -> (String, String) {
-        (format!("{:?}", self.0), short_type(std::any::type_name::<T>()))
+        (bounded_debug(self.0), short_type(std::any::type_name::<T>()))
     }
 }
 impl<T> FallbackProbe for &Wrap<&T> {
