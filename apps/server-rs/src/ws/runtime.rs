@@ -47,6 +47,20 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
     }
 
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // Authenticated just before a teardown removed it: attaching to a
+    // session that is no longer registered would run against a deleted
+    // directory. Close so the client recreates it.
+    if !state.sessions.is_registered(&session).await {
+        session.runtime_connected.store(false, Ordering::SeqCst);
+        let mut socket = socket;
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 4404,
+                reason: "Session expired".into(),
+            })))
+            .await;
+        return;
+    }
 
     let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
     let scheduler = RunScheduler::new(Arc::clone(&session), outbox_tx.clone());
@@ -313,15 +327,17 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
     let session_id = session.id.clone();
     tokio::spawn(async move {
         tokio::time::sleep(RECONNECT_GRACE).await;
-        if session_for_destroy
-            .attach_generation
-            .load(Ordering::SeqCst)
-            != generation
+        // Checked and removed in one step: a reconnect racing the teardown
+        // either keeps the session or finds it gone, never half of each.
+        if !state_for_destroy
+            .sessions
+            .destroy_if_idle(&session_id, generation)
+            .await
         {
             return;
         }
+        drop(session_for_destroy);
         state_for_destroy.lsp_registry.close_session(&session_id).await;
-        state_for_destroy.sessions.destroy(&session_id).await;
     });
 }
 
@@ -399,6 +415,11 @@ fn install_then_run(
                 });
             }
         }
+        // The socket may have gone during the last install; the scheduler
+        // refuses a run once closed, and this one is not even asked.
+        if cancel.is_cancelled() {
+            return;
+        }
         if session.support.get(&session.language).is_some_and(|support| support.run) {
             let version = session.current().await.version;
             scheduler.run(version, Some(session.language)).await;
@@ -443,6 +464,9 @@ async fn run_deps_command(
 ) -> Result<(), String> {
     let language = session.language;
     let support = crate::languages::deps::support(language).ok_or("This language has no package manager")?;
+    // An install is work in flight like a run: the idle logic must not
+    // release the page cache under the files it is writing.
+    let _in_flight = crate::metrics::METRICS.run_started();
     let settings = session.settings.lock().await.clone();
     // Install scripts are third-party code: no writes to the shared cache.
     let base = session.program_sandbox(&settings);

@@ -229,6 +229,7 @@ impl LspRegistry {
         session: Arc<Session>,
         language: Language,
         socket: WebSocket,
+        attachment: crate::domain::session::LspAttachment,
     ) {
         let key = format!("{}:{}", session.id, language.as_str());
         let proxy = {
@@ -237,7 +238,7 @@ impl LspRegistry {
                 Arc::new(LspProxy::new(session, language))
             }))
         };
-        proxy.attach(socket).await;
+        proxy.attach(socket, attachment).await;
     }
 
     /// Language servers with a live process, per language, for the metrics
@@ -335,7 +336,7 @@ impl LspProxy {
         }
     }
 
-    async fn attach(self: &Arc<Self>, socket: WebSocket) {
+    async fn attach(self: &Arc<Self>, socket: WebSocket, attachment: crate::domain::session::LspAttachment) {
         self.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
         crate::page_cache::touch();
         let (sink, mut stream) = socket.split();
@@ -352,6 +353,9 @@ impl LspProxy {
         let proxy = Arc::clone(self);
         let own_sink = Arc::clone(&sink);
         let pump = tokio::spawn(async move {
+            // Counts the socket for as long as this pump reads it, aborted
+            // by a reconnect or not.
+            let _attachment = attachment;
             while let Some(Ok(message)) = stream.next().await {
                 match message {
                     Message::Text(text) => {
