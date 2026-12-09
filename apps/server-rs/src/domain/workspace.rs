@@ -579,7 +579,7 @@ mod tests {
         let src = root.join("src");
         tokio::fs::create_dir_all(&src).await.unwrap();
         tokio::fs::write(src.join("main.zig"), b"real").await.unwrap();
-        tokio::fs::write(src.join(".atomis-4242-0123abcd.tmp"), b"real, half").await.unwrap();
+        tokio::fs::write(src.join(".atomis-4242-0123456789abcdef.tmp"), b"real, half").await.unwrap();
         let paths: Vec<String> = read_sources(&root, &src, "main.zig").await.files.into_iter().map(|(path, _)| path).collect();
         assert_eq!(paths, ["main.zig"]);
         tokio::fs::remove_dir_all(&root).await.unwrap();
