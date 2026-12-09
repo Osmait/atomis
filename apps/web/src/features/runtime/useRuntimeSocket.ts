@@ -294,19 +294,26 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				for (const queued of pending)
 					if (queued.version !== undefined) unacknowledgedRef.current.delete(queued.version);
 				let version = 1;
+				// Refused since the reopen: newer than anything below, since
+				// a sendable edit of the same file would have cleared it.
+				const newest = new Map(localOnlyRef.current);
 				pending = [...replay, ...pending].flatMap((operation) => {
 					if (operation.version === undefined) return [operation];
 					// Refused locally before, for the same reason: never sent,
-					// and still unsaved, so a later recovery keeps it.
+					// and still unsaved, so a later recovery keeps it — unless
+					// a later edit of the file below supersedes it.
 					if (operation.type === "document.update" && tooLargeToSend(operation)) {
 						localOnlyRef.current.set(operation.path ?? "", operation);
 						return [];
 					}
+					if (operation.type === "document.update" && operation.path !== undefined)
+						localOnlyRef.current.delete(operation.path);
 					version += 1;
 					const renumbered = { ...operation, sessionId: session.sessionId, version };
 					unacknowledgedRef.current.set(version, renumbered);
 					return [renumbered];
 				});
+				for (const [path, operation] of newest) localOnlyRef.current.set(path, operation);
 				// Exactly the last version used: a run is asked at the
 				// counter, and the server refuses one that is not current.
 				versionRef.current = version;
@@ -426,10 +433,15 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 							if (disposed) return;
 							if (response.status === 404 && !recoveringRef.current) {
 								recoveringRef.current = true;
-								const ops = [...unacknowledgedRef.current.entries()]
-									.toSorted(([a], [b]) => a - b)
-									.map(([, operation]) => operation)
-									.concat([...localOnlyRef.current.values()]);
+								// A replay still waiting for its socket is older than
+								// anything since, and as unsaved.
+								const ops = [
+									...replayRef.current,
+									...[...unacknowledgedRef.current.entries()]
+										.toSorted(([a], [b]) => a - b)
+										.map(([, operation]) => operation),
+									...localOnlyRef.current.values(),
+								];
 								const dirty = [...new Set(ops.flatMap(operation =>
 									[operation.path, operation.newPath].filter((path): path is string => path !== undefined)))];
 								carryRef.current = { workspace: session.workspace?.id, ops };

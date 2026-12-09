@@ -246,6 +246,38 @@ describe("useRuntimeSocket", () => {
 		expect(recover).toHaveBeenLastCalledWith(["big.zig"]);
 	});
 
+	test("a file shrunk while the replacement connects is saved, not left unsaved", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		let reopen = { run: (): void => {} };
+		const recover = vi.fn(() => { reopen.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopen = { run: () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		} };
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "big.zig", source: huge}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["big.zig"]);
+		// Shrunk before the new socket opens.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 2, path: "big.zig", source: "small"}));
+		act(() => socket()?.opens());
+		expect(parsed(socket()).filter(m => m.type === "document.update")).toEqual([
+			expect.objectContaining({ path: "big.zig", source: "small", version: 2 }),
+		]);
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		// Saved: nothing is left to carry over a further expiry.
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenLastCalledWith([]);
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
