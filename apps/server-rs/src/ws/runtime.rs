@@ -349,7 +349,9 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
     });
 }
 
-/// One dependency operation at a time, cancelled when its socket goes.
+/// One dependency operation at a time from this socket, cancelled when it
+/// goes. Across sessions, the workspace's own gate (`deps::lock_workspace`)
+/// serializes them: a persistent workspace is shared.
 struct DepsControl {
     gate: Arc<tokio::sync::Mutex<()>>,
     cancel: tokio_util::sync::CancellationToken,
@@ -411,6 +413,9 @@ fn install_then_run(
     let cancel = deps.cancel.child_token();
     tokio::spawn(async move {
         let _guard = guard;
+        let Some(_workspace) = wait_for_workspace(&session, &outbox, &cancel).await else {
+            return;
+        };
         for name in names {
             if cancel.is_cancelled() {
                 return;
@@ -452,6 +457,9 @@ fn spawn_deps_command(
     let cancel = deps.cancel.child_token();
     tokio::spawn(async move {
         let _guard = guard;
+        let Some(_workspace) = wait_for_workspace(&session, &outbox, &cancel).await else {
+            return;
+        };
         if let Err(error) = run_deps_command(&session, &outbox, name, installing, cancel).await {
             let _ = outbox.send(ServerEvent::ServerError {
                 recoverable: true,
@@ -461,6 +469,22 @@ fn spawn_deps_command(
         }
     });
     Ok(())
+}
+
+/// The workspace's dependency gate, said out loud when another session
+/// holds it; `None` if this socket closed while waiting.
+async fn wait_for_workspace(
+    session: &Arc<Session>,
+    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if crate::languages::deps::workspace_busy(&session.root) {
+        let _ = outbox.send(ServerEvent::DepsOutput {
+            stream: crate::protocol::Stream::Stdout,
+            chunk: "Waiting for another session's dependency operation in this workspace…\n".to_string(),
+        });
+    }
+    crate::languages::deps::lock_workspace(&session.root, cancel).await
 }
 
 async fn run_deps_command(

@@ -52,6 +52,42 @@ fn go_null_version(name: &str) -> String {
     format!("{name}@none")
 }
 
+/// One gate per workspace root: a persistent workspace is shared by every
+/// session that has it open, and two `npm install`s, or two `cargo add`
+/// read-modify-writes of one manifest, must not run at once. Held weakly,
+/// so a root nobody is using costs nothing.
+fn workspace_gate(root: &std::path::Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, Weak};
+    type Gates = std::collections::HashMap<std::path::PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static GATES: std::sync::LazyLock<std::sync::Mutex<Gates>> = std::sync::LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(root).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(root.to_path_buf(), Arc::downgrade(&gate));
+    gate
+}
+
+/// Whether some session is running a dependency operation in `root` now.
+pub fn workspace_busy(root: &std::path::Path) -> bool {
+    workspace_gate(root).try_lock().is_err()
+}
+
+/// Waits for `root`'s dependency gate. `None` once `cancel` fires first:
+/// a socket that closes while its operation waits leaves nothing queued.
+pub async fn lock_workspace(
+    root: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let gate = workspace_gate(root);
+    tokio::select! {
+        guard = gate.lock_owned() => Some(guard),
+        () = cancel.cancelled() => None,
+    }
+}
+
 pub fn support(language: Language) -> Option<&'static DepsSupport> {
     crate::languages::packs::pack(language).deps
 }
@@ -448,6 +484,45 @@ fn parse_package_json(text: &str) -> Vec<Dependency> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod gate_tests {
+    #[tokio::test]
+    async fn one_operation_per_workspace_and_a_waiter_can_be_cancelled() {
+        let root = std::env::temp_dir().join(format!("atomis-gate-{}", crate::util::random_hex(8)));
+        let other = root.with_extension("other");
+        let never = tokio_util::sync::CancellationToken::new();
+        let first = super::lock_workspace(&root, &never).await.expect("free");
+        assert!(super::workspace_busy(&root));
+        // Another workspace is not held up.
+        assert!(!super::workspace_busy(&other));
+        drop(super::lock_workspace(&other, &never).await.expect("other root"));
+
+        // A second session's operation waits for the first…
+        let waiter_root = root.clone();
+        let waiting = tokio::spawn(async move {
+            let never = tokio_util::sync::CancellationToken::new();
+            super::lock_workspace(&waiter_root, &never).await.is_some()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "ran beside the first");
+        drop(first);
+        assert!(waiting.await.unwrap());
+
+        // …unless its socket goes first.
+        let held = super::lock_workspace(&root, &never).await.expect("free again");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let gone = tokio::spawn({
+            let root = root.clone();
+            let cancel = cancel.clone();
+            async move { super::lock_workspace(&root, &cancel).await.is_none() }
+        });
+        cancel.cancel();
+        assert!(gone.await.unwrap());
+        drop(held);
+        assert!(!super::workspace_busy(&root));
+    }
 }
 
 #[cfg(test)]

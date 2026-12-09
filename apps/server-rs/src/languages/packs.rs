@@ -373,11 +373,26 @@ async fn copy_once(root: &Path, from: PathBuf, to: PathBuf) -> std::io::Result<(
     beneath::copy_in(root, &from, &to).await
 }
 
+/// Writes `bytes` to `to` — atomically, through `beneath` — unless it
+/// already holds exactly them. Every session that opens a shared workspace
+/// runs the scaffold, and rewriting what a peer's build or install is
+/// reading at that moment bumps mtimes (a rebuild) for nothing.
+async fn write_if_changed(root: &Path, to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if beneath::read(root, to).await.is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    beneath::write(root, to, bytes, None).await
+}
+
 pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
     let source = project_root();
     // Every write lands through `beneath`: these names are fixed, and a
     // program run in the workspace could have left a link at any of them.
-    let copy = |from: PathBuf, to: PathBuf| async move { beneath::copy_in(root, &from, &to).await };
+    // Templates are a few KiB, read whole to compare.
+    let copy = |from: PathBuf, to: PathBuf| async move {
+        let bytes = tokio::fs::read(&from).await?;
+        write_if_changed(root, &to, &bytes).await
+    };
     match language {
         Language::Zig => {
             copy(
@@ -406,7 +421,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 root.join("runzig_test_runner.zig"),
             )
             .await?;
-            beneath::write(root, &root.join("test_root.zig"), "comptime {}\n", None).await?;
+            write_if_changed(root, &root.join("test_root.zig"), b"comptime {}\n").await?;
         }
         Language::Rust => {
             copy_once(
@@ -470,7 +485,7 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
                 .expect("static json")
                 .replace("  ", "\t")
             );
-            beneath::write(root, &root.join("tsconfig.json"), tsconfig, None).await?;
+            write_if_changed(root, &root.join("tsconfig.json"), tsconfig.as_bytes()).await?;
         }
         Language::Py => {
             copy(
@@ -505,4 +520,26 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
 
 pub fn all_languages() -> impl Iterator<Item = Language> {
     LANGUAGES.iter().copied()
+}
+
+#[cfg(test)]
+mod scaffold_tests {
+    #[tokio::test]
+    async fn a_second_scaffold_rewrites_nothing_that_is_already_right() {
+        let root = std::env::temp_dir().join(format!("atomis-scaffold-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        super::scaffold(super::Language::Zig, &root).await.expect("scaffold");
+        let modified = |name: &str| std::fs::metadata(root.join(name)).and_then(|meta| meta.modified()).unwrap();
+        let before = (modified("build.zig"), modified("test_root.zig"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Pre-fix every file was replaced again: a peer's build reading
+        // build.zig saw it swapped under it, and every mtime moved.
+        super::scaffold(super::Language::Zig, &root).await.expect("again");
+        assert_eq!((modified("build.zig"), modified("test_root.zig")), before);
+        // A file that drifted from the template is still put right.
+        std::fs::write(root.join("build.zig"), "stale").unwrap();
+        super::scaffold(super::Language::Zig, &root).await.expect("repair");
+        assert_ne!(std::fs::read_to_string(root.join("build.zig")).unwrap(), "stale");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
