@@ -39,7 +39,8 @@ static void __atomis_json_escape(char *out, size_t cap, const char *in) {
 
 /* The editor orders probes by sequence, so every translation unit of a
  * multi-file program must count on the same variable: this header is
- * included into each `.c`, and a weak definition lets the linker keep one. */
+ * included into each `.c`, and a weak definition lets the linker keep one.
+ * Threads probing at once share it too, so it only moves atomically. */
 __attribute__((weak)) int __atomis_sequence = 0;
 
 /* size/align describe the declared type at the probe site (the macro passes
@@ -64,7 +65,8 @@ static void __atomis_emit(const char *id, int line, int col, const char *name,
 		"{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":\"%s\","
 		"\"name\":\"%s\",\"line\":%d,\"column\":%d,\"typeName\":\"%s\","
 		"\"preview\":\"%s\"%s,\"truncated\":false,\"sequence\":%d}\n",
-		id, name, line, col, type, escaped, layout, __atomis_sequence++);
+		id, name, line, col, type, escaped, layout,
+		__atomic_fetch_add(&__atomis_sequence, 1, __ATOMIC_RELAXED));
 	if (n > 0) {
 		ssize_t written = write(3, record, (size_t)n);
 		(void)written;
@@ -106,6 +108,23 @@ static void __atomis_probe_str(const char *id, int line, int col,
 	snprintf(preview, sizeof preview, "\"%.500s\"", value);
 	__atomis_emit(id, line, col, name, type, preview, size, align, 0);
 }
+
+/* A plain `char` array holds text, but nothing promises a NUL inside it:
+ * the precision bounds the read to the declared length, and an earlier NUL
+ * still ends the text. */
+static void __atomis_probe_char_array(const char *id, int line, int col,
+                                       const char *name, const char *type,
+                                       int size, int align, const char *value) {
+	char preview[__ATOMIS_MAX_PREVIEW];
+	snprintf(preview, sizeof preview, "\"%.*s\"", size < 500 ? size : 500, value);
+	__atomis_emit(id, line, col, name, type, preview, size, align, 0);
+}
+
+/* The instrumenter only emits this for `char[N]` and passes the declared
+ * type; sizeof still sees the whole array. */
+#define __atomis_probe_chars(id, line, col, name, type, v) \
+	__atomis_probe_char_array(id, line, col, name, type, (int)sizeof(v), \
+		(int)_Alignof(__typeof__(v)), (v))
 
 static void __atomis_probe_ptr(const char *id, int line, int col,
                                 const char *name, const char *type,

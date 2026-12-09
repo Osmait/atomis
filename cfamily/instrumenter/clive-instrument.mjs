@@ -51,6 +51,15 @@ export function scalarArrayType(qualType) {
 	return qualType;
 }
 
+/** A fixed-size array of plain `char` (`char[8]`, `const char[3]`), or
+ * undefined. It previews as text, but bounded by its length: `_Generic` sees
+ * a bare `char *`, and a full array has no NUL to stop the string probe. */
+export function charArrayType(qualType) {
+	return /^(?:(?:const|volatile) )*char\[\d+\]$/.test(qualType ?? "")
+		? qualType
+		: undefined;
+}
+
 function makeStubs(source) {
 	const stubDir = mkdtempSync(join(tmpdir(), "atomis-stubs-"));
 	for (const match of source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)) {
@@ -70,6 +79,7 @@ export function instrument(source, options) {
 	if (
 		source.includes(' __atomis_probe("') ||
 		source.includes(' __atomis_probe_array("') ||
+		source.includes(' __atomis_probe_chars("') ||
 		source.includes(", __atomis_log(") ||
 		source.includes(", __atomis_log_loop(")
 	)
@@ -154,16 +164,25 @@ export function instrument(source, options) {
 		// A type from a stubbed header is unknown to this pass: clang marks
 		// the declaration invalid and recovers its type as `int`, so a
 		// `pthread_mutex_t[2]` would look like an `int[2]`.
-		const arrayType =
-			lang === "c" && !varDecl.isInvalid
-				? scalarArrayType(varDecl.type?.qualType)
+		const typed = lang === "c" && !varDecl.isInvalid;
+		const arrayType = typed
+			? scalarArrayType(varDecl.type?.qualType)
+			: undefined;
+		// A typedef'd buffer (`typedef char name_t[8]`) is still a char
+		// array; it keeps its own name in the preview.
+		const charsType =
+			typed &&
+			charArrayType(varDecl.type?.desugaredQualType ?? varDecl.type?.qualType)
+				? varDecl.type.qualType
 				: undefined;
 		if (active)
 			insertions.push({
 				offset: statementEnd,
 				text: arrayType
 					? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
-					: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
+					: charsType
+						? ` __atomis_probe_chars("${id}", ${line}, ${column}, "${name}", "${charsType}", ${name});`
+						: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
 			});
 		probes.push({
 			probeId: id,

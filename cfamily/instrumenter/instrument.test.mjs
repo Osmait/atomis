@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { instrument, scalarArrayType } from "./clive-instrument.mjs";
+import { charArrayType, instrument, scalarArrayType } from "./clive-instrument.mjs";
 
 function run(source, lang, name = lang === "cpp" ? "main.cpp" : "main.c") {
 	const dir = mkdtempSync(join(tmpdir(), "clive-test-"));
@@ -70,7 +70,10 @@ test("C: arrays of numbers get the array probe; char arrays stay strings", () =>
 		result.generated,
 		/int list\[\] = \{1, 2, 3, 4\}; __atomis_probe_array\("[0-9a-f]+", 2, 6, "list", "int\[4\]", list\);/,
 	);
-	assert.match(result.generated, /char word\[\] = "hi"; __atomis_probe\("/);
+	assert.match(
+		result.generated,
+		/char word\[\] = "hi"; __atomis_probe_chars\("[0-9a-f]+", 3, 7, "word", "char\[3\]", word\);/,
+	);
 	// Nested arrays are not taken for flat ones.
 	assert.ok(!/"grid", "/.test(result.generated));
 	assert.equal(
@@ -109,6 +112,16 @@ test("scalarArrayType takes flat arrays of numbers only", () => {
 	assert.equal(scalarArrayType("struct point[2]"), undefined);
 	assert.equal(scalarArrayType("int *"), undefined);
 	assert.equal(scalarArrayType(undefined), undefined);
+});
+
+test("charArrayType takes flat arrays of plain char only", () => {
+	assert.equal(charArrayType("char[3]"), "char[3]");
+	assert.equal(charArrayType("const char[3]"), "const char[3]");
+	assert.equal(charArrayType("unsigned char[3]"), undefined);
+	assert.equal(charArrayType("signed char[3]"), undefined);
+	assert.equal(charArrayType("char[2][3]"), undefined);
+	assert.equal(charArrayType("char *"), undefined);
+	assert.equal(charArrayType(undefined), undefined);
 });
 
 test("C: the array probe compiles and previews the elements", (t) => {
@@ -497,4 +510,85 @@ int main(void) {
 		built.probes.map((probe) => [probe.name, probe.sequence]),
 		[["first", 0], ["inner", 1], ["second", 2]],
 	);
+});
+
+test("C: a char array previews at most its declared length", (t) => {
+	const built = buildAndRun(t, {
+		"main.c": `#include <stdio.h>
+typedef char name_t[4];
+int main(void) {
+	char raw[2] = {'a', 'b'};
+	char padded[8] = "hi";
+	name_t label = {'x', 'y', 'z', 'w'};
+	printf("%c%c %s %c\\n", raw[0], raw[1], padded, label[3]);
+	return 0;
+}
+`,
+	}, "c");
+	if (!built) return;
+	const byName = Object.fromEntries(built.probes.map((probe) => [probe.name, probe]));
+	// No terminator: exactly its two chars, nothing read past them.
+	assert.equal(byName.raw.preview, '"ab"');
+	assert.equal(byName.raw.typeName, "char[2]");
+	assert.equal(byName.raw.sizeBytes, 2);
+	assert.equal(byName.padded.preview, '"hi"');
+	assert.equal(byName.label.preview, '"xyzw"');
+	assert.equal(byName.label.typeName, "name_t");
+});
+
+test("C: probes from threads in different files get distinct sequence numbers", (t) => {
+	const built = buildAndRun(t, {
+		"main.c": `#include <pthread.h>
+void *work(void *arg);
+int main(void) {
+	pthread_t threads[4];
+	for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, work, NULL);
+	for (int i = 0; i < 4; i++) {
+		int step = i;
+		(void)step;
+	}
+	for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+	return 0;
+}
+`,
+		"work.c": `void *work(void *arg) {
+	for (int i = 0; i < 500; i++) {
+		int value = i;
+		(void)value;
+	}
+	return arg;
+}
+`,
+	}, "c");
+	if (!built) return;
+	const sequences = built.probes.map((probe) => probe.sequence).toSorted((a, b) => a - b);
+	assert.equal(sequences.length, 4 * 500 + 4);
+	assert.deepEqual(sequences, sequences.map((_, index) => index));
+});
+
+test("C++: a char array previews at most its declared length", (t) => {
+	const source = `#include <cstdio>
+int main() {
+	char rows[2][2] = {{'a', 'b'}, {'c', 'd'}};
+	for (int i = 0; auto &row : rows) {
+		printf("%c", row[i]);
+	}
+	char raw[2] = {'e', 'f'};
+	unsigned char bytes[2] = {'g', 'h'};
+	signed char padded[4] = {'i', 0, 'j', 'k'};
+	printf("%c%c%c\\n", raw[0], bytes[0], padded[0]);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	// Each row is its own two chars, never "abcd" read on into the next.
+	assert.equal(
+		built.stdout,
+		`a${marker("1:5:3:4:2:row:ab")}c${marker("1:5:3:4:2:row:cd")}egi\n${marker("1:10:2")}`,
+	);
+	const byName = Object.fromEntries(built.probes.map((probe) => [probe.name, probe]));
+	assert.equal(byName.raw.preview, "ef");
+	assert.equal(byName.bytes.preview, "gh");
+	assert.equal(byName.padded.preview, "i");
 });
