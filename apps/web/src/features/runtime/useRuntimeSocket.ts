@@ -494,6 +494,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		refusedRef.current.clear();
 		if (retryTimerRef.current !== undefined) {
 			clearTimeout(retryTimerRef.current);
 			retryTimerRef.current = undefined;
