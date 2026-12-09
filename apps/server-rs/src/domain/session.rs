@@ -245,11 +245,30 @@ impl Session {
 
     /// Caller holds the workspace edit lock. Keep the per-connection version,
     /// but refresh the file catalog before validating a shared mutation/run.
+    ///
+    /// The entry is read before anything else, so a `src/` bigger than a
+    /// snapshot never loses it. One that cannot be read at all (removed,
+    /// made binary or unreadable behind the server's back) keeps the last
+    /// text the store had: failing here failed every edit and run, the
+    /// edit to the entry that would put it back included.
     pub async fn refresh_files(&self) -> Result<Snapshot, String> {
         if self.workspace_id.is_none() { return Ok(self.current().await); }
         let mut snapshot = self.snapshot.lock().await;
-        let files = crate::domain::workspace::read_sources(&self.root, &self.source_root).await
-            .into_iter().map(|(path, source)| self.project_file(&path, source)).collect();
+        let mut files: Vec<ProjectFile> =
+            crate::domain::workspace::read_sources(&self.root, &self.source_root, &self.entry_path)
+                .await
+                .files
+                .into_iter()
+                .map(|(path, source)| self.project_file(&path, source))
+                .collect();
+        if !files.iter().any(|file| file.path == self.entry_path) {
+            if let Some(entry) = snapshot.files.iter().find(|file| file.path == self.entry_path) {
+                if files.len() >= MAX_PROJECT_FILES {
+                    files.pop();
+                }
+                files.push(entry.clone());
+            }
+        }
         let version = snapshot.version;
         self.commit(&mut snapshot, version, files)
     }
@@ -811,10 +830,29 @@ impl SessionManager {
         // example; minimal starts with just the chosen language's entry.
         // Language templates outside src/ are staged either way, so files
         // of any supported language can be created and run later.
-        let existing = match &workspace_meta {
-            Some(_) => crate::domain::workspace::read_sources(&root, &source_root).await,
-            None => Vec::new(),
+        let entry = packs::pack(language).entry_file;
+        let (existing, omitted_notice) = match &workspace_meta {
+            Some(_) => {
+                let read = crate::domain::workspace::read_sources(&root, &source_root, entry).await;
+                let notice = read.notice();
+                (read.files, notice)
+            }
+            None => (Vec::new(), None),
         };
+        // An entry that is there but could not be read (its permissions, or
+        // not UTF-8) is the user's file: the scaffold below would be renamed
+        // over it, whether the rest of src/ read as empty or not.
+        if workspace_meta.is_some()
+            && !existing.iter().any(|(path, _)| path == entry)
+            && std::fs::symlink_metadata(source_root.join(entry)).is_ok()
+        {
+            return Err(format!("{entry} exists but cannot be read"));
+        }
+        // Said once, where the status bar keeps it: the editor shows a
+        // part of src/, and edits and runs carry on.
+        if let Some(notice) = omitted_notice {
+            degraded.insert("workspace".to_string(), json!(notice));
+        }
         let mut sources: Vec<(String, String)> = Vec::new();
         let minimal = scaffold == crate::protocol::WorkspaceScaffold::Minimal;
         for pack in &included {
@@ -841,14 +879,9 @@ impl SessionManager {
             // so a workspace whose entry vanished from disk (an external
             // sync, a stray rm) would open fine and then reject every edit
             // for good. Restore the scaffold entry instead.
-            let entry = packs::pack(language).entry_file;
+            // (Only an entry that is really gone: one there but unreadable
+            // was refused above.)
             if !sources.iter().any(|(path, _)| path == entry) {
-                // Only an entry that is really gone: one that is there but
-                // could not be read (its permissions) is the user's file,
-                // and the scaffold would be renamed over it.
-                if std::fs::symlink_metadata(source_root.join(entry)).is_ok() {
-                    return Err(format!("{entry} exists but cannot be read"));
-                }
                 let source = packs::pack(language).default_source.to_string();
                 beneath::write(&root, &source_root.join(entry), &source, None)
                     .await
@@ -856,6 +889,11 @@ impl SessionManager {
                 sources.push((entry.to_string(), source));
             }
         } else {
+            // A workspace whose src/ read as empty may still hold files that
+            // are not sources (binary, unreadable): never written over.
+            if workspace_meta.is_some() {
+                sources.retain(|(path, _)| std::fs::symlink_metadata(source_root.join(path)).is_err());
+            }
             for (entry, source) in &sources {
                 beneath::write(&root, &source_root.join(entry), source, None)
                     .await
@@ -1242,6 +1280,52 @@ mod sweep_tests {
         let keep: std::collections::HashSet<String> = ["live".to_string()].into_iter().collect();
         assert_eq!(sweep_stale(&root, 100, &keep).await, 0);
         assert!(root.join("live").exists());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod big_workspace_tests {
+    use super::*;
+
+    /// A workspace-backed session over `root`, its store holding `files`.
+    pub(crate) fn workspace_session(root: &Path, files: &[(&str, &str)]) -> Session {
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.to_path_buf());
+        let mut session = Arc::try_unwrap(session).ok().expect("sole owner");
+        session.workspace_id = Some("0123456789abcdef0123456789abcdef".into());
+        let files: Vec<ProjectFile> = files.iter().map(|(path, source)| session.project_file(path, (*source).to_string())).collect();
+        session.snapshot.get_mut().files = files;
+        session
+    }
+
+    #[tokio::test]
+    async fn a_src_past_the_file_cap_still_edits_and_runs() {
+        let root = std::env::temp_dir().join(format!("atomis-big-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(&src).await.unwrap();
+        for extra in 0..1000 {
+            tokio::fs::write(src.join(format!("a{extra:03}.zig")), b"x").await.unwrap();
+        }
+        tokio::fs::write(src.join("main.zig"), b"pub fn main() void {}").await.unwrap();
+        let session = workspace_session(&root, &[("main.zig", "pub fn main() void {}")]);
+
+        // Pre-fix: "Project entry point main.zig is missing", before every
+        // edit, run and file operation.
+        let snapshot = session.refresh_files().await.expect("refresh");
+        assert_eq!(snapshot.files.len(), MAX_PROJECT_FILES);
+        assert_eq!(snapshot.source, "pub fn main() void {}");
+        let version = snapshot.version + 1;
+        session.delete_file(version, "a000.zig").await.expect("delete");
+        assert!(!src.join("a000.zig").exists());
+
+        // An entry gone from disk keeps the store's text instead of failing
+        // every commit; the next save of it writes it back.
+        tokio::fs::remove_file(src.join("main.zig")).await.unwrap();
+        let snapshot = session.refresh_files().await.expect("refresh without the entry");
+        assert!(snapshot.files.iter().any(|file| file.path == "main.zig"));
+        assert!(snapshot.files.len() <= MAX_PROJECT_FILES);
+        session.update(version + 1, "main.zig", "pub fn main() void {}\n").await.expect("save");
+        assert!(src.join("main.zig").exists());
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }
