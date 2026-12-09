@@ -29,6 +29,12 @@ const MAX_SERVER_MESSAGE: usize = 64 * 1024 * 1024;
 /// waits: a server that stops reading slows its own socket and nothing else.
 const STDIN_QUEUE: usize = 16;
 
+/// Bytes a language server's stdin may hold, queued frames and the one being
+/// written together: room for one frame at the editor's bound with as much
+/// again to spare. Counted by frames alone, a server that stopped reading
+/// held sixteen of the largest — 128 MiB — for each language of each session.
+const STDIN_BUDGET: usize = 2 * MAX_LSP_MESSAGE;
+
 /// How long a stop waits on a language server or an editor socket that has
 /// stopped reading — the polite `shutdown`/`exit`, the idle close frame —
 /// before it goes ahead without them.
@@ -321,7 +327,7 @@ struct ProxyState {
     /// Frames for the language server's stdin, written by a task of their
     /// own: a server that stops reading blocks that task, never a holder
     /// of this state — the metrics, the reaper and `close()` all need it.
-    stdin: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    stdin: Option<StdinQueue>,
     socket: Option<Arc<Mutex<WsSink>>>,
     restarts: u32,
     closing: bool,
@@ -882,7 +888,7 @@ impl LspProxy {
             state.stdin.clone()
         };
         match stdin {
-            Some(stdin) => stdin.send(LspFramer::frame(message)).await.is_ok(),
+            Some(stdin) => stdin.send(LspFramer::frame(message)).await,
             None => false,
         }
     }
@@ -989,9 +995,10 @@ impl LspProxy {
                     "method": "shutdown",
                     "params": null,
                 });
-                stdin.send(LspFramer::frame(&shutdown)).await?;
-                let exit = serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
-                stdin.send(LspFramer::frame(&exit)).await
+                if stdin.send(LspFramer::frame(&shutdown)).await {
+                    let exit = serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
+                    stdin.send(LspFramer::frame(&exit)).await;
+                }
             })
             .await;
         }
@@ -1017,18 +1024,74 @@ impl LspProxy {
     }
 }
 
+/// A frame on its way to a language server's stdin, with its share of the
+/// byte budget: given back once the frame is written, or dropped unwritten.
+type QueuedFrame = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
+
+/// The way into a language server's stdin, bounded by frames and by bytes
+/// ([`STDIN_QUEUE`], [`STDIN_BUDGET`]).
+#[derive(Clone)]
+struct StdinQueue {
+    frames: tokio::sync::mpsc::Sender<QueuedFrame>,
+    bytes: Arc<tokio::sync::Semaphore>,
+    budget: usize,
+}
+
+/// A frame's place in a [`StdinQueue`], held before it is sent: dropped
+/// unsent — its sender cancelled — it gives the place back and sends nothing.
+struct StdinPermit<'a> {
+    slot: tokio::sync::mpsc::Permit<'a, QueuedFrame>,
+    bytes: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl StdinQueue {
+    fn new(slots: usize, budget: usize) -> (Self, tokio::sync::mpsc::Receiver<QueuedFrame>) {
+        let (frames, receiver) = tokio::sync::mpsc::channel(slots);
+        let bytes = Arc::new(tokio::sync::Semaphore::new(budget));
+        (StdinQueue { frames, bytes, budget }, receiver)
+    }
+
+    /// Waits for room for a frame of `len` bytes. One larger than the whole
+    /// budget waits for all of it, and goes alone. None once the server's
+    /// writer has gone.
+    async fn reserve(&self, len: usize) -> Option<StdinPermit<'_>> {
+        let share = u32::try_from(len.min(self.budget)).unwrap_or(u32::MAX);
+        let bytes = Arc::clone(&self.bytes).acquire_many_owned(share).await.ok()?;
+        let slot = self.frames.reserve().await.ok()?;
+        Some(StdinPermit { slot, bytes })
+    }
+
+    /// Whether the frame was queued.
+    async fn send(&self, frame: Vec<u8>) -> bool {
+        match self.reserve(frame.len()).await {
+            Some(permit) => {
+                permit.send(frame);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl StdinPermit<'_> {
+    fn send(self, frame: Vec<u8>) {
+        self.slot.send((frame, self.bytes));
+    }
+}
+
 /// Writes queued frames into a language server's stdin until the server
 /// goes or every sender is dropped.
-fn spawn_stdin_writer(mut stdin: tokio::process::ChildStdin) -> tokio::sync::mpsc::Sender<Vec<u8>> {
-    let (sender, mut frames) = tokio::sync::mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+fn spawn_stdin_writer(mut stdin: tokio::process::ChildStdin) -> StdinQueue {
+    let (queue, mut frames) = StdinQueue::new(STDIN_QUEUE, STDIN_BUDGET);
     tokio::spawn(async move {
-        while let Some(frame) = frames.recv().await {
+        // The frame's bytes count until it is written.
+        while let Some((frame, _bytes)) = frames.recv().await {
             if stdin.write_all(&frame).await.is_err() {
                 break;
             }
         }
     });
-    sender
+    queue
 }
 
 #[cfg(test)]
@@ -1333,10 +1396,10 @@ mod proxy_tests {
 
     /// A server that has stopped reading: its stdin queue holds one frame
     /// and is full. The receiver drains it, when the test wants.
-    async fn stalled_stdin(proxy: &LspProxy) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
-        let (sender, frames) = tokio::sync::mpsc::channel(1);
-        sender.try_send(Vec::new()).expect("room for one");
-        proxy.state.lock().await.stdin = Some(sender);
+    async fn stalled_stdin(proxy: &LspProxy) -> tokio::sync::mpsc::Receiver<QueuedFrame> {
+        let (queue, frames) = StdinQueue::new(1, STDIN_BUDGET);
+        assert!(queue.send(Vec::new()).await, "room for one");
+        proxy.state.lock().await.stdin = Some(queue);
         frames
     }
 
@@ -1480,6 +1543,41 @@ mod proxy_tests {
         proxy.kill_server(first + 1).await;
         until("the second server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         proxy.close().await;
+    }
+
+    /// The queue for a server's stdin was bounded by frames alone: one that
+    /// stopped reading held sixteen frames of up to 8 MiB each.
+    #[tokio::test]
+    async fn a_server_that_stops_reading_holds_a_bounded_number_of_bytes() {
+        use futures_util::FutureExt;
+        let proxy = proxy();
+        // Never reads its stdin.
+        proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+        let change = serde_json::json!({ "method": "didChange", "text": "x".repeat(4 << 20) });
+        let frame = LspFramer::frame(&change).len();
+        // Each send either queues at once or waits for room, and a send that
+        // waits is a socket that has stopped being read.
+        let mut queued = 0;
+        while queued < 32 && tokio::task::unconstrained(proxy.to_server(&change)).now_or_never().is_some() {
+            queued += 1;
+        }
+        assert!(queued > 0, "nothing was queued");
+        assert!(
+            queued * frame <= 2 * MAX_LSP_MESSAGE,
+            "{queued} frames of {frame} bytes queued for a server that reads nothing"
+        );
+        proxy.close().await;
+        // The bound leaves room for a frame at the editor's own bound, even
+        // behind another.
+        let fresh = self::proxy();
+        fresh.adopt(fake_server("exec sleep 30"), "sleep").await;
+        fresh.to_server(&serde_json::json!({ "method": "didOpen" })).await;
+        let largest = serde_json::json!({ "text": "x".repeat(MAX_LSP_MESSAGE - 16) });
+        assert!(
+            tokio::task::unconstrained(fresh.to_server(&largest)).now_or_never().is_some(),
+            "a frame at the editor's bound must still pass"
+        );
+        fresh.close().await;
     }
 
     /// The stop signals went to the stored pid, which the exit watcher
