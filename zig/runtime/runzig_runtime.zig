@@ -26,6 +26,62 @@ const MAX_EVENT = 64 * 1024;
 var lock: std.atomic.Mutex = .unlocked;
 var sequence: std.atomic.Value(u64) = .init(0);
 
+// A probe in a hot loop must not send every hit: that was a record (a
+// write, server work) per iteration, and the server cut the run off. Each
+// probe sends its first hits as they happen; past those it keeps only its
+// latest record (formatted, so bounded), sends it again whenever its hit
+// count reaches a power of two, and once more when main returns (the
+// instrumenter defers `flush` there), so the editor ends on the last value
+// with the true hit count. A count, not a clock: reading one takes an `Io`
+// in Zig 0.16. MAX_RECORDS bounds what a run sends while it runs (a
+// program with very many probes); the final flush is one per probe.
+// `std.process.exit`, a crash or a signal lose what is still waiting.
+const MAX_HITS_PER_PROBE = 100;
+const MAX_RECORDS = 10_000;
+/// Room for a waiting record; one that does not fit is not kept.
+const MAX_PENDING_EVENT = 16 * 1024;
+var records: std.atomic.Value(u32) = .init(0);
+
+/// One probe's state. Its record, once past the first hits, waits here.
+const Probe = struct {
+    hits: std.atomic.Value(u32) = .init(0),
+    /// Held by a hit while it writes the snapshot below. Never waited on:
+    /// a hit from another thread that finds it taken leaves the snapshot to
+    /// the hit writing it.
+    busy: std.atomic.Value(bool) = .init(false),
+    /// A seqlock: odd while a hit writes the snapshot, even when it is
+    /// whole. A sender copies the snapshot out and checks this did not
+    /// move, so sending holds nothing a hit needs.
+    version: std.atomic.Value(u32) = .init(0),
+    /// The hit the snapshot is of (0: none yet) and the highest hit sent:
+    /// a record and its count are one snapshot, and an older one is never
+    /// sent after a newer one.
+    snapshot: std.atomic.Value(u32) = .init(0),
+    sent: std.atomic.Value(u32) = .init(0),
+    listed: std.atomic.Value(bool) = .init(false),
+    next: ?*Probe = null,
+    /// 0 when the record did not fit.
+    len: std.atomic.Value(usize) = .init(0),
+    event: [MAX_PENDING_EVENT]u8 = @splat(0),
+};
+
+/// Every probe that has had a record waiting, for `flush`.
+var waiting_probes: std.atomic.Value(?*Probe) = .init(null);
+
+/// One state per probe id, which is comptime: no lookup at run time. The
+/// struct captures the id, so each id is its own type with its own state.
+fn ProbeState(comptime probe_id: []const u8) type {
+    return struct {
+        const id = probe_id;
+        var state: Probe = .{};
+    };
+}
+
+/// Whether one more record fits the run's budget.
+fn spend() bool {
+    return records.load(.monotonic) < MAX_RECORDS and records.fetchAdd(1, .monotonic) < MAX_RECORDS;
+}
+
 extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
 
 /// One write(2). On Linux without libc, straight to the kernel: the
@@ -263,7 +319,9 @@ fn appendLayout(event_writer: *std.Io.Writer, value_ptr: anytype) !void {
     }
 }
 
-fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
+/// The record up to its hit count and sequence, which are added when it
+/// is sent.
+fn writeEvent(event_writer: *std.Io.Writer, comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) !void {
     var preview_buffer: [MAX_PREVIEW]u8 = undefined;
     var preview_writer: std.Io.Writer = .fixed(preview_buffer[0 .. MAX_PREVIEW - 8]);
     var truncated = false;
@@ -272,25 +330,107 @@ fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeM
     };
     const preview = preview_writer.buffered();
 
-    var event_buffer: [MAX_EVENT]u8 = undefined;
-    var event_writer: std.Io.Writer = .fixed(&event_buffer);
-    event_writer.writeAll("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":") catch return;
-    appendJsonString(&event_writer, probe_id) catch return;
-    event_writer.writeAll(",\"name\":") catch return;
-    appendJsonString(&event_writer, meta.name) catch return;
-    event_writer.print(",\"line\":{d},\"column\":{d},\"typeName\":", .{ meta.line, meta.column }) catch return;
-    appendJsonString(&event_writer, @typeName(@TypeOf(value_ptr.*))) catch return;
-    event_writer.writeAll(",\"preview\":") catch return;
-    appendJsonString(&event_writer, preview) catch return;
-    appendLayout(&event_writer, value_ptr) catch return;
-    event_writer.print(",\"truncated\":{s},\"sequence\":{d}}}\n", .{
-        if (truncated) "true" else "false",
-        sequence.fetchAdd(1, .monotonic) + 1,
-    }) catch return;
+    try event_writer.writeAll("{\"protocolVersion\":1,\"kind\":\"probe_value\",\"probeId\":");
+    try appendJsonString(event_writer, probe_id);
+    try event_writer.writeAll(",\"name\":");
+    try appendJsonString(event_writer, meta.name);
+    try event_writer.print(",\"line\":{d},\"column\":{d},\"typeName\":", .{ meta.line, meta.column });
+    try appendJsonString(event_writer, @typeName(@TypeOf(value_ptr.*)));
+    try event_writer.writeAll(",\"preview\":");
+    try appendJsonString(event_writer, preview);
+    try appendLayout(event_writer, value_ptr);
+    try event_writer.print(",\"truncated\":{s}", .{if (truncated) "true" else "false"});
+}
 
+fn send(event: []const u8, hits: u32) void {
+    var tail_buffer: [64]u8 = undefined;
+    var tail: std.Io.Writer = .fixed(&tail_buffer);
     while (!lock.tryLock()) std.atomic.spinLoopHint();
     defer lock.unlock();
-    writeAllFd3(event_writer.buffered());
+    // Numbered under the write lock, so records leave in sequence order.
+    tail.print(",\"hits\":{d},\"sequence\":{d}}}\n", .{ hits, sequence.fetchAdd(1, .monotonic) + 1 }) catch return;
+    writeAllFd3(event);
+    writeAllFd3(tail.buffered());
+}
+
+/// Whether `hit` is newer than any sent: it then counts as sent.
+fn claim(probe_state: *Probe, hit: u32) bool {
+    var sent = probe_state.sent.load(.monotonic);
+    while (sent < hit) {
+        sent = probe_state.sent.cmpxchgWeak(sent, hit, .monotonic, .monotonic) orelse return true;
+    }
+    return false;
+}
+
+/// Sends the probe's snapshot if no newer hit was sent. Copied out first,
+/// so the write happens with nothing held; a copy a hit wrote over
+/// meanwhile is taken again.
+fn sendSnapshot(probe_state: *Probe) void {
+    var copy: [MAX_PENDING_EVENT]u8 = undefined;
+    var attempt: u32 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        const version = probe_state.version.load(.acquire);
+        if (version & 1 != 0) continue;
+        const hit = probe_state.snapshot.load(.monotonic);
+        const len = probe_state.len.load(.monotonic);
+        @memcpy(copy[0..len], probe_state.event[0..len]);
+        // A read-modify-write that changes nothing: unlike a load, it keeps
+        // the copy above from moving after it (Zig 0.16 has no fences).
+        if (probe_state.version.fetchAdd(0, .acq_rel) != version) continue;
+        if (hit == 0 or !claim(probe_state, hit)) return;
+        if (len > 0) send(copy[0..len], hit);
+        return;
+    }
+}
+
+fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
+    const probe_state = &ProbeState(probe_id).state;
+    const hits = probe_state.hits.fetchAdd(1, .monotonic) + 1;
+    if (hits <= MAX_HITS_PER_PROBE and spend()) {
+        var event_buffer: [MAX_EVENT]u8 = undefined;
+        var event_writer: std.Io.Writer = .fixed(&event_buffer);
+        writeEvent(&event_writer, probe_id, value_ptr, meta) catch return;
+        send(event_writer.buffered(), hits);
+        return;
+    }
+    if (probe_state.busy.swap(true, .acquire)) return;
+    if (hits > probe_state.snapshot.load(.monotonic) and hits > probe_state.sent.load(.monotonic)) {
+        const version = probe_state.version.fetchAdd(1, .acq_rel);
+        var event_writer: std.Io.Writer = .fixed(&probe_state.event);
+        const fits = if (writeEvent(&event_writer, probe_id, value_ptr, meta)) true else |_| false;
+        probe_state.len.store(if (fits) event_writer.buffered().len else 0, .monotonic);
+        probe_state.snapshot.store(hits, .monotonic);
+        probe_state.version.store(version + 2, .release);
+    }
+    probe_state.busy.store(false, .release);
+    if (!probe_state.listed.swap(true, .acq_rel)) {
+        var head = waiting_probes.load(.acquire);
+        while (true) {
+            probe_state.next = head;
+            head = waiting_probes.cmpxchgWeak(head, probe_state, .acq_rel, .acquire) orelse break;
+        }
+    }
+    if (hits & (hits - 1) == 0 and spend()) sendSnapshot(probe_state);
+}
+
+/// Sends what the probes still hold. Deferred at the top of `main` by the
+/// instrumenter. A hit while it sends (another thread still running) is
+/// sent by a further pass; a few at most, so it always ends.
+pub fn flush() void {
+    // A program may run main at comptime (`comptime { main(); }`): there
+    // is nothing to send, and the state below exists only at run time.
+    if (@inComptime()) return;
+    var pass: u32 = 0;
+    while (pass < 3) : (pass += 1) {
+        var sent_any = false;
+        var next = waiting_probes.load(.acquire);
+        while (next) |probe_state| : (next = probe_state.next) {
+            if (probe_state.snapshot.load(.monotonic) <= probe_state.sent.load(.monotonic)) continue;
+            sendSnapshot(probe_state);
+            sent_any = true;
+        }
+        if (!sent_any) return;
+    }
 }
 
 test "preview scalar and JSON escaping" {
@@ -414,4 +554,28 @@ test "comptime integers past 128 bits compile and observe nothing" {
     var emit_marker = false;
     _ = &emit_marker;
     if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "big" }, big);
+}
+
+test "past its first hundred hits a probe keeps its latest record for the flush" {
+    for (0..300) |n| emit("probe-a", &@as(u32, @intCast(n)), .{ .line = 1, .column = 1, .name = "a" });
+    const state = &ProbeState("probe-a").state;
+    try std.testing.expectEqual(@as(u32, 300), state.hits.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 300), state.snapshot.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, state.event[0..state.len.load(.monotonic)], "\"preview\":\"299\"") != null);
+    // Another id has a state of its own.
+    emit("probe-b", &@as(u32, 7), .{ .line = 1, .column = 1, .name = "b" });
+    try std.testing.expectEqual(@as(u32, 1), ProbeState("probe-b").state.hits.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), ProbeState("probe-b").state.snapshot.load(.monotonic));
+    flush();
+    try std.testing.expectEqual(@as(u32, 300), state.sent.load(.monotonic));
+    // A hundred and one more ids of a hundred hits each overrun the run:
+    // their last hits wait for the flush instead.
+    @setEvalBranchQuota(100_000);
+    inline for (0..101) |n| {
+        for (0..MAX_HITS_PER_PROBE) |hit| {
+            emit(std.fmt.comptimePrint("budget-{d}", .{n}), &@as(usize, hit), .{ .line = 1, .column = 1, .name = "v" });
+        }
+    }
+    try std.testing.expect(records.load(.monotonic) >= MAX_RECORDS);
+    try std.testing.expect(ProbeState("budget-100").state.snapshot.load(.monotonic) > ProbeState("budget-100").state.sent.load(.monotonic));
 }

@@ -21,6 +21,18 @@ test("a queued older peer edit cannot roll back a newer catalog revision", () =>
   expect(setProjectFiles).toHaveBeenCalledWith(files);
 });
 
+test("the inline-values truncation notice is cleared when the next run starts", () => {
+  const options={versionRef:{current:1},filesRef:{current:[]},setProjectFiles:vi.fn(),
+    monacoRef:{current:undefined},entryRef:{current:"main.py"},pinnedLogLocationRef:{current:undefined},
+    logSourceDecorationsRef:{current:undefined},setStatus:vi.fn()};
+  const {result}=renderHook(()=>useRuntimeEvents(options));
+  const notice={message:"Inline values truncated",severity:"information" as const,line:1,column:1,source:"probes"};
+  act(()=>result.current.handleRuntimeEvent({type:"diagnostics",documentVersion:1,owner:"probes",diagnostics:[notice]}));
+  expect(result.current.diagnostics.probes).toEqual([notice]);
+  act(()=>result.current.handleRuntimeEvent({type:"run.state",documentVersion:1,runId:"r",state:"instrumenting"}));
+  expect(result.current.diagnostics.probes).toEqual([]);
+});
+
 function mountRuntime() {
   let renders=0;
   const options={versionRef:{current:1},filesRef:{current:[]},setProjectFiles:vi.fn(),
@@ -97,4 +109,15 @@ test("a refused file operation's catalog applies whatever version the editor is 
   act(()=>result.current.handleRuntimeEvent({type:"document.refused",documentVersion:4}));
   expect(setProjectFiles).toHaveBeenCalledTimes(1);
   expect(setProjectFiles).toHaveBeenCalledWith(files);
+});
+
+test("the inline-values truncation notice comes after the output that preceded it", () => {
+  stubFrames();
+  const {result}=mountRuntime();
+  act(()=>result.current.handleRuntimeEvent(outputEvent("before the cap\n")));
+  const notice={message:"Inline values truncated",severity:"information" as const,line:1,column:1,source:"probes"};
+  act(()=>result.current.handleRuntimeEvent({type:"diagnostics",documentVersion:1,owner:"probes",diagnostics:[notice]}));
+  // No frame has run: the notice took the queued line with it.
+  expect(result.current.output.map((entry)=>entry.chunk)).toEqual(["before the cap\n"]);
+  expect(result.current.diagnostics.probes).toEqual([notice]);
 });

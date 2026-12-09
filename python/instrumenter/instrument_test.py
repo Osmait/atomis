@@ -387,5 +387,187 @@ class InstrumentTests(unittest.TestCase):
             self.assertIn("error", answers[1])
 
 
+def _run_instrumented(source):
+    """Instruments `source` and runs it the way the server does: the real
+    runtime on PYTHONPATH and fd 3 open for probe records. Returns stdout
+    and the probe records."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    with tempfile.TemporaryDirectory() as directory:
+        result = instrument(source, "file:///main.py", True, [], 0)
+        main = os.path.join(directory, "main.py")
+        with open(main, "w", encoding="utf-8") as handle:
+            handle.write(result["generated"])
+        shutil.copy(
+            os.path.join(here, "..", "runtime", "sitecustomize.py"), directory
+        )
+        read_end, write_end = os.pipe()
+        with os.fdopen(read_end, "rb") as probes:
+            process = subprocess.Popen(
+                [sys.executable, main],
+                cwd=directory,
+                env={**os.environ, "PYTHONPATH": directory},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                # The pipe ends are close-on-exec; only the inheritable
+                # copy made on fd 3 survives into the program.
+                close_fds=False,
+                preexec_fn=lambda: os.dup2(write_end, 3),
+            )
+            os.close(write_end)
+            records = probes.read()
+        stdout, stderr = process.communicate()
+        if process.returncode != 0:
+            raise AssertionError(stderr.decode())
+    return stdout.decode(), [json.loads(line) for line in records.splitlines()]
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_a_probe_heavy_loop_finishes_and_ends_on_its_last_value(self):
+        stdout, records = _run_instrumented(
+            "def f(n): y=n*2; return y\n"
+            "for i in range(20000): x = f(i)\n"
+            "print(x)\n"
+        )
+        # The program's own output is untouched (the marker is the log's).
+        self.assertTrue(stdout.startswith("39998\n"), stdout)
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        # The last iteration's value with every hit counted, from a few
+        # hundred records instead of 40,000.
+        self.assertEqual(last, {"y": ("39998", 20000), "x": ("39998", 20000)})
+        self.assertLess(len(records), 300)
+        self.assertEqual([r["sequence"] for r in records], list(range(len(records))))
+        first = [r["hits"] for r in records if r["name"] == "x"][:100]
+        self.assertEqual(first, list(range(1, 101)))
+
+    def test_a_loop_past_the_first_hits_shows_its_last_iteration(self):
+        _, records = _run_instrumented(
+            "total = 0\n"
+            "for i in range(500): total += i; seen = total\n"
+            "for i in range(300): label = 'item %d' % i\n"
+        )
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        self.assertEqual(last["seen"], ("124750", 500))
+        self.assertEqual(last["label"], ("'item 299'", 300))
+
+    def test_a_slow_loop_keeps_sending_its_latest_value(self):
+        _, records = _run_instrumented(
+            "import time\n"
+            "for i in range(250):\n"
+            "    tick = i\n"
+            "    time.sleep(0.002)\n"
+        )
+        ticks = [r for r in records if r["name"] == "tick"]
+        # The first hundred, then the latest every 100 ms, then the last.
+        self.assertGreater(len(ticks), 102)
+        self.assertEqual((ticks[-1]["preview"], ticks[-1]["hits"]), ("249", 250))
+
+    def test_a_held_value_is_freed_when_the_program_frees_it(self):
+        stdout, _ = _run_instrumented(
+            "class R:\n"
+            "    def __del__(self): print('freed')\n"
+            "for i in range(150):\n"
+            "    r = R()\n"
+            "del r\n"
+            "print('after')\n"
+        )
+        import re
+
+        printed = re.sub("\x1e[^\x1f]*\x1f", "", stdout)
+        # Holding the last `r` for later would print its "freed" late.
+        self.assertEqual(printed.split(), ["freed"] * 150 + ["after"])
+
+    def test_a_class_whose_metaclass_is_unhashable_runs_on(self):
+        stdout, records = _run_instrumented(
+            "class Meta(type):\n"
+            "    __hash__ = None\n"
+            "class T(metaclass=Meta):\n"
+            "    pass\n"
+            "for i in range(150):\n"
+            "    t = T()\n"
+            "print('done')\n"
+        )
+        # Hit 101 asked whether T was one of the kept types by hashing it.
+        self.assertIn("done", stdout)
+        self.assertEqual(records[-1]["name"], "t")
+        self.assertEqual(records[-1]["hits"], 150)
+
+    def test_a_slow_repr_cannot_replace_a_newer_value(self):
+        _, records = _run_instrumented(
+            "import threading\n"
+            "started, newer = threading.Event(), threading.Event()\n"
+            "class Slow:\n"
+            "    def __init__(self, n, wait):\n"
+            "        self.n, self.wait = n, wait\n"
+            "    def __repr__(self):\n"
+            "        if self.wait:\n"
+            "            started.set()\n"
+            "            newer.wait()\n"
+            "        return 'Slow(%d)' % self.n\n"
+            "def probe(s):\n"
+            "    v = s\n"
+            "for i in range(100):\n"
+            "    probe(Slow(i, False))\n"
+            "# Hit 101 here, so the periodic send is not due again for 100 ms.\n"
+            "probe(Slow(100, False))\n"
+            "late = threading.Thread(target=probe, args=(Slow(-1, True),))\n"
+            "late.start()\n"
+            "started.wait()\n"
+            "probe(Slow(103, False))\n"
+            "newer.set()\n"
+            "late.join()\n"
+        )
+        last = [r for r in records if r["name"] == "v"][-1]
+        # Hit 102 finished formatting after hit 103 was kept.
+        self.assertEqual((last["preview"], last["hits"]), ("Slow(103)", 103))
+
+    def test_the_run_wide_budget_stops_every_probe(self):
+        _, records = _run_instrumented(
+            "".join(f"def f{n}(i): v{n} = i; return v{n}\n" for n in range(150))
+            + "fs = [" + ", ".join(f"f{n}" for n in range(150)) + "]\n"
+            + "for i in range(100):\n    for f in fs: f(i)\n"
+        )
+        # 10,000 while the program ran, then each probe's waiting value.
+        self.assertGreater(len(records), 10_000)
+        self.assertLessEqual(len(records), 10_000 + 151)
+        last = {r["name"]: (r["preview"], r["hits"]) for r in records}
+        self.assertEqual({value for name, value in last.items() if name != "fs"}, {("99", 100)})
+
+    def test_bytes_previews_slice_before_repr(self):
+        stdout, records = _run_instrumented(
+            "import time\n"
+            "data = bytes(50_000_000)\n"
+            "buffer = bytearray(data)\n"
+            "start = time.perf_counter()\n"
+            "for _ in range(10): copy = data\n"
+            "for _ in range(10): other = buffer\n"
+            "print(time.perf_counter() - start)\n"
+        )
+        # Twenty full reprs of 50 MB took over a second; sliced first, the
+        # probes cost microseconds.
+        self.assertLess(float(stdout.split()[0]), 0.4)
+        previews = {r["name"]: r["preview"] for r in records}
+        self.assertTrue(previews["copy"].startswith("b'\\x00"), previews["copy"])
+        self.assertTrue(previews["other"].startswith("bytearray(b'\\x00"))
+        self.assertLessEqual(len(previews["data"]), 513)
+
+    def test_a_user_class_named_bytes_is_not_sliced(self):
+        stdout, records = _run_instrumented(
+            "class bytes:\n"
+            "    def __getitem__(self, index): raise SystemExit('sliced')\n"
+            "    def __repr__(self): return '<mine>'\n"
+            "mine = bytes()\n"
+            "print('ok')\n"
+        )
+        self.assertTrue(stdout.startswith("ok"))
+        self.assertEqual([r["preview"] for r in records if r["name"] == "mine"], ["<mine>"])
+
+
 if __name__ == "__main__":
     unittest.main()

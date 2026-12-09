@@ -369,7 +369,8 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	// Already instrumented: only the generated forms count, the way the
 	// other instrumenters match them. Any mention used to do — a comment
 	// naming `__atomis_log` turned the whole file's instrumentation off.
-	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop("} {
+	// The flush is generated right after main's opening brace.
+	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();"} {
 		if strings.Contains(source, form) {
 			return Output{Generated: source, HasGenerated: true}
 		}
@@ -412,6 +413,14 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 			continue
 		}
 		c.walk(fn.Body)
+		if file.Name.Name == "main" && fn.Recv == nil && fn.Name.Name == "main" {
+			// Past its first hits a probe keeps only its latest value; this
+			// sends what is still waiting when main returns (or panics).
+			c.insertions = append(c.insertions, insertion{
+				offset: c.fset.Position(fn.Body.Lbrace).Offset + 1,
+				text:   " defer __atomis_flush();",
+			})
+		}
 	}
 	sort.Slice(c.insertions, func(a, b int) bool {
 		return c.insertions[a].offset > c.insertions[b].offset

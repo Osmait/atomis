@@ -53,6 +53,12 @@ function markerSeverity(
 	}[severity];
 }
 
+/**
+ * Diagnostic owners a run reports under, cleared when the next run starts.
+ * `probes` says the run's inline values were cut short.
+ */
+const RUN_OWNERS = ["compiler", "runtime", "atomis-instrumenter", "probes"] as const;
+
 interface RuntimeEventsOptions {
 	versionRef: React.RefObject<number>;
 	filesRef: ProjectFilesReader;
@@ -274,18 +280,12 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 					setOpenFolds(new Set());
 					setDiagnostics((previous) => ({
 						...previous,
-						compiler: [],
-						runtime: [],
-						"atomis-instrumenter": [],
+						...Object.fromEntries(RUN_OWNERS.map((owner) => [owner, []])),
 					}));
 					const monaco = monacoRef.current;
 					if (monaco)
 						for (const model of monaco.editor.getModels())
-							for (const owner of [
-								"compiler",
-								"runtime",
-								"atomis-instrumenter",
-							])
+							for (const owner of RUN_OWNERS)
 								monaco.editor.setModelMarkers(model, owner, []);
 				}
 			} else if (event.type === "probe.catalog") {

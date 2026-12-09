@@ -172,6 +172,27 @@ pub async fn run_language(
     Some((pack.execute)(session, snapshot, settings, cancel, events).await)
 }
 
+/// The notice a run gets, once, when its inline values were cut short:
+/// more probe records than a run keeps (by count or by bytes). The program
+/// itself ran on; this is not an error, and it is not the program's output.
+/// Its own owner, which the client clears when the next run starts.
+pub fn probes_truncated_notice() -> RunnerEvent {
+    RunnerEvent::Diagnostic {
+        owner: "probes".to_string(),
+        diagnostics: vec![AppDiagnostic {
+            message: "Inline values truncated: the program produced more probe values than a run keeps, so later values are not shown. The program itself ran on.".to_string(),
+            path: None,
+            severity: crate::protocol::Severity::Information,
+            line: 1,
+            column: 1,
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("probes".to_string()),
+        }],
+    }
+}
+
 /// Streaming probe forwarder shared by every runner: counts per probe id and
 /// resolves the file path from the catalog.
 pub struct ProbeForwarder {
@@ -193,7 +214,14 @@ impl ProbeForwarder {
     }
 
     pub fn forward(&mut self, raw: RawProbeEvent) {
-        let count = self.counts.get(&raw.probe_id).copied().unwrap_or(0) + 1;
+        // A runtime that throttles says how many hits the value stands for;
+        // one that does not sends every hit, and records are hits.
+        let count = match raw.hits {
+            Some(hits) => u32::try_from(hits).unwrap_or(u32::MAX),
+            // Saturating: a stream that mixes both kinds can start from
+            // `u32::MAX` (a clamped `hits`).
+            None => self.counts.get(&raw.probe_id).copied().unwrap_or(0).saturating_add(1),
+        };
         self.counts.insert(raw.probe_id.clone(), count);
         let path = self.paths.get(&raw.probe_id).cloned().flatten();
         let _ = self.events.send(RunnerEvent::Probe { raw, path, count });
@@ -203,6 +231,48 @@ impl ProbeForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw(hits: Option<u64>) -> RawProbeEvent {
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": 1, "kind": "probe_value", "probeId": "p", "name": "x",
+            "line": 1, "column": 1, "typeName": "int", "preview": "1",
+            "truncated": false, "sequence": 0, "hits": hits,
+        }))
+        .expect("raw probe")
+    }
+
+    #[test]
+    fn the_count_is_the_runtimes_hits_when_it_sends_them() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut forwarder = ProbeForwarder::new(&[], events);
+        // An older runtime: one record per hit.
+        forwarder.forward(raw(None));
+        forwarder.forward(raw(None));
+        // A throttled one: the last value stands for 500 hits.
+        forwarder.forward(raw(Some(500)));
+        let counts: Vec<u32> = std::iter::from_fn(|| match received.try_recv() {
+            Ok(RunnerEvent::Probe { count, .. }) => Some(count),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(counts, [1, 2, 500]);
+    }
+
+    #[test]
+    fn a_count_at_its_limit_stays_there() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut forwarder = ProbeForwarder::new(&[], events);
+        // Clamped to u32::MAX, then a record without `hits`: it used to
+        // overflow (a panic in a debug build, 0 in release).
+        forwarder.forward(raw(Some(u64::MAX)));
+        forwarder.forward(raw(None));
+        let counts: Vec<u32> = std::iter::from_fn(|| match received.try_recv() {
+            Ok(RunnerEvent::Probe { count, .. }) => Some(count),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(counts, [u32::MAX, u32::MAX]);
+    }
 
     /// Four resets at once, two hundred times: the delete-and-restore
     /// version lost the runtime within a few dozen rounds.

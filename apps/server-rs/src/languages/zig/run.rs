@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::languages::common::{compile_failure_reason, report_aborted_tests, truncate_chars};
 use crate::languages::markers::MarkerParser;
-use crate::languages::ndjson::{ProbeReader, RawTestEvent, RawTestStatus, TestReader};
+use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
 use crate::languages::packs;
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, ProbeDescriptor, RunResult, RunState, Severity,
@@ -389,6 +389,7 @@ async fn classic_compile(
                     }
                 })),
                 probe: None,
+                probe_capped: None,
                 quiet: None,
             },
         },
@@ -474,10 +475,10 @@ async fn run_executable(
     let lock = crate::languages::common::lock_parser;
     let run_events = events.clone();
     let execution = {
-        let forwarder = &mut forwarder;
-        let mut probe_reader = ProbeReader::new(Box::new(move |event| forwarder.forward(event)));
+        let probe_reader = crate::languages::common::probe_reader(&mut forwarder, &events);
         let parser = &stderr_parser;
-        let reader = &mut probe_reader;
+        let reader = &probe_reader;
+        let lock_reader = crate::languages::common::lock_reader;
         let stdin = session.stdin().await;
         let execution = supervisor::run_with_stdin(
             &executables.program.to_string_lossy(),
@@ -502,13 +503,15 @@ async fn run_executable(
                         }
                     })),
                     stderr: Some(Box::new(move |chunk: &str| lock(parser).push(chunk))),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader.push(chunk))),
+                    probe: Some(Box::new(move |chunk: &[u8]| lock_reader(reader).push(chunk))),
+                    probe_capped: Some(Box::new(move || lock_reader(reader).truncate())),
                     quiet: Some(Box::new(move || lock(parser).release())),
                 },
             },
             stdin,
         )
         .await;
+        let mut probe_reader = lock_reader(&probe_reader);
         probe_reader.end();
         (execution, probe_reader.error.clone())
     };
@@ -711,6 +714,7 @@ async fn run_tests(
                         }
                     }
                 })),
+                probe_capped: None,
                 quiet: None,
             },
         },
