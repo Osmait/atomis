@@ -948,13 +948,21 @@ async fn handle_message_inner(
         }
         RuntimeClientMessage::StdinWrite { data, eof, .. } => {
             use crate::exec::supervisor::LiveInput;
-            if !data.is_empty() {
-                scheduler.write_stdin(LiveInput::Data(data.into_bytes())).await?;
-            }
+            let written = if data.is_empty() {
+                Ok(())
+            } else {
+                scheduler.write_stdin(LiveInput::Data(data.into_bytes())).await
+            };
+            // The end of file goes through even when the text before it was
+            // refused (a full queue): the client has closed its input by
+            // then, and a program left waiting for an EOF nobody can send
+            // any more could only be stopped.
             if eof.unwrap_or(false) {
-                scheduler.write_stdin(LiveInput::Eof).await?;
+                let ended = scheduler.write_stdin(LiveInput::Eof).await;
+                written?;
+                return ended;
             }
-            Ok(())
+            written
         }
         RuntimeClientMessage::InputUpdate { text, .. } => {
             // New input is a new program run, like an edit: Auto Run picks
@@ -1493,6 +1501,35 @@ mod message_tests {
             !events.iter().any(|e| matches!(e, ServerEvent::DocumentChanged { .. } | ServerEvent::DocumentSaved { .. })),
             "{events:?}"
         );
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    /// Ctrl+D with a draft, at a program whose input queue is full: the
+    /// text was refused and the EOF after it never sent, while the client
+    /// had closed its input — leaving a program nobody could end.
+    #[tokio::test]
+    async fn an_eof_after_refused_text_still_ends_the_input() {
+        use crate::exec::supervisor::LiveInput;
+        let mut h = harness().await;
+        // A program that runs on and never reads.
+        let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(std::future::pending()) as RunnerFuture);
+        h.scheduler = RunScheduler::with_runner(Arc::clone(&h.session), h.outbox.clone(), runner);
+        h.scheduler.run_interactive(h.session.version().await, Some(Language::Zig)).await;
+        let mut queued = 0;
+        while h.scheduler.write_stdin(LiveInput::Data(b"x\n".to_vec())).await.is_ok() {
+            queued += 1;
+            assert!(queued < 10_000, "the input queue never filled");
+        }
+        let draft = RuntimeClientMessage::StdinWrite {
+            session_id: "test-session".into(),
+            data: "draft\n".into(),
+            eof: Some(true),
+        };
+        let refused = h.send(draft).await.unwrap_err();
+        assert!(refused.contains("buffer is full"), "{refused}");
+        let after = h.scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.unwrap_err();
+        assert_eq!(after, "No program is waiting for input", "the EOF was not sent");
+        h.scheduler.close().await;
         tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 

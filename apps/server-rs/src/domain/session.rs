@@ -332,10 +332,13 @@ impl Session {
         .await;
         // A staging tree that never became src/ is nobody's: gone with the
         // failure rather than left beside the workspace for good.
-        if swapped.is_err() {
+        if let Err(detail) = swapped {
             let _ = tokio::fs::remove_dir_all(&staging).await;
+            // The detail names the workspace root and the staging and
+            // backup folders: the log's to keep, not a client's to read.
+            tracing::error!(session = %self.id, error = %detail, "replacing the project files failed");
+            return Err("The project files could not be replaced on disk; the server log has the details".into());
         }
-        swapped?;
         let files = sources.iter().map(|file| self.project_file(&file.path, file.source.clone())).collect();
         self.commit(&mut snapshot, version, files)?;
         // The previous source tree remains recoverable on disk. In a scratch
@@ -1800,6 +1803,25 @@ mod store_error_tests {
             left.push(entry.file_name().to_string_lossy().into_owned());
         }
         assert!(left.iter().all(|name| !name.starts_with(".src-stage-")), "{left:?}");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A reset that fails on disk used to send the client the workspace
+    /// root and the staging and backup paths, verbatim.
+    #[tokio::test]
+    async fn a_failed_reset_names_no_server_path() {
+        let root = std::env::temp_dir().join(format!("atomis-store-redact-{}", random_hex(8)));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        // No src/ to move aside: the swap fails.
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let sources = [crate::protocol::SourceFile { path: "main.zig".into(), source: "x".into() }];
+        let error = session.replace_files(2, &sources).await.unwrap_err();
+        for leak in [root.display().to_string(), ".src-stage-".to_string(), ".src-backup-".to_string()] {
+            assert!(!error.contains(&leak), "{error:?} contains {leak:?}");
+        }
+        // The store's own refusals still say what was wrong.
+        let refused = session.replace_files(0, &sources).await.unwrap_err();
+        assert_eq!(refused, "Regressive reset version");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 
