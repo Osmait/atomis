@@ -46,6 +46,11 @@ pub struct ProcessResult {
     pub cancelled: bool,
     pub limit: Option<&'static str>,
     pub duration_ms: f64,
+    /// Set when the process never ran: the program is missing, the probe
+    /// pipe or the sandbox could not be set up. The same text is in
+    /// `stderr`; this is how a runner tells "the compiler is not there"
+    /// from "the compiler rejected the program".
+    pub start_error: Option<String>,
 }
 
 pub type TextSink<'a> = Box<dyn FnMut(&str) + Send + 'a>;
@@ -282,6 +287,15 @@ pub async fn run_with_stdin(
         .await
 }
 
+/// A process that never ran: no exit code, and the reason in both
+/// `start_error` and `stderr`.
+fn not_started(mut result: ProcessResult, error: String) -> ProcessResult {
+    result.exit_code = None;
+    result.stderr.clone_from(&error);
+    result.start_error = Some(error);
+    result
+}
+
 async fn run_inner(
     command: &str,
     args: &[String],
@@ -341,9 +355,7 @@ async fn run_inner(
                 && libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) == 0
         };
         if !ok {
-            result.stderr = "failed to create probe pipe".into();
-            result.exit_code = None;
-            return result;
+            return not_started(result, "failed to create probe pipe".into());
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let write_raw = write_fd;
@@ -360,8 +372,7 @@ async fn run_inner(
         match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_read) {
             Ok(receiver) => probe_reader = Some(receiver),
             Err(error) => {
-                result.stderr = format!("probe pipe: {error}");
-                return result;
+                return not_started(result, format!("probe pipe: {error}"));
             }
         }
         probe_writer_keepalive = Some(owned_write);
@@ -378,9 +389,7 @@ async fn run_inner(
             },
             Ok(None) => {}
             Err(error) => {
-                result.stderr = format!("sandbox setup failed: {error}");
-                result.exit_code = None;
-                return result;
+                return not_started(result, format!("sandbox setup failed: {error}"));
             }
         }
     }
@@ -388,9 +397,8 @@ async fn run_inner(
     let mut child = match tracing::info_span!("fork+exec").in_scope(|| cmd.spawn()) {
         Ok(child) => child,
         Err(error) => {
-            result.stderr = error.to_string();
             result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-            return result;
+            return not_started(result, format!("could not start {command}: {error}"));
         }
     };
     // Close the parent's copy of the probe write end so EOF arrives.
@@ -685,6 +693,37 @@ mod tests {
             .stdout(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    #[tokio::test]
+    async fn a_missing_compiler_is_a_start_failure_not_a_compiler_error() {
+        // A toolchain that is not installed: the run never starts, and the
+        // reason a runner shows must say so instead of "compiler error".
+        let result = run("atomis-no-such-compiler", &[], options(5_000, 1024)).await;
+        assert_eq!(result.exit_code, None);
+        let error = result.start_error.as_deref().expect("start error");
+        assert!(error.starts_with("could not start atomis-no-such-compiler:"), "{error}");
+        let reason = crate::languages::common::compile_failure_reason(&result);
+        assert_eq!(reason, error);
+        assert_ne!(reason, "compiler error");
+        // A compiler that ran and refused the program still is one.
+        let refused = run("sh", &["-c".into(), "exit 1".into()], options(5_000, 1024)).await;
+        assert_eq!(refused.start_error, None);
+        assert_eq!(crate::languages::common::compile_failure_reason(&refused), "compiler error");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_cannot_start_is_reported_as_such() {
+        let execution = crate::languages::common::ExecuteOutcome {
+            result: run("atomis-no-such-program", &[], options(5_000, 1024)).await,
+            probe_error: None,
+        };
+        let mut metrics = crate::protocol::RunResult::default();
+        let outcome = crate::languages::common::classify_execution(&mut metrics, &execution, &CancellationToken::new())
+            .expect("a start failure ends the run");
+        assert_eq!(outcome.terminal_state, crate::languages::runtime::TerminalState::RuntimeError);
+        let reason = outcome.result.reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with("could not start atomis-no-such-program:"), "{reason}");
     }
 
     #[tokio::test]

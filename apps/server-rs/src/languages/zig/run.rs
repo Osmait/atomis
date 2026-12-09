@@ -527,6 +527,14 @@ async fn run_executable(
             terminal_state: TerminalState::Cancelled,
         };
     }
+    // As in `common::classify_execution`: a program that never started.
+    if let Some(error) = &execution.start_error {
+        metrics.reason = Some(error.clone());
+        return RunnerOutcome {
+            result: metrics,
+            terminal_state: TerminalState::RuntimeError,
+        };
+    }
     if execution.timed_out {
         metrics.reason = Some("execution timeout".to_string());
         return RunnerOutcome {
