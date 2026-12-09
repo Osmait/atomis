@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -76,11 +77,18 @@ constexpr std::chrono::nanoseconds flush_interval = std::chrono::milliseconds(10
 struct slot {
 	std::atomic<const char *> id{nullptr};
 	std::atomic<int> hits{0};
-	// Held by whoever writes or sends the waiting hit below. Never waited
-	// on: a thread (or a signal handler) that finds it taken leaves the
-	// value that is being stored.
+	// Held by a hit while it writes the snapshot below. Never waited on: a
+	// hit from another thread (or a signal handler) that finds it taken
+	// leaves the snapshot to the hit writing it.
 	std::atomic_flag busy;
-	std::atomic<bool> pending{false};
+	// A seqlock: odd while a hit writes the snapshot, even when it is
+	// whole. A sender copies the snapshot out and checks this did not
+	// move, so sending holds nothing a hit needs.
+	std::atomic<unsigned> version{0};
+	// The hit the snapshot is of (0: none yet) and the highest hit sent: a
+	// value and its count are one snapshot, and an older one is never sent
+	// after a newer one.
+	std::atomic<int> snapshot{0}, sent{0};
 	int line = 0, col = 0, size = 0, align = 0, bits = 0;
 	bool truncated = false;
 	const char *name = nullptr;
@@ -150,24 +158,55 @@ inline void send(const char *id, int line, int col, const char *name,
 	(void)written;
 }
 
-// Sends the slot's waiting hit; the caller holds `busy`.
-inline void send_pending(slot &site) {
-	site.pending.store(false, std::memory_order_relaxed);
-	send(site.id.load(std::memory_order_relaxed), site.line, site.col,
-	     site.name, site.type, std::string_view(site.preview, site.length),
-	     site.truncated, site.size, site.align, site.bits,
-	     site.hits.load(std::memory_order_relaxed));
+// Whether `hit` is newer than any sent: it then counts as sent.
+inline bool claim(slot &site, int hit) {
+	int sent = site.sent.load(std::memory_order_relaxed);
+	while (sent < hit)
+		if (site.sent.compare_exchange_weak(sent, hit, std::memory_order_relaxed)) return true;
+	return false;
+}
+
+// Sends the slot's snapshot if no newer hit was sent. Copied out first, so
+// the write happens with nothing held; a copy a hit wrote over meanwhile
+// is taken again.
+inline void send_snapshot(slot &site) {
+	for (int attempt = 0; attempt < 64; ++attempt) {
+		const unsigned version = site.version.load(std::memory_order_acquire);
+		if (version & 1) continue;
+		const int hit = site.snapshot.load(std::memory_order_relaxed);
+		const int line = site.line, col = site.col, size = site.size;
+		const int align = site.align, bits = site.bits;
+		const bool truncated = site.truncated;
+		const char *name = site.name;
+		const std::string_view type = site.type;
+		const std::size_t length = site.length;
+		char preview[sizeof site.preview];
+		std::memcpy(preview, site.preview, sizeof preview);
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (site.version.load(std::memory_order_relaxed) != version) continue;
+		if (hit > 0 && length <= sizeof preview && claim(site, hit))
+			send(site.id.load(std::memory_order_relaxed), line, col, name, type,
+			     std::string_view(preview, length), truncated, size, align, bits, hit);
+		return;
+	}
 }
 
 // Sends the latest value of every probe that has one waiting: within the
-// run's budget while the program runs, all of them at exit.
+// run's budget while the program runs, all of them at exit. A hit while it
+// sends (a signal handler, another thread) is sent by a further pass at
+// exit; a few at most, so it always ends.
 inline void flush(bool final) {
-	for (slot &site : slots) {
-		if (!site.pending.load(std::memory_order_acquire)) continue;
-		if (!final && !spend()) return;
-		if (site.busy.test_and_set(std::memory_order_acquire)) continue;
-		if (site.pending.load(std::memory_order_relaxed)) send_pending(site);
-		site.busy.clear(std::memory_order_release);
+	for (int pass = 0; pass < (final ? 3 : 1); ++pass) {
+		bool sent_any = false;
+		for (slot &site : slots) {
+			if (site.snapshot.load(std::memory_order_relaxed) <=
+			    site.sent.load(std::memory_order_relaxed))
+				continue;
+			if (!final && !spend()) return;
+			send_snapshot(site);
+			sent_any = true;
+		}
+		if (!sent_any) return;
 	}
 }
 
@@ -182,16 +221,23 @@ inline void emit(const char *id, int line, int col, const char *name,
 		return;
 	}
 	if (site == nullptr || site->busy.test_and_set(std::memory_order_acquire)) return;
-	site->line = line;
-	site->col = col;
-	site->name = name;
-	site->type = type;
-	site->size = size;
-	site->align = align;
-	site->bits = bits;
-	site->truncated = truncated;
-	site->length = preview.copy(site->preview, sizeof site->preview);
-	site->pending.store(true, std::memory_order_release);
+	if (hits > site->snapshot.load(std::memory_order_relaxed) &&
+	    hits > site->sent.load(std::memory_order_relaxed)) {
+		const unsigned version = site->version.load(std::memory_order_relaxed);
+		site->version.store(version + 1, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		site->line = line;
+		site->col = col;
+		site->name = name;
+		site->type = type;
+		site->size = size;
+		site->align = align;
+		site->bits = bits;
+		site->truncated = truncated;
+		site->length = preview.copy(site->preview, sizeof site->preview);
+		site->snapshot.store(hits, std::memory_order_relaxed);
+		site->version.store(version + 2, std::memory_order_release);
+	}
 	site->busy.clear(std::memory_order_release);
 	const long long now = std::chrono::steady_clock::now().time_since_epoch().count();
 	long long due = next_flush.load(std::memory_order_relaxed);

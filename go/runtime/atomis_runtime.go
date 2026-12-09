@@ -53,6 +53,9 @@ type __atomisProbeState struct {
 	hits    atomic.Int64
 	mu      sync.Mutex
 	pending *__atomisHit
+	// The highest hit sent from `pending`: a snapshot of an older hit
+	// that arrives late (its formatting was slower) is never sent after it.
+	sent int64
 }
 
 // One hit's value, formatted at the hit: formatting later would read a
@@ -60,6 +63,8 @@ type __atomisProbeState struct {
 // error, not a race. Only plain values of the predeclared types, which
 // nothing can change, are kept as they are and formatted when sent.
 type __atomisHit struct {
+	// Which hit this is: its value and its count are one snapshot.
+	number       int64
 	line, column int
 	name         string
 	kept         any
@@ -117,8 +122,9 @@ func __atomisFlush(final bool) {
 			return false
 		}
 		state.pending = nil
+		state.sent = hit.number
 		state.mu.Unlock()
-		__atomisSend(key.(string), hit, state.hits.Load())
+		__atomisSend(key.(string), hit, hit.number)
 		return true
 	})
 }
@@ -478,8 +484,13 @@ func __atomis_probe(probeID string, line int, column int, name string, value any
 		return
 	}
 	hit := __atomisTake(line, column, name, value, true)
+	hit.number = hits
 	state.mu.Lock()
-	state.pending = hit
+	// Formatting may take a while (a GoString method), and another
+	// goroutine's later hit may be published meanwhile: it stays.
+	if hits > state.sent && (state.pending == nil || state.pending.number < hits) {
+		state.pending = hit
+	}
 	state.mu.Unlock()
 	now := __atomisTime.Now().UnixNano()
 	next := __atomisNextFlush.Load()

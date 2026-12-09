@@ -67,11 +67,18 @@ __attribute__((weak)) int __atomis_records = 0;
 struct __atomis_slot {
 	const char *id;
 	int hits;
-	/* Held by whoever writes or sends the waiting hit below. Never waited
-	 * on: a thread (or a signal handler) that finds it taken leaves the
-	 * value that is being stored. */
+	/* Held by a hit while it writes the snapshot below. Never waited on:
+	 * a hit from another thread (or a signal handler) that finds it taken
+	 * leaves the snapshot to the hit writing it. */
 	char busy;
-	char pending;
+	/* A seqlock: odd while a hit writes the snapshot, even when it is
+	 * whole. A sender copies the snapshot out and checks this did not
+	 * move, so sending holds nothing a hit needs. */
+	unsigned version;
+	/* The hit the snapshot is of (0: none yet) and the highest hit sent:
+	 * a value and its count are one snapshot, and an older one is never
+	 * sent after a newer one. */
+	int snapshot, sent;
 	int line, col, size, align, bits;
 	const char *name, *type;
 	char preview[__ATOMIS_MAX_PREVIEW];
@@ -105,7 +112,8 @@ static void __atomis_send(const char *id, int line, int col, const char *name,
                            const char *type, const char *preview,
                            int size, int align, int bits, int hits) {
 	char escaped[__ATOMIS_MAX_PREVIEW * 2];
-	char record[__ATOMIS_MAX_PREVIEW * 2 + 256];
+	/* The escaped preview, the id, name and type, and the fixed fields. */
+	char record[__ATOMIS_MAX_PREVIEW * 2 + 1024];
 	char layout[96];
 	__atomis_json_escape(escaped, sizeof escaped, preview);
 	layout[0] = '\0';
@@ -122,18 +130,44 @@ static void __atomis_send(const char *id, int line, int col, const char *name,
 		"\"preview\":\"%s\"%s,\"truncated\":false,\"hits\":%d,\"sequence\":%d}\n",
 		id, name, line, col, type, escaped, layout, hits,
 		__atomic_fetch_add(&__atomis_sequence, 1, __ATOMIC_RELAXED));
-	if (n > 0) {
+	/* A record that does not fit (a very long type name) is not sent: a
+	 * cut line would be invalid JSON, and its length is past the buffer. */
+	if (n > 0 && (size_t)n < sizeof record) {
 		ssize_t written = write(3, record, (size_t)n);
 		(void)written;
 	}
 }
 
-/* Sends the slot's waiting hit; the caller holds `busy`. */
-static void __atomis_send_pending(struct __atomis_slot *slot) {
-	slot->pending = 0;
-	__atomis_send(slot->id, slot->line, slot->col, slot->name, slot->type,
-		slot->preview, slot->size, slot->align, slot->bits,
-		__atomic_load_n(&slot->hits, __ATOMIC_RELAXED));
+/* Whether `hit` is newer than any sent: it then counts as sent. */
+static int __atomis_claim(struct __atomis_slot *slot, int hit) {
+	int sent = __atomic_load_n(&slot->sent, __ATOMIC_RELAXED);
+	while (sent < hit)
+		if (__atomic_compare_exchange_n(&slot->sent, &sent, hit, 1,
+			__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			return 1;
+	return 0;
+}
+
+/* Sends the slot's snapshot if no newer hit was sent. Copied out first,
+ * so the write happens with nothing held; a copy a hit wrote over meanwhile
+ * is taken again. */
+static void __atomis_send_snapshot(struct __atomis_slot *slot) {
+	for (int attempt = 0; attempt < 64; attempt++) {
+		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_ACQUIRE);
+		if (version & 1) continue;
+		int hit = __atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED);
+		int line = slot->line, col = slot->col, size = slot->size;
+		int align = slot->align, bits = slot->bits;
+		const char *name = slot->name, *type = slot->type;
+		char preview[__ATOMIS_MAX_PREVIEW];
+		memcpy(preview, slot->preview, sizeof preview);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&slot->version, __ATOMIC_RELAXED) != version) continue;
+		preview[sizeof preview - 1] = '\0';
+		if (hit > 0 && __atomis_claim(slot, hit))
+			__atomis_send(slot->id, line, col, name, type, preview, size, align, bits, hit);
+		return;
+	}
 }
 
 /* size/align describe the declared type at the probe site (the macro passes
@@ -150,29 +184,45 @@ static void __atomis_emit(const char *id, int line, int col, const char *name,
 		return;
 	}
 	if (slot == NULL || __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE)) return;
-	slot->line = line;
-	slot->col = col;
-	slot->name = name;
-	slot->type = type;
-	slot->size = size;
-	slot->align = align;
-	slot->bits = bits;
-	snprintf(slot->preview, sizeof slot->preview, "%s", preview);
-	slot->pending = 1;
-	if ((hits & (hits - 1)) == 0 && __atomis_spend()) __atomis_send_pending(slot);
+	if (hits > __atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED) &&
+	    hits > __atomic_load_n(&slot->sent, __ATOMIC_RELAXED)) {
+		unsigned version = __atomic_load_n(&slot->version, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->version, version + 1, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		slot->line = line;
+		slot->col = col;
+		slot->name = name;
+		slot->type = type;
+		slot->size = size;
+		slot->align = align;
+		slot->bits = bits;
+		snprintf(slot->preview, sizeof slot->preview, "%s", preview);
+		__atomic_store_n(&slot->snapshot, hits, __ATOMIC_RELAXED);
+		__atomic_store_n(&slot->version, version + 2, __ATOMIC_RELEASE);
+	}
 	__atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+	/* On the way, sent from this hit's own copy; a newer snapshot stored
+	 * meanwhile stays for a later send. */
+	if ((hits & (hits - 1)) == 0 && __atomis_spend() && __atomis_claim(slot, hits))
+		__atomis_send(id, line, col, name, type, preview, size, align, bits, hits);
 }
 
-/* Every translation unit has one; the first to run sends it all. */
+/* Every translation unit has one; the first to run sends it all. A hit
+ * while it sends (a signal handler, another thread still running) is sent
+ * by a further pass; a few at most, so it always ends. */
 static void __atomis_flush(void) __attribute__((destructor));
 static void __atomis_flush(void) {
-	for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
-		struct __atomis_slot *slot = &__atomis_slots[i];
-		if (!__atomic_load_n(&slot->pending, __ATOMIC_ACQUIRE) ||
-		    __atomic_test_and_set(&slot->busy, __ATOMIC_ACQUIRE))
-			continue;
-		if (slot->pending) __atomis_send_pending(slot);
-		__atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+	for (int pass = 0; pass < 3; pass++) {
+		int sent_any = 0;
+		for (unsigned i = 0; i < __ATOMIS_PROBE_SLOTS; i++) {
+			struct __atomis_slot *slot = &__atomis_slots[i];
+			if (__atomic_load_n(&slot->snapshot, __ATOMIC_RELAXED) >
+			    __atomic_load_n(&slot->sent, __ATOMIC_RELAXED)) {
+				__atomis_send_snapshot(slot);
+				sent_any = 1;
+			}
+		}
+		if (!sent_any) return;
 	}
 }
 

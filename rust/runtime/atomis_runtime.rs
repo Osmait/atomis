@@ -41,7 +41,15 @@ static NEXT_FLUSH: AtomicU64 = AtomicU64::new(0);
 pub struct Site {
     hits: AtomicU64,
     listed: AtomicBool,
-    pending: Mutex<Option<Hit>>,
+    pending: Mutex<Waiting>,
+}
+
+/// A site's latest hit not yet sent, with its number: its value and its
+/// count are one snapshot. `sent` is the highest number sent, so a late
+/// snapshot of an older hit is never sent after a newer one.
+struct Waiting {
+    hit: Option<(u64, Hit)>,
+    sent: u64,
 }
 
 pub struct Hit {
@@ -58,7 +66,11 @@ pub struct Hit {
 impl Site {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Site { hits: AtomicU64::new(0), listed: AtomicBool::new(false), pending: Mutex::new(None) }
+        Site {
+            hits: AtomicU64::new(0),
+            listed: AtomicBool::new(false),
+            pending: Mutex::new(Waiting { hit: None, sent: 0 }),
+        }
     }
 
     /// Sends the hit now while the probe is in its first hits, else keeps
@@ -72,8 +84,16 @@ impl Site {
             emit_probe(hit, hits);
             return;
         }
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some(hit);
+        if let Ok(mut waiting) = self.pending.lock() {
+            // (No `Option::is_none_or`: the user's toolchain may predate it.)
+            let newer = hits > waiting.sent
+                && match &waiting.hit {
+                    Some((number, _)) => *number < hits,
+                    None => true,
+                };
+            if newer {
+                waiting.hit = Some((hits, hit));
+            }
         }
         if !self.listed.swap(true, Ordering::Relaxed) {
             if let Ok(mut sites) = SITES.lock() {
@@ -104,9 +124,13 @@ fn flush(final_flush: bool) {
         if !final_flush && RECORDS.fetch_add(1, Ordering::Relaxed) >= MAX_RECORDS {
             return;
         }
-        let hit = site.pending.lock().ok().and_then(|mut pending| pending.take());
+        let hit = site.pending.lock().ok().and_then(|mut waiting| {
+            let (number, hit) = waiting.hit.take()?;
+            waiting.sent = number;
+            Some((number, hit))
+        });
         match hit {
-            Some(hit) => emit_probe(hit, site.hits.load(Ordering::Relaxed)),
+            Some((number, hit)) => emit_probe(hit, number),
             None if !final_flush => {
                 RECORDS.fetch_sub(1, Ordering::Relaxed);
             }

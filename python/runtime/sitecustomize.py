@@ -31,16 +31,26 @@ _MAX_RECORDS = 10_000
 _FLUSH_SECONDS = 0.1
 _hits = {}
 _records = 0
-# probe id -> (line, column, name, held, preview, truncated), the latest
-# hit not yet sent: `held` is the value itself while `preview` is None,
-# else its type name.
+# probe id -> (hit, line, column, name, held, preview, truncated), the
+# latest hit not yet sent: `held` is the value itself while `preview` is
+# None, else its type name. A hit's value and number travel together.
 _pending = {}
+# probe id -> the highest hit sent: a late snapshot of an older hit (a
+# thread whose __repr__ was slow) is never sent after a newer one.
+_sent = {}
 _next_flush = 0.0
 # Kept as values and formatted when sent: immutable, and no __del__ or
 # weakref can tell they lived a little longer. Anything else is formatted
 # at the hit, because holding it would change when the program's own
 # objects are freed (a __del__ that prints would print later, or never).
-_KEEP_AS_IS = frozenset((int, float, bool, type(None)))
+# By identity, never `in` a set: that hashes the value's class, and a
+# metaclass with `__hash__ = None` raised in the middle of the program.
+_NONE_TYPE = type(None)
+
+
+def _kept_as_is(value):
+    kind = type(value)
+    return kind is int or kind is float or kind is bool or kind is _NONE_TYPE
 
 
 class _BoundedRepr(reprlib.Repr):
@@ -122,11 +132,16 @@ def _probe(probe_id, line, column, name, value):
         preview, truncated = _truncate(_preview_of(value))
         _send(probe_id, line, column, name, _type_name(value), preview, truncated, hits)
         return
-    if type(value) in _KEEP_AS_IS:
-        _pending[probe_id] = (line, column, name, value, None, False)
+    if _kept_as_is(value):
+        snapshot = (hits, line, column, name, value, None, False)
     else:
         preview, truncated = _truncate(_preview_of(value))
-        _pending[probe_id] = (line, column, name, _type_name(value), preview, truncated)
+        snapshot = (hits, line, column, name, _type_name(value), preview, truncated)
+    # Formatting may run a __repr__ that lets another thread in: a newer
+    # hit published meanwhile stays.
+    waiting = _pending.get(probe_id)
+    if (waiting is None or waiting[0] < hits) and _sent.get(probe_id, 0) < hits:
+        _pending[probe_id] = snapshot
     if _monotonic() >= _next_flush:
         _flush(False)
 
@@ -143,7 +158,10 @@ def _flush(final):
             probe_id, entry = _pending.popitem()
         except KeyError:  # another thread took the last one
             return
-        line, column, name, held, preview, truncated = entry
+        hit, line, column, name, held, preview, truncated = entry
+        if _sent.get(probe_id, 0) >= hit:
+            continue
+        _sent[probe_id] = hit
         if preview is None:
             type_name = _type_name(held)
             preview, truncated = _truncate(_preview_of(held))
@@ -151,7 +169,7 @@ def _flush(final):
             type_name = held
         if not final:
             _records += 1
-        _send(probe_id, line, column, name, type_name, preview, truncated, _hits.get(probe_id, 0))
+        _send(probe_id, line, column, name, type_name, preview, truncated, hit)
 
 
 # Registered before any user code, so it runs after the program's own exit

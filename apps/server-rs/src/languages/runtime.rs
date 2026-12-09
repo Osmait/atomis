@@ -218,7 +218,9 @@ impl ProbeForwarder {
         // one that does not sends every hit, and records are hits.
         let count = match raw.hits {
             Some(hits) => u32::try_from(hits).unwrap_or(u32::MAX),
-            None => self.counts.get(&raw.probe_id).copied().unwrap_or(0) + 1,
+            // Saturating: a stream that mixes both kinds can start from
+            // `u32::MAX` (a clamped `hits`).
+            None => self.counts.get(&raw.probe_id).copied().unwrap_or(0).saturating_add(1),
         };
         self.counts.insert(raw.probe_id.clone(), count);
         let path = self.paths.get(&raw.probe_id).cloned().flatten();
@@ -254,6 +256,22 @@ mod tests {
         })
         .collect();
         assert_eq!(counts, [1, 2, 500]);
+    }
+
+    #[test]
+    fn a_count_at_its_limit_stays_there() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut forwarder = ProbeForwarder::new(&[], events);
+        // Clamped to u32::MAX, then a record without `hits`: it used to
+        // overflow (a panic in a debug build, 0 in release).
+        forwarder.forward(raw(Some(u64::MAX)));
+        forwarder.forward(raw(None));
+        let counts: Vec<u32> = std::iter::from_fn(|| match received.try_recv() {
+            Ok(RunnerEvent::Probe { count, .. }) => Some(count),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(counts, [u32::MAX, u32::MAX]);
     }
 
     /// Four resets at once, two hundred times: the delete-and-restore

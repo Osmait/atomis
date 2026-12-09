@@ -336,3 +336,50 @@ func main() {
 		t.Fatalf("stdout %q, records %+v", stdout, records)
 	}
 }
+
+func TestRuntimeASlowValueCannotReplaceANewerOne(t *testing.T) {
+	_, records := runWithRuntime(t, `package main
+
+import "fmt"
+
+type slow struct {
+	n       int
+	started chan struct{}
+	gate    chan struct{}
+}
+
+func (s slow) GoString() string {
+	if s.gate != nil {
+		close(s.started)
+		<-s.gate
+	}
+	return fmt.Sprintf("slow(%d)", s.n)
+}
+
+func probe(s slow) {
+	v := s
+	_ = v
+}
+
+func main() {
+	// Hit 101 is sent at once; the next periodic send is 100 ms away.
+	for i := 0; i <= 100; i++ {
+		probe(slow{n: i})
+	}
+	started, gate, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		probe(slow{n: -1, started: started, gate: gate})
+		close(done)
+	}()
+	<-started
+	probe(slow{n: 103})
+	close(gate)
+	<-done
+}
+`)
+	// Hit 102 finished formatting after hit 103 was kept.
+	last := previewsByName(records)["v"]
+	if last.Preview != "slow(103)" || last.Hits != 103 {
+		t.Fatalf("last v: %+v", last)
+	}
+}

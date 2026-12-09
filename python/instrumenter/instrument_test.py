@@ -483,6 +483,50 @@ class RuntimeTests(unittest.TestCase):
         # Holding the last `r` for later would print its "freed" late.
         self.assertEqual(printed.split(), ["freed"] * 150 + ["after"])
 
+    def test_a_class_whose_metaclass_is_unhashable_runs_on(self):
+        stdout, records = _run_instrumented(
+            "class Meta(type):\n"
+            "    __hash__ = None\n"
+            "class T(metaclass=Meta):\n"
+            "    pass\n"
+            "for i in range(150):\n"
+            "    t = T()\n"
+            "print('done')\n"
+        )
+        # Hit 101 asked whether T was one of the kept types by hashing it.
+        self.assertIn("done", stdout)
+        self.assertEqual(records[-1]["name"], "t")
+        self.assertEqual(records[-1]["hits"], 150)
+
+    def test_a_slow_repr_cannot_replace_a_newer_value(self):
+        _, records = _run_instrumented(
+            "import threading\n"
+            "started, newer = threading.Event(), threading.Event()\n"
+            "class Slow:\n"
+            "    def __init__(self, n, wait):\n"
+            "        self.n, self.wait = n, wait\n"
+            "    def __repr__(self):\n"
+            "        if self.wait:\n"
+            "            started.set()\n"
+            "            newer.wait()\n"
+            "        return 'Slow(%d)' % self.n\n"
+            "def probe(s):\n"
+            "    v = s\n"
+            "for i in range(100):\n"
+            "    probe(Slow(i, False))\n"
+            "# Hit 101 here, so the periodic send is not due again for 100 ms.\n"
+            "probe(Slow(100, False))\n"
+            "late = threading.Thread(target=probe, args=(Slow(-1, True),))\n"
+            "late.start()\n"
+            "started.wait()\n"
+            "probe(Slow(103, False))\n"
+            "newer.set()\n"
+            "late.join()\n"
+        )
+        last = [r for r in records if r["name"] == "v"][-1]
+        # Hit 102 finished formatting after hit 103 was kept.
+        self.assertEqual((last["preview"], last["hits"]), ("Slow(103)", 103))
+
     def test_the_run_wide_budget_stops_every_probe(self):
         _, records = _run_instrumented(
             "".join(f"def f{n}(i): v{n} = i; return v{n}\n" for n in range(150))

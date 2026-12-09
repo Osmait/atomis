@@ -801,3 +801,106 @@ int main() {
 	assert.ok(copies.at(-1).preview.length <= 520);
 	assert.equal(copies.at(-1).truncated, true);
 });
+
+test("C: a preview that escapes to twice its length is sent whole, as one valid line", (t) => {
+	// 500 quotes escape to 1,000 characters; with a long name and `hits`
+	// the record passed its 1,280-byte buffer, was cut (its newline lost)
+	// and written with the bytes past the buffer's end.
+	const name = `quotes_${"x".repeat(120)}`;
+	const source = `#include <string.h>
+int main(void) {
+	char text[501];
+	memset(text, '"', 500);
+	text[500] = '\\0';
+	char *${name} = text;
+	(void)${name};
+	int after = 1;
+	(void)after;
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const quotes = built.probes.find((probe) => probe.name === name);
+	assert.equal(quotes.preview, `"${'"'.repeat(500)}"`);
+	assert.deepEqual(built.probes.map((probe) => probe.name), [name, "after"]);
+});
+
+// A write to fd 3 that hits the probe again before it returns: what a
+// signal handler, or another thread, does while a value is being sent.
+// The program's own `write` stands in for libc's, and passes the bytes on
+// with `writev`, which does not call it. No local declarations in it:
+// they would be probed, and write to fd 3 themselves.
+const reentrantWrite = (trigger) => `#include <sys/uio.h>
+#include <unistd.h>
+static int reentered = 0;
+static struct iovec part;
+static void probe_value(int v);
+static int starts(const char *text, const char *needle) {
+	return !*needle || (*text == *needle && starts(text + 1, needle + 1));
+}
+static int contains(const char *text, size_t length, const char *needle) {
+	return length > 0 && (starts(text, needle) || contains(text + 1, length - 1, needle));
+}
+#ifdef __cplusplus
+extern "C"
+#endif
+ssize_t write(int fd, const void *buffer, size_t length) {
+	if (fd == 3 && !reentered && contains((const char *)buffer, length, "\\"name\\":\\"value\\"") &&
+	    contains((const char *)buffer, length, "${trigger}")) {
+		reentered = 1;
+		probe_value(-1);
+	}
+	part.iov_base = (void *)buffer;
+	part.iov_len = length;
+	return writev(fd, &part, 1);
+}
+static void probe_value(int v) {
+	int value = v;
+	(void)value;
+}
+`;
+
+test("C: a hit that arrives while a value is being sent is the one kept", (t) => {
+	// Hit 128 is sent on the way; hit 129 arrives during that write. It
+	// used to be dropped (the sender held the slot), and the last record
+	// paired hit 127's value with the count 129.
+	const source = `${reentrantWrite('\\"hits\\":128,')}int main(void) {
+	for (int i = 0; i < 128; i++) probe_value(i);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const values = built.probes.filter((probe) => probe.name === "value");
+	assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 129]);
+});
+
+test("C++: a hit that arrives while a value is being sent is the one kept", (t) => {
+	// The first periodic send is at hit 101; hit 102 arrives during it.
+	const source = `${reentrantWrite('\\"hits\\":101,')}int main() {
+	for (int i = 0; i < 101; i++) probe_value(i);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const values = built.probes.filter((probe) => probe.name === "value");
+	assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 102]);
+});
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	test(`${label}: a hit that arrives while the exit flush sends is sent too`, (t) => {
+		// Hit 150 waits for the exit; hit 151 arrives while it is sent.
+		const source = `${reentrantWrite('\\"hits\\":150,')}int main(void) {
+	for (int i = 0; i < 150; i++) probe_value(i);
+	return 0;
+}
+`;
+		const built = buildAndRun(t, { [lang === "c" ? "main.c" : "main.cpp"]: source }, lang);
+		if (!built) return;
+		const values = built.probes.filter((probe) => probe.name === "value");
+		assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 151]);
+	});
+}

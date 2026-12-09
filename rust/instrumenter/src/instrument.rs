@@ -600,8 +600,22 @@ pub fn instrument(
             _ => None,
         });
         if let Some(main) = main {
-            let open = main.block.brace_token.span.open().byte_range().end;
-            collector.insertions.push((open, FLUSH_GUARD.to_string()));
+            // After main's inner attributes (`#![allow(...)]`, `//!`), which
+            // must come before any statement, and on a line they end on.
+            let mut at = main.block.brace_token.span.open().byte_range().end;
+            for attribute in &main.attrs {
+                if !matches!(attribute.style, syn::AttrStyle::Inner(_)) {
+                    continue;
+                }
+                let range = attribute.span().byte_range();
+                at = at.max(range.end);
+                // A `//!` line runs to its newline: the guard goes at the
+                // start of the next line, not into the comment.
+                if source[range.start..].starts_with("//") {
+                    at = at.max(source[range.end..].find('\n').map_or(source.len(), |newline| range.end + newline + 1));
+                }
+            }
+            collector.insertions.push((at, FLUSH_GUARD.to_string()));
         }
     }
 
@@ -905,6 +919,20 @@ mod tests {
         assert!(records.len() > 10_000 && records.len() <= 10_151, "{}", records.len());
         for n in 0..150 {
             assert_eq!(last_of(&records, &format!("v{n}")), ("99".to_string(), 100));
+        }
+    }
+
+    #[test]
+    fn the_flush_guard_follows_mains_inner_attributes() {
+        for source in [
+            "fn main() { #![allow(unused_variables)] let x = 1; }\n",
+            "fn main() {\n    #![allow(unused_variables)]\n    #![allow(unused_mut)]\n    let mut x = 1;\n}\n",
+            "fn main() {\n    //! What main does.\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+        ] {
+            let generated = instrument(source, "file:///main.rs", true, &[], 1, true).generated.expect("generated");
+            assert_eq!(generated.matches("FlushGuard;").count(), 1, "{generated}");
+            assert!(!generated.contains("//! What main does. let"), "{generated}");
+            must_compile(source);
         }
     }
 
