@@ -345,6 +345,53 @@ describe("a setting changed just before the page goes away", () => {
 	});
 });
 
+describe("the echo of our own earlier save", () => {
+	const CHROME = "atomis.chrome.v1";
+	const statusOff = '{"toolbar":true,"statusBar":false}';
+	const bothOff = '{"toolbar":false,"statusBar":false}';
+
+	it("never undoes a newer write of ours", async () => {
+		await hydrated({ [CHROME]: '{"toolbar":true,"statusBar":true}' });
+		let notified = 0;
+		subscribeToPreferences(() => {
+			notified += 1;
+		});
+		// Status bar off, saved; then the toolbar off a moment later…
+		writeStoredItem(CHROME, statusOff);
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(CHROME, bothOff);
+		// …and only now does the first save's echo come back.
+		applyRemotePreferences({ [CHROME]: statusOff });
+
+		expect(readStoredItem(CHROME)).toBe(bothOff);
+		expect(notified).toBe(0);
+		// The second save's own echo changes nothing either.
+		await vi.advanceTimersByTimeAsync(400);
+		applyRemotePreferences({ [CHROME]: bothOff });
+		expect(readStoredItem(CHROME)).toBe(bothOff);
+		expect(notified).toBe(0);
+	});
+
+	it("still lands when another device's save came in between", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		await vi.advanceTimersByTimeAsync(400);
+		// The server took theirs first, then ours: ours is the last word.
+		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' });
+		expect(readStoredItem(THEME)).toBe('{"theme":"crust"}');
+		applyRemotePreferences({ [THEME]: '{"theme":"latte"}' });
+		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
+	});
+
+	it("does not hide another device's change that matches nothing we wrote", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		writeStoredItem(THEME, '{"theme":"frappe"}');
+		applyRemotePreferences({ [THEME]: '{"theme":"crust"}' });
+		expect(readStoredItem(THEME)).toBe('{"theme":"crust"}');
+	});
+});
+
 describe("a retry racing a newer value from another device", () => {
 	it("drops the stale retry once the other device's value is acked", async () => {
 		let failPuts = true;

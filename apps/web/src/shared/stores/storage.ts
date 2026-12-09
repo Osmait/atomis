@@ -55,6 +55,41 @@ const touch = (key: string): void => {
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let consecutiveFailures = 0;
 
+/**
+ * Per key, the values this tab wrote whose echo has not come back yet,
+ * oldest first. The server fans every saved change out to every socket,
+ * the writer's own included, and echoes arrive in the order the saves
+ * did. An echo of one of ours that a newer write of ours has already
+ * replaced is stale: applying it as if another device had sent it put the
+ * older value back — two settings flipped a moment apart, and the echo of
+ * the first save turned the second one back off.
+ */
+const ownWrites = new Map<string, string[]>();
+/** Bounds the history of a key whose echoes never arrive (no socket). */
+const MAX_OWN_WRITES = 32;
+
+function rememberOwnWrite(key: string, value: string): void {
+	const values = ownWrites.get(key) ?? [];
+	values.push(value);
+	if (values.length > MAX_OWN_WRITES) values.shift();
+	ownWrites.set(key, values);
+}
+
+/**
+ * Whether `value` is the echo of a write of ours that a later write of ours
+ * replaced. Consumes the history up to it either way: echoes come in order,
+ * so nothing older will come back.
+ */
+function isStaleOwnEcho(key: string, value: string): boolean {
+	const values = ownWrites.get(key);
+	const index = values?.indexOf(value) ?? -1;
+	if (values === undefined || index < 0) return false;
+	values.splice(0, index + 1);
+	if (values.length > 0) return true;
+	ownWrites.delete(key);
+	return false;
+}
+
 function scheduleFlush(delay: number): void {
 	if (flushTimer !== undefined) clearTimeout(flushTimer);
 	flushTimer = setTimeout(() => void flush(), delay);
@@ -94,6 +129,7 @@ export function writeStoredItem(key: string, value: string): void {
 	if (remote === null || !SYNCED_KEYS.has(key)) return;
 	remote.set(key, value);
 	pending.set(key, value);
+	rememberOwnWrite(key, value);
 	touch(key);
 	scheduleFlush(FLUSH_DELAY_MS);
 }
@@ -258,6 +294,8 @@ export function subscribeToPreferences(listener: PreferencesListener): () => voi
  * sending it back would bounce between devices forever. Keys whose value we
  * already hold are dropped, which is also what silently absorbs the echo of
  * our own write — so a device never re-renders because of its own change.
+ * The echo of an own write that a newer one already replaced is dropped too
+ * (see `ownWrites`), rather than taken for another device's change.
  */
 export function applyRemotePreferences(
 	incoming: Readonly<Record<string, string | null>>,
@@ -266,6 +304,7 @@ export function applyRemotePreferences(
 	const changed = new Set<string>();
 	for (const [key, value] of Object.entries(incoming)) {
 		if (!SYNCED_KEYS.has(key)) continue;
+		if (value !== null && isStaleOwnEcho(key, value)) continue;
 		if ((remote.get(key) ?? null) === value) continue;
 		if (value === null) {
 			remote.delete(key);
@@ -321,4 +360,5 @@ export function resetPreferencesForTest(): void {
 	listeners.clear();
 	sendingKeys.clear();
 	keyChanges.clear();
+	ownWrites.clear();
 }
