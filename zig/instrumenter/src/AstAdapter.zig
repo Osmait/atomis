@@ -156,6 +156,7 @@ const Index = struct {
     /// variable's token): a marker in a loop without one reports the next
     /// loop out, as it always has.
     loops: Spans,
+    allocators: AllocatorNames,
 
     fn init(allocator: std.mem.Allocator, tree: Ast, source: []const u8, line_starts: []const usize) !Index {
         const node_count = tree.nodes.len;
@@ -172,18 +173,41 @@ const Index = struct {
         var comptime_entries: std.ArrayList(Spans.Entry) = .empty;
         var function_entries: std.ArrayList(Spans.Entry) = .empty;
         var loop_entries: std.ArrayList(Spans.Entry) = .empty;
+        var allocators: AllocatorNames = .empty;
         var block_buffer: [2]Ast.Node.Index = undefined;
+        var proto_buffer: [1]Ast.Node.Index = undefined;
         var index: usize = 1;
         while (index < node_count) : (index += 1) {
             const node: Ast.Node.Index = @enumFromInt(index);
             if (tree.blockStatements(&block_buffer, node)) |statements| {
                 for (statements) |statement| block_statement[@intFromEnum(statement)] = true;
             }
-            const entry: Spans.Entry = .{ .first = tree.firstToken(node), .last = tree.lastToken(node), .payload = node };
-            switch (tree.nodeTag(node)) {
-                .@"comptime" => try comptime_entries.append(allocator, entry),
-                .fn_decl => try function_entries.append(allocator, entry),
-                else => {},
+            if (tree.fullVarDecl(node)) |declaration| {
+                const typed = if (declaration.ast.type_node.unwrap()) |annotation| namesAllocatorType(tree, annotation) else false;
+                const bound = if (declaration.ast.init_node.unwrap()) |init_node| isAllocatorExpression(tree, &allocators, init_node) else false;
+                if (typed or bound) try allocators.put(allocator, tree.tokenSlice(declaration.ast.mut_token + 1), {});
+            } else if (tree.fullContainerField(node)) |field| {
+                if (field.ast.type_expr.unwrap()) |annotation| {
+                    if (!field.ast.tuple_like and namesAllocatorType(tree, annotation)) try allocators.put(allocator, tree.tokenSlice(field.ast.main_token), {});
+                }
+            } else if (tree.fullFnProto(&proto_buffer, node)) |proto| {
+                var params = proto.iterate(&tree);
+                while (params.next()) |param| {
+                    const name = param.name_token orelse continue;
+                    const annotation = param.type_expr orelse continue;
+                    if (namesAllocatorType(tree, annotation)) try allocators.put(allocator, tree.tokenSlice(name), {});
+                }
+            }
+            // Spans only for the nodes kept: `firstToken` walks down the
+            // left side, so taking it for every node was quadratic in a
+            // left-deep `x + x + …` (40k operands, ~800M steps).
+            const kept: ?*std.ArrayList(Spans.Entry) = switch (tree.nodeTag(node)) {
+                .@"comptime" => &comptime_entries,
+                .fn_decl => &function_entries,
+                else => null,
+            };
+            if (kept) |entries| {
+                try entries.append(allocator, .{ .first = tree.firstToken(node), .last = tree.lastToken(node), .payload = node });
             }
             var body: Ast.Node.Index = undefined;
             var variable: ?Ast.TokenIndex = null;
@@ -216,6 +240,7 @@ const Index = struct {
             .comptime_blocks = try Spans.init(allocator, tree.tokens.len, comptime_entries.items),
             .functions = try Spans.init(allocator, tree.tokens.len, function_entries.items),
             .loops = try Spans.init(allocator, tree.tokens.len, loop_entries.items),
+            .allocators = allocators,
         };
     }
 
@@ -376,7 +401,8 @@ fn titleCase(name: []const u8) bool {
 /// cannot tell, Zig's naming convention does: a TitleCase name bound to a
 /// TitleCase call or path (`const List = std.ArrayList(u8);`) is a type.
 /// The name matters: `const status = c.GetStatus();` is a value from a C
-/// API. The runtime skips whatever this misses.
+/// API. The runtime skips whatever this misses, so where even the name
+/// cannot tell (a TitleCase path, `Limits.Bytes`) the probe stays.
 fn unsupportedInitializer(tree: Ast, declaration: Ast.full.VarDecl, init_node: Ast.Node.Index) bool {
     if (declaration.ast.type_node.unwrap()) |annotation| {
         // `const T: type = …`; any other annotation names a runtime type.
@@ -435,20 +461,104 @@ fn unsupportedInitializer(tree: Ast, declaration: Ast.full.VarDecl, init_node: A
             }
             return type_name and titleCase(name);
         },
-        .field_access => type_name and titleCase(tree.tokenSlice(tree.lastToken(init_node))),
+        // `const Bytes = Limits.Bytes;` is as often a value (a `usize`
+        // constant) as a type: kept, and the runtime skips it at comptime
+        // when it turns out to be a type, namespace or function.
         else => false,
     };
 }
 
-fn isUndefined(tree: Ast, node: Ast.Node.Index) bool {
+fn isUndefined(tree: Ast, start: Ast.Node.Index) bool {
+    var node = start;
+    // `name = (undefined);` is the same undefined.
+    while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
     return tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "undefined");
+}
+
+/// The names the file allocates with: parameters, fields and declarations
+/// typed `Allocator`, and declarations bound to an allocator
+/// (`const arena = state.allocator();`). File-wide, not per scope: enough
+/// to tell `mem.create(Node)` from `Counter.create()`.
+const AllocatorNames = std.StringHashMapUnmanaged(void);
+
+fn namesAllocatorType(tree: Ast, type_node: Ast.Node.Index) bool {
+    return std.mem.eql(u8, tree.tokenSlice(tree.lastToken(type_node)), "Allocator");
+}
+
+fn allocatorName(name: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(name, "allocator") != null or std.mem.eql(u8, name, "alloc") or
+        std.mem.eql(u8, name, "gpa");
+}
+
+/// `allocator`, `self.gpa`, `std.heap.page_allocator`, `arena.allocator()`,
+/// or a name the file declares as an allocator.
+fn isAllocatorExpression(tree: Ast, names: *const AllocatorNames, start: Ast.Node.Index) bool {
+    var node = start;
+    while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
+    var call_buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&call_buffer, node)) |call| {
+        return tree.nodeTag(call.ast.fn_expr) == .field_access and
+            std.mem.eql(u8, tree.tokenSlice(tree.lastToken(call.ast.fn_expr)), "allocator");
+    }
+    const name = switch (tree.nodeTag(node)) {
+        .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
+        .field_access => tree.tokenSlice(tree.lastToken(node)),
+        else => return false,
+    };
+    return allocatorName(name) or names.contains(name);
+}
+
+/// `u8`, `[]const u8`, `?*Node`, `Node`, `std.ArrayList(u8)`, `@This()`:
+/// what `alloc` and `create` take first, and a constructor's argument
+/// rarely is.
+fn isTypeExpression(tree: Ast, node: Ast.Node.Index) bool {
+    var call_buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&call_buffer, node)) |call| return titleCase(tree.tokenSlice(tree.lastToken(call.ast.fn_expr)));
+    return switch (tree.nodeTag(node)) {
+        .optional_type,
+        .array_type,
+        .array_type_sentinel,
+        .ptr_type,
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type_bit_range,
+        .error_union,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => true,
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => titleCase(tree.tokenSlice(tree.nodeMainToken(node))[1..]),
+        .field_access => titleCase(tree.tokenSlice(tree.lastToken(node))),
+        .identifier => {
+            const name = tree.tokenSlice(tree.nodeMainToken(node));
+            if (!std.zig.primitives.isPrimitive(name)) return titleCase(name);
+            inline for (.{ "true", "false", "null", "undefined" }) |value| {
+                if (std.mem.eql(u8, name, value)) return false;
+            }
+            return true;
+        },
+        else => false,
+    };
 }
 
 /// `allocator.alloc(T, n)` and its kin hand back memory with nothing in it
 /// yet. Rendering it right after the declaration reads that memory — and in
 /// a slice of slices (`[][]const u8`) the "strings" are garbage pointers the
 /// preview follows: a valid program died of a segfault it never caused.
-fn allocatesUninitialized(tree: Ast, init_node: Ast.Node.Index) bool {
+/// The method name alone is not enough: `count = Counter.create();` is a
+/// value like any other. It takes an allocator receiver, a type where
+/// `alloc`/`create` take one (`create(Node)`), or, for an `ArrayList`'s
+/// `addOne`/`addMany…`, an allocator argument (`list.addOne(gpa)`).
+fn allocatesUninitialized(tree: Ast, names: *const AllocatorNames, init_node: Ast.Node.Index) bool {
     var node = init_node;
     while (true) switch (tree.nodeTag(node)) {
         .@"try" => node = tree.nodeData(node).node,
@@ -460,12 +570,18 @@ fn allocatesUninitialized(tree: Ast, init_node: Ast.Node.Index) bool {
     const call = tree.fullCall(&call_buffer, node) orelse return false;
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return false;
     const callee = tree.tokenSlice(tree.lastToken(call.ast.fn_expr));
-    const uninitialized = [_][]const u8{
-        "alloc",  "allocSentinel", "alignedAlloc",   "allocWithOptions",
-        "create", "realloc",       "addManyAsSlice", "addManyAsArray",
-        "addOne", "addManyAt",     "allocAdvanced",
+    const receiver = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+    const takes_type = [_][]const u8{ "alloc", "allocSentinel", "alignedAlloc", "allocWithOptions", "create", "allocAdvanced" };
+    for (takes_type) |name| if (std.mem.eql(u8, callee, name)) {
+        return isAllocatorExpression(tree, names, receiver) or
+            (call.ast.params.len != 0 and isTypeExpression(tree, call.ast.params[0]));
     };
-    for (uninitialized) |name| if (std.mem.eql(u8, callee, name)) return true;
+    if (std.mem.eql(u8, callee, "realloc")) return isAllocatorExpression(tree, names, receiver);
+    const list_slots = [_][]const u8{ "addOne", "addManyAsSlice", "addManyAsArray", "addManyAt" };
+    for (list_slots) |name| if (std.mem.eql(u8, callee, name)) {
+        for (call.ast.params) |argument| if (isAllocatorExpression(tree, names, argument)) return true;
+        return false;
+    };
     return false;
 }
 
@@ -570,7 +686,7 @@ pub fn instrument(
                 // Debug — inside a program that never asked to.
                 supported = false;
                 reason = "undefined value";
-            } else if (allocatesUninitialized(tree, init_node)) {
+            } else if (allocatesUninitialized(tree, &index.allocators, init_node)) {
                 supported = false;
                 reason = "freshly allocated, still undefined";
             }
@@ -626,7 +742,7 @@ pub fn instrument(
         // What the declarations above refuse to render, for the same
         // reasons: `name = undefined;` then rendering the slice followed a
         // 0xaa… pointer and killed a valid program.
-        if (isUndefined(tree, rhs) or allocatesUninitialized(tree, rhs)) continue;
+        if (isUndefined(tree, rhs) or allocatesUninitialized(tree, &index.allocators, rhs)) continue;
         if (index.inComptime(node) or !index.isDirectBlockStatement(node)) continue;
         const first_byte = tree.tokenStart(tree.firstToken(node));
         var last_token = tree.lastToken(node);
@@ -1158,9 +1274,10 @@ test "type-valued declarations are catalogued as unsupported" {
         if (probe.range.start_line < 4) continue;
         checked += 1;
         // A value from a TitleCase C-style function, and one typed by
-        // annotation, are still shown.
+        // annotation, are still shown; so is a TitleCase path, which may
+        // be a value just as well (the runtime skips it as a type).
         const value = std.mem.eql(u8, probe.name, "x") or std.mem.eql(u8, probe.name, "status") or
-            std.mem.eql(u8, probe.name, "kind");
+            std.mem.eql(u8, probe.name, "kind") or std.mem.eql(u8, probe.name, "Alloc");
         try std.testing.expectEqual(value, probe.supported);
         if (!value) try std.testing.expectEqualStrings("type, namespace, or function value", probe.reason.?);
     }
@@ -1245,4 +1362,122 @@ test "positions and scopes hold across a large file" {
     // parameter, never probed, even though `y` is a name in scope).
     try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, generated, "// atomis: observed discard _ = z;"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "// atomis: observed discard _ = y;"));
+}
+
+test "a left-deep operator chain is indexed in linear time" {
+    // Taking every node's span made `x + x + …` quadratic: `firstToken`
+    // walks the left side, and 40k operands were ~800M steps before the
+    // spans of all but comptime blocks and functions were dropped.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena.allocator(), "pub fn main() void {\n    var x: u64 = 1;\n    _ = &x;\n    const y = x");
+    for (1..40_000) |_| try source.appendSlice(arena.allocator(), " + x");
+    try source.appendSlice(arena.allocator(), ";\n    _ = y;\n}\n");
+    const sentinel = try arena.allocator().dupeZ(u8, source.items);
+    const started = std.Io.Clock.awake.now(std.testing.io);
+    const result = try instrument(arena.allocator(), sentinel, "file:///chain.zig", true, &.{}, 0);
+    const elapsed = started.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();
+    // `x` and `y`.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.generated.?, "probe(\""));
+    // Linear is a few milliseconds even in Debug; quadratic was seconds.
+    try std.testing.expect(elapsed < 2000);
+}
+
+test "a while continuation with no variable falls back to its condition" {
+    // The runtime shows `limit` when a 128-bit integer holds it and sends a
+    // plain marker when not (`1 << 200`): the loop marker stays either way.
+    const source: [:0]const u8 =
+        "const std = @import(\"std\");\n" ++
+        "pub fn main() void {\n" ++
+        "    const limit = 1;\n" ++
+        "    while (limit > 0) : (@trap()) {\n" ++
+        "        std.debug.print(\"ok\", .{});\n" ++
+        "        break;\n" ++
+        "    }\n" ++
+        "}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///trap.zig", false, &.{}, 0);
+    try std.testing.expect(std.mem.indexOf(u8, result.generated.?, ".loop_line = 4, .loop_column = 5, .loop_name = \"limit\" }, limit);") != null);
+}
+
+test "a TitleCase path is probed and left to the runtime" {
+    // `Limits.Bytes` is a `usize` here; refusing it refused manual probes
+    // too, while `const Bytes: usize = Limits.Bytes;` was shown.
+    const source: [:0]const u8 =
+        "const Limits = struct { const Bytes: usize = 4096; };\n" ++
+        "pub fn main() void {\n" ++
+        "    const Bytes = Limits.Bytes;\n" ++
+        "    _ = Bytes;\n" ++
+        "}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const catalog = try instrument(arena.allocator(), source, "file:///path.zig", false, &.{}, 0);
+    var bytes: ?Probe = null;
+    for (catalog.probes) |probe| if (std.mem.eql(u8, probe.name, "Bytes") and probe.range.start_line == 3) {
+        bytes = probe;
+    };
+    try std.testing.expect(bytes.?.supported);
+    const manual_ids = [_][]const u8{&bytes.?.probe_id};
+    const manual = try instrument(arena.allocator(), source, "file:///path.zig", false, &manual_ids, 0);
+    try std.testing.expect(std.mem.indexOf(u8, manual.generated.?, "const Bytes = Limits.Bytes; @import(\"runzig_runtime.zig\").probe(") != null);
+}
+
+test "a parenthesized undefined is still undefined" {
+    const source: [:0]const u8 =
+        "pub fn main() void {\n" ++
+        "    var name: []const u8 = \"ana\";\n" ++
+        "    name = (undefined);\n" ++
+        "    var other: []const u8 = ((undefined));\n" ++
+        "    other = \"eva\";\n" ++
+        "    _ = .{ name, other };\n" ++
+        "}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///grouped.zig", true, &.{}, 0);
+    var lines: [8]bool = @splat(false);
+    for (result.probes) |probe| {
+        if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
+        if (probe.range.start_line == 4) try std.testing.expectEqualStrings("undefined value", probe.reason.?);
+    }
+    try std.testing.expect(lines[2] and !lines[3] and !lines[4] and lines[5]);
+}
+
+test "only allocator calls count as fresh allocations" {
+    const source: [:0]const u8 =
+        "const std = @import(\"std\");\n" ++
+        "const Counter = struct {\n" ++
+        "    fn create() u32 { return 7; }\n" ++
+        "    fn alloc(seed: u32) u32 { return seed; }\n" ++
+        "};\n" ++
+        "fn fill(mem: std.mem.Allocator, list: *std.ArrayList(u32)) !void {\n" ++
+        "    const bytes = try mem.alloc(u8, 4);\n" ++
+        "    const slot = try list.addOne(mem);\n" ++
+        "    const grown = try mem.realloc(bytes, 8);\n" ++
+        "    _ = .{ slot, grown };\n" ++
+        "}\n" ++
+        "pub fn main() !void {\n" ++
+        "    var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);\n" ++
+        "    const arena = state.allocator();\n" ++
+        "    const node = try arena.create(u64);\n" ++
+        "    const shared = try std.heap.page_allocator.create(u64);\n" ++
+        "    const typed = Counter.alloc(3);\n" ++
+        "    var count = Counter.create();\n" ++
+        "    count = Counter.create();\n" ++
+        "    count = Counter.alloc(count);\n" ++
+        "    _ = .{ node, shared, typed };\n" ++
+        "}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///alloc-evidence.zig", true, &.{}, 0);
+    var lines: [24]bool = @splat(false);
+    for (result.probes) |probe| {
+        if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
+    }
+    // An `Allocator` parameter, an ArrayList slot taken with it, a realloc
+    // through it, a name bound to `state.allocator()`, `std.heap.…`.
+    for ([_]usize{ 7, 8, 9, 15, 16 }) |line| try std.testing.expect(!lines[line]);
+    // `Counter.create()` / `Counter.alloc(3)` return values like any call.
+    for ([_]usize{ 17, 18, 19, 20 }) |line| try std.testing.expect(lines[line]);
 }
