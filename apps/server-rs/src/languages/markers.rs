@@ -14,6 +14,9 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use crate::protocol::{LogSourceLocation, LoopInfo, OutputCategory, Stream};
 
@@ -146,61 +149,22 @@ fn parse_body(body: &str, start: usize, end: usize) -> Option<ParsedMarker> {
     })
 }
 
+/// A line that starts a crash report: a Rust or Go panic, a Python
+/// traceback, a failed assertion. One case-insensitive regex instead of a
+/// lowercased copy of every stderr line and a hand-copied matcher: the
+/// matcher it replaces also took `thread 12panic:` for a panic.
 fn is_panic_line(line: &str) -> bool {
-    let lower = line.to_lowercase();
-    if lower.contains("panicked at") || lower.contains("traceback (most recent call last)") {
-        return true;
-    }
-    if let Some(index) = lower.find("assertion ") {
-        if lower[index..].contains("failed") {
-            return true;
-        }
-    }
-    // (?:^|\s)(?:thread \d+ )?panic:
-    if let Some(index) = lower.find("panic:") {
-        let before = &lower[..index];
-        let head_ok = before.is_empty()
-            || before.ends_with(char::is_whitespace)
-            || {
-                // optional "thread N " prefix
-                let trimmed = before.trim_end();
-                if let Some(thread_rest) = trimmed.strip_suffix(|c: char| c.is_ascii_digit()) {
-                    let digits_start = thread_rest.len();
-                    let digits_trimmed = trimmed[..digits_start]
-                        .trim_end_matches(|c: char| c.is_ascii_digit());
-                    digits_trimmed.ends_with("thread ")
-                        && (digits_trimmed.len() <= "thread ".len()
-                            || digits_trimmed[..digits_trimmed.len() - "thread ".len()]
-                                .ends_with(char::is_whitespace)
-                            || digits_trimmed.len() == "thread ".len())
-                } else {
-                    false
-                }
-            };
-        if head_ok {
-            return true;
-        }
-    }
-    false
+    static PANIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)panicked at|traceback \(most recent call last\)|assertion .*failed|(?:^|\s)panic:")
+            .expect("static")
+    });
+    PANIC.is_match(line)
 }
 
+/// `error:` at the start of the line or after whitespace, in any case.
 fn line_has_error(line: &str) -> bool {
-    // /(?:^|\s)error:/i
-    let lower = line.to_lowercase();
-    let mut from = 0;
-    while let Some(index) = lower[from..].find("error:") {
-        let absolute = from + index;
-        if absolute == 0
-            || lower[..absolute]
-                .chars()
-                .last()
-                .is_some_and(char::is_whitespace)
-        {
-            return true;
-        }
-        from = absolute + 1;
-    }
-    false
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:^|\s)error:").expect("static"));
+    ERROR.is_match(line)
 }
 
 impl<'a> MarkerParser<'a> {
@@ -373,6 +337,30 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     type Emitted = (String, OutputCategory, Option<LogSourceLocation>);
+
+    #[test]
+    fn crash_and_error_lines_match_their_documented_patterns() {
+        for line in [
+            "thread 'main' panicked at src/main.rs:2:5:",
+            "panic: runtime error: index out of range [5] with length 3",
+            "goroutine 1 [running]: panic: boom",
+            "thread 12 panic: boom",
+            "Traceback (most recent call last):",
+            "ASSERTION `x > 0' FAILED",
+            "assertion failed: left == right",
+        ] {
+            assert!(is_panic_line(line), "{line}");
+        }
+        for line in ["thread 12panic: boom", "nopanic: here", "no crash at all", "assertion holds"] {
+            assert!(!is_panic_line(line), "{line}");
+        }
+        for line in ["error: expected ';'", "main.zig:1:1: error: bad", "ERROR: x", "\terror: tab"] {
+            assert!(line_has_error(line), "{line}");
+        }
+        for line in ["myerror: no", "errors: none", "no problem"] {
+            assert!(!line_has_error(line), "{line}");
+        }
+    }
 
     fn collect(chunks: &[&str], detect_errors: bool) -> Vec<Emitted> {
         let sink: Arc<Mutex<Vec<Emitted>>> = Arc::new(Mutex::new(Vec::new()));
