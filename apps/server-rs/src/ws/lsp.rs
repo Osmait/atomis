@@ -897,18 +897,27 @@ impl LspProxy {
     /// One message from the server of `generation`, on its way to the
     /// editor.
     async fn forward(&self, mut message: Value, generation: u64) {
-        if message.get("method").is_none() {
-            if let Some(id) = message.get("id") {
-                let mut state = self.state.lock().await;
-                let current = state.generation == generation;
-                let handshake = &mut state.handshake;
-                // Late output from a server that has since been replaced
-                // says nothing about its successor's handshake.
-                if current && handshake.pending_id.as_ref() == Some(id) {
-                    handshake.pending_id = None;
-                    // A refused initialize is not replayed: the next editor
-                    // asks the server again.
-                    handshake.result = message.get("result").cloned();
+        {
+            let mut state = self.state.lock().await;
+            // Late output from a server that has since been replaced (its
+            // reader drains what it had written) is for nobody: its answers
+            // are to requests the editor there now may never have made —
+            // ids start over on each socket, so one can pass for the answer
+            // to its own — and its notifications are about a server that
+            // is gone. Nor does it say anything about its successor's
+            // handshake.
+            if state.generation != generation {
+                return;
+            }
+            if message.get("method").is_none() {
+                if let Some(id) = message.get("id") {
+                    let handshake = &mut state.handshake;
+                    if handshake.pending_id.as_ref() == Some(id) {
+                        handshake.pending_id = None;
+                        // A refused initialize is not replayed: the next
+                        // editor asks the server again.
+                        handshake.result = message.get("result").cloned();
+                    }
                 }
             }
         }
@@ -949,7 +958,18 @@ impl LspProxy {
                 }
             }
         }
-        Self::send_socket(&self.state, message.to_string()).await;
+        // Checked again: the server may have been replaced while the
+        // diagnostics were filtered.
+        let socket = {
+            let state = self.state.lock().await;
+            if state.generation != generation {
+                return;
+            }
+            state.socket.clone()
+        };
+        if let Some(socket) = socket {
+            let _ = socket.lock().await.send(Message::Text(message.to_string().into())).await;
+        }
     }
 
     /// Tells the editor why before stopping: a bare drop reads as a crash.
@@ -1479,9 +1499,53 @@ mod proxy_tests {
         assert_eq!(handshake.open_documents.len(), 2);
     }
 
+    /// An editor's socket, attached to the proxy as `attach` leaves it: the
+    /// test reads what the proxy sends the editor.
+    async fn editor_socket(
+        proxy: &Arc<LspProxy>,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+        let app = axum::Router::new().route(
+            "/lsp",
+            axum::routing::get({
+                let proxy = Arc::clone(proxy);
+                move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |socket| async move {
+                        let (sink, stream) = socket.split();
+                        proxy.state.lock().await.socket = Some(Arc::new(Mutex::new(sink)));
+                        // Held, so the connection stays open.
+                        let _stream = stream;
+                        std::future::pending::<()>().await;
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/lsp")).await.expect("socket");
+        until("the socket to attach", async || proxy.state.lock().await.socket.is_some()).await;
+        client
+    }
+
+    /// The next message the editor receives.
+    async fn received(
+        editor: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(5), editor.next())
+            .await
+            .expect("nothing reached the editor");
+        match message {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                serde_json::from_str(&text).expect("JSON")
+            }
+            other => panic!("not a message: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn late_output_of_a_replaced_server_leaves_the_handshake_alone() {
         let proxy = proxy();
+        let mut editor = editor_socket(&proxy).await;
         proxy.adopt(fake_server("exec cat > /dev/null"), "cat").await;
         // A restart, as the exit watcher and adopt() leave it.
         let current = {
@@ -1492,12 +1556,16 @@ mod proxy_tests {
         };
         let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
         assert_eq!(proxy.editor_sent(&initialize).await, None);
-        let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } });
         // The old server's reader, still draining, with the same id.
-        proxy.forward(answer.clone(), current - 1).await;
+        let stale = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": { "stale": true } } });
+        proxy.forward(stale, current - 1).await;
         assert!(proxy.state.lock().await.handshake.result.is_none());
-        proxy.forward(answer, current).await;
+        let answer = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } });
+        proxy.forward(answer.clone(), current).await;
         assert!(proxy.state.lock().await.handshake.result.is_some());
+        // Nor does it reach the editor, which would take it for the answer
+        // to its own initialize.
+        assert_eq!(received(&mut editor).await, answer);
         proxy.close().await;
     }
 
