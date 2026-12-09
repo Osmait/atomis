@@ -12,6 +12,7 @@ column offsets are UTF-8 byte offsets, so lines are spliced as bytes.
 import ast
 import json
 import os
+import re
 import sys
 
 MAX_SOURCE_BYTES = 1024 * 1024
@@ -252,12 +253,25 @@ class Collector(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+# Where Python's tokenizer ends a line: `\r\n`, `\n`, and a lone `\r` too.
+# Splitting at `\n` only put a line after a lone `\r` inside the one
+# before it, so its columns and probes were counted from the wrong start.
+_LINE_BREAK = re.compile(r"(\r\n|\r|\n)")
+
+
+def _python_lines(source):
+    """The source's lines and the break after each (the last has none),
+    as `ast.parse` numbers them."""
+    parts = _LINE_BREAK.split(source)
+    return parts[0::2], parts[1::2] + [""]
+
+
 def _editor_column(source, lineno, offset):
     """A SyntaxError's offset (code points) as the editor counts it, in
     UTF-16 code units: an emoji before the error is two columns there."""
     if not lineno or not offset:
         return offset or 1
-    lines = source.split("\n")
+    lines, _ = _python_lines(source)
     if lineno > len(lines):
         return offset
     before = lines[lineno - 1][: offset - 1]
@@ -287,12 +301,13 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
                 }
             ],
         }
-    encoded_lines = [line.encode("utf-8") for line in source.split("\n")]
+    lines, breaks = _python_lines(source)
+    encoded_lines = [line.encode("utf-8") for line in lines]
     line_starts = []
     offset = 0
-    for line in encoded_lines:
+    for line, line_break in zip(encoded_lines, breaks):
         line_starts.append(offset)
-        offset += len(line) + 1
+        offset += len(line) + len(line_break)
     collector = Collector(uri, file_id, auto_inspect, manual_ids, line_starts)
     collector.visit(tree)
     collector.insertions.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -301,8 +316,11 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
         encoded_lines[line_number - 1] = (
             line[:col] + text.encode("utf-8") + line[col:]
         )
-    generated = b"\n".join(encoded_lines).decode("utf-8")
-    if generated.count("\n") != source.count("\n"):
+    generated = "".join(
+        line.decode("utf-8") + line_break
+        for line, line_break in zip(encoded_lines, breaks)
+    )
+    if _python_lines(generated)[1] != breaks:
         return {
             "generated": None,
             "probes": [],

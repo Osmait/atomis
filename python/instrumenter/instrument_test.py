@@ -1,3 +1,5 @@
+import ast
+import re
 import unittest
 
 from pylive_instrument import instrument
@@ -74,6 +76,19 @@ class InstrumentTests(unittest.TestCase):
         # SyntaxError counts code points; Monaco counts the emoji twice.
         result = instrument('s = "\U0001F600" + )\n', "file:///x/main.py", True, [], 1)
         self.assertEqual(result["parseDiagnostics"][0]["column"], 12)
+
+    def test_a_lone_carriage_return_ends_a_line_as_python_reads_it(self):
+        # Python (and the editor) break lines at \r and \r\n as at \n.
+        result = instrument('x=1\ry="\U0001F600" + )\n', "file:///x/main.py", True, [], 1)
+        diagnostic = result["parseDiagnostics"][0]
+        self.assertEqual((diagnostic["line"], diagnostic["column"]), (2, 10))
+        # The probe of a line after a lone \r goes on that line, and the
+        # breaks stay as they were.
+        source = "x = 1\ry = 2\r\nprint(x + y)\n"
+        generated = instrument(source, "file:///x/main.py", True, [], 1)["generated"]
+        self.assertEqual(re.findall(r"\r\n|\r|\n", generated), ["\r", "\r\n", "\n"])
+        self.assertTrue(re.split(r"\r\n|\r|\n", generated)[1].startswith("y = 2; _atomis_probe("))
+        ast.parse(generated)
 
     def test_instrumented_source_passes_through(self):
         source = 'x = 1; _atomis_probe("a", 1, 1, "x", x)\n'

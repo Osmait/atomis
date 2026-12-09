@@ -123,9 +123,48 @@ fn tap_escape(name: &str) -> String {
     escaped
 }
 
-/// The catalog entry a TAP result reports on.
-fn catalog_entry<'c>(catalog: &'c [TestCase], tap_name: &str) -> Option<&'c TestCase> {
-    catalog.iter().find(|entry| tap_escape(&entry.name) == tap_name)
+/// The catalog entry each TAP result reports on. Escaping is not
+/// reversible, so two tests can share a TAP name (`'a\nb'` and `'a\\nb'`
+/// both print `a\\nb`); taking the first entry for both showed a failing
+/// test as passed. A result with a location (node gives failures one) takes
+/// the entry at it; the others take, in order, the first entry of their
+/// name no result has taken yet — or, past those (a test declared in a
+/// loop), the first entry of their name.
+fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Option<&'c TestCase>> {
+    let named = |entry: &TestCase, result: &TapResult| tap_escape(&entry.name) == result.name;
+    let mut taken = vec![false; catalog.len()];
+    let mut matched: Vec<Option<usize>> = results
+        .iter()
+        .map(|result| {
+            let location = result.location.as_deref()?;
+            let index = catalog
+                .iter()
+                .enumerate()
+                .position(|(index, entry)| !taken[index] && named(entry, result) && declared_at(entry, location))?;
+            taken[index] = true;
+            Some(index)
+        })
+        .collect();
+    for (result, matched) in results.iter().zip(&mut matched) {
+        if matched.is_some() {
+            continue;
+        }
+        let unclaimed = catalog.iter().enumerate().position(|(index, entry)| !taken[index] && named(entry, result));
+        if let Some(index) = unclaimed {
+            taken[index] = true;
+        }
+        *matched = unclaimed.or_else(|| catalog.iter().position(|entry| named(entry, result)));
+    }
+    matched.into_iter().map(|index| index.map(|index| &catalog[index])).collect()
+}
+
+/// Whether node's `location` (`/root/src/a.test.ts:4:1`) is this entry's
+/// line.
+fn declared_at(entry: &TestCase, location: &str) -> bool {
+    let Some((file, line)) = location.rsplit_once(':').and_then(|(rest, _column)| rest.rsplit_once(':')) else {
+        return false;
+    };
+    line.parse() == Ok(entry.line) && (file == entry.path || file.ends_with(&format!("/{}", entry.path)))
 }
 
 /// What a TAP name reads as, for a result no catalog entry claims.
@@ -150,6 +189,8 @@ struct TapResult {
     status: TestStatus,
     duration_ms: f64,
     message: Option<String>,
+    /// Where the test is declared (`path:line:column`), when node says.
+    location: Option<String>,
 }
 
 fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
@@ -167,6 +208,8 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
     let error_re = ERROR_HEAD.get_or_init(|| Regex::new(r"^\s*error: \|-?$").expect("static"));
     static KIND: OnceLock<Regex> = OnceLock::new();
     let kind_re = KIND.get_or_init(|| Regex::new(r"^\s*type:\s*'([a-z]+)'").expect("static"));
+    static LOCATION: OnceLock<Regex> = OnceLock::new();
+    let location_re = LOCATION.get_or_init(|| Regex::new(r"^\s*location:\s*'(.*)'\s*$").expect("static"));
 
     let lines: Vec<&str> = stdout.split('\n').collect();
     let mut results = Vec::new();
@@ -185,6 +228,7 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
         };
         let mut duration_ms = 0.0;
         let mut message: Option<String> = None;
+        let mut location: Option<String> = None;
         // A `describe` block reports its own aggregate row (type: 'suite');
         // its children are the results, the aggregate is bookkeeping.
         let mut is_suite = false;
@@ -199,6 +243,10 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
             }
             if let Some(kind) = kind_re.captures(inner) {
                 is_suite = kind.get(1).is_some_and(|m| m.as_str() == "suite");
+            }
+            if let Some(found) = location_re.captures(inner) {
+                // A YAML single-quoted string: `''` is one quote.
+                location = found.get(1).map(|m| m.as_str().replace("''", "'"));
             }
             if let Some(duration) = duration_re.captures(inner) {
                 if let Some(value) = duration.get(1).and_then(|m| m.as_str().parse().ok()) {
@@ -239,6 +287,7 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
             } else {
                 None
             },
+            location,
         });
     }
     results
@@ -592,13 +641,12 @@ async fn run_tests(
     }
     let mut counts = (0u32, 0u32, 0u32);
     let mut reported = std::collections::HashSet::new();
-    for result in &results {
+    for (result, matched) in results.iter().zip(catalog_entries(catalog, &results)) {
         match result.status {
             TestStatus::Passed => counts.0 += 1,
             TestStatus::Failed => counts.1 += 1,
             _ => counts.2 += 1,
         }
-        let matched = catalog_entry(catalog, &result.name);
         if let Some(matched) = matched {
             reported.insert(matched.test_id.clone());
         }
@@ -878,15 +926,67 @@ ok 4 - tab\\there
         assert_eq!(catalog.len(), 4);
         let results = parse_tap_output(ESCAPED_TAP);
         assert_eq!(results.len(), 4);
-        for (result, line) in results.iter().zip(2..) {
-            let entry = catalog_entry(&catalog, &result.name)
-                .unwrap_or_else(|| panic!("no catalog row for {:?}", result.name));
+        for ((result, entry), line) in results.iter().zip(catalog_entries(&catalog, &results)).zip(2..) {
+            let entry = entry.unwrap_or_else(|| panic!("no catalog row for {:?}", result.name));
             assert_eq!(entry.line, line, "{:?}", result.name);
         }
         assert_eq!(catalog[1].name, "C:\\tmp");
         assert_eq!(catalog[2].name, "line\nbreak");
         assert_eq!(tap_unescape("parses a\\#b"), "parses a#b");
         assert_eq!(tap_unescape("C:\\\\tmp"), "C:\\tmp");
+    }
+
+    /// Verbatim from node 24: `'a\nb'` and `'a\\nb'` both print `a\\nb`;
+    /// only the failure says where it is.
+    const COLLIDING_TAP: &str = r#"TAP version 13
+# Subtest: a\\nb
+ok 1 - a\\nb
+  ---
+  duration_ms: 0.535212
+  type: 'test'
+  ...
+# Subtest: a\\nb
+not ok 2 - a\\nb
+  ---
+  duration_ms: 5.715888
+  type: 'test'
+  location: '/ws/it''s/src/s.test.mjs:4:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    The expression evaluated to a falsy value:
+
+      assert.ok(false)
+
+  code: 'ERR_ASSERTION'
+  ...
+1..2
+"#;
+
+    #[test]
+    fn tests_whose_tap_names_collide_keep_their_own_results() {
+        let catalog = |source: &str| {
+            discover_ts_tests(&[crate::protocol::ProjectFile {
+                path: "s.test.mjs".into(),
+                uri: String::new(),
+                source: source.into(),
+            }])
+        };
+        let results = parse_tap_output(COLLIDING_TAP);
+        assert_eq!(results[1].location.as_deref(), Some("/ws/it's/src/s.test.mjs:4:1"));
+        let lines = |catalog: &[TestCase]| -> Vec<Option<u32>> {
+            catalog_entries(catalog, &results).iter().map(|entry| entry.map(|entry| entry.line)).collect()
+        };
+        // The passing test first, as node ran it.
+        let passing_first = catalog("import test from 'node:test';\nimport assert from 'node:assert';\ntest('a\\nb', () => {});\ntest('a\\\\nb', () => { assert.ok(false) });\n");
+        assert_eq!(lines(&passing_first), [Some(3), Some(4)]);
+        // The failure is found at its line even when its twin comes after
+        // it in the catalog (another file's, run later).
+        let mut failing_first = passing_first.clone();
+        failing_first.reverse();
+        assert_eq!(lines(&failing_first), [Some(3), Some(4)]);
+        // One declaration, run in a loop: every result is its.
+        let looped = catalog("for (const i of [1, 2]) {\n  test('a\\nb', () => {});\n}\n");
+        assert_eq!(lines(&looped), [Some(2), Some(2)]);
     }
 }
 
