@@ -116,25 +116,67 @@ fn renderPreview(writer: *std.Io.Writer, value_ptr: anytype) !void {
     }
 }
 
+/// Types with no runtime representation (`type`, enum literals, `null`, a
+/// struct holding one): `const T = @TypeOf(x);` is a valid local, but a
+/// pointer to it cannot be read at runtime, so a probe on it was a compile
+/// error injected into valid code. Pointers are not followed: one is
+/// runtime unless its child is, and recursing could loop on `*Self`.
+fn comptimeOnly(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .type, .comptime_int, .comptime_float, .enum_literal, .null, .undefined, .@"fn", .noreturn, .@"opaque" => true,
+        .pointer => |pointer| switch (@typeInfo(pointer.child)) {
+            .type, .comptime_int, .comptime_float, .enum_literal => true,
+            else => false,
+        },
+        .array => |array| comptimeOnly(array.child),
+        .optional => |optional| comptimeOnly(optional.child),
+        .error_union => |error_union| comptimeOnly(error_union.payload),
+        .@"struct" => |structure| inline for (structure.fields) |field| {
+            if (!field.is_comptime and comptimeOnly(field.type)) break true;
+        } else false,
+        .@"union" => |tagged| inline for (tagged.fields) |field| {
+            if (comptimeOnly(field.type)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// The runtime integer a comptime integer is shown as, or null when no
+/// 128-bit integer holds it (`1 << 200`): such a value is simply not shown.
+fn IntCarrier(comptime value: comptime_int) ?type {
+    if (std.math.minInt(i128) <= value and value <= std.math.maxInt(i128)) return i128;
+    if (0 <= value and value <= std.math.maxInt(u128)) return u128;
+    return null;
+}
+
+// The `pub inline` entry points below stay inline only for what needs the
+// call site: `@inComptime()` and materialising comptime numbers. The
+// formatting lives in ordinary functions, so their buffers (~70 KB) take
+// stack once, at the innermost call, instead of in every frame of the
+// user's function: a 200-deep recursion with two probes overflowed.
 pub inline fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
-        .comptime_int => {
-            const materialized: i128 = value;
+        // `const limit = 1 << 200;` named by a loop condition is valid
+        // Zig, and forcing it into `i128` was a compile error: past what a
+        // 128-bit integer holds the marker carries no value.
+        .comptime_int => if (comptime IntCarrier(value)) |Carrier| {
+            const materialized: Carrier = value;
             emitLogSourceLoop(meta, &materialized);
-        },
+        } else logSource(.{ .file_id = meta.file_id, .line = meta.line, .column = meta.column }),
         .comptime_float => {
             const materialized: f128 = value;
             emitLogSourceLoop(meta, &materialized);
         },
         else => {
+            if (comptime comptimeOnly(@TypeOf(value))) return logSource(.{ .file_id = meta.file_id, .line = meta.line, .column = meta.column });
             const materialized = value;
             emitLogSourceLoop(meta, &materialized);
         },
     }
 }
 
-inline fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void {
+fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void {
     var value_buffer: [MAX_PREVIEW]u8 = undefined;
     var value_writer: std.Io.Writer = .fixed(&value_buffer);
     renderPreview(&value_writer, value_ptr) catch {
@@ -163,8 +205,8 @@ inline fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void
 pub inline fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
-        .comptime_int => {
-            const materialized: i128 = value;
+        .comptime_int => if (comptime IntCarrier(value)) |Carrier| {
+            const materialized: Carrier = value;
             emit(probe_id, &materialized, meta);
         },
         .comptime_float => {
@@ -172,6 +214,7 @@ pub inline fn probe(comptime probe_id: []const u8, value: anytype, comptime meta
             emit(probe_id, &materialized, meta);
         },
         else => {
+            if (comptime comptimeOnly(@TypeOf(value))) return;
             const materialized = value;
             emit(probe_id, &materialized, meta);
         },
@@ -220,7 +263,7 @@ fn appendLayout(event_writer: *std.Io.Writer, value_ptr: anytype) !void {
     }
 }
 
-inline fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
+fn emit(comptime probe_id: []const u8, value_ptr: anytype, comptime meta: ProbeMeta) void {
     var preview_buffer: [MAX_PREVIEW]u8 = undefined;
     var preview_writer: std.Io.Writer = .fixed(preview_buffer[0 .. MAX_PREVIEW - 8]);
     var truncated = false;
@@ -336,4 +379,39 @@ test "preview truncates through bounded writer" {
     var buffer: [32]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try std.testing.expectError(error.WriteFailed, renderPreview(&writer, &large));
+}
+
+test "comptime-only types are recognised" {
+    const Kind = enum { fast, slow };
+    inline for (.{ type, comptime_int, @TypeOf(.fast), @TypeOf(null), struct { t: type }, ?type, [2]type }) |T| {
+        try std.testing.expect(comptimeOnly(T));
+    }
+    inline for (.{ u8, []const u8, *const fn () void, Kind, struct { next: ?*@This() }, struct { comptime t: type = u8, x: i32 } }) |T| {
+        try std.testing.expect(!comptimeOnly(T));
+    }
+}
+
+test "probes of comptime-only values compile and observe nothing" {
+    // `const T = @TypeOf(x);` instrumented was "cannot load comptime-only
+    // type 'type'" in a valid program.
+    const x: u16 = 7;
+    const T = @TypeOf(x);
+    probe("0123456789abcdef0123456789abcdef", T, .{ .line = 1, .column = 1, .name = "T" });
+    probe("0123456789abcdef0123456789abcdef", .fast, .{ .line = 1, .column = 1, .name = "mode" });
+    // Compiled, not run: it would print a plain log marker to stderr.
+    var emit_marker = false;
+    _ = &emit_marker;
+    if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "std" }, std);
+}
+
+test "comptime integers past 128 bits compile and observe nothing" {
+    try std.testing.expectEqual(i128, IntCarrier(-1).?);
+    try std.testing.expectEqual(u128, IntCarrier(std.math.maxInt(u128)).?);
+    try std.testing.expect(IntCarrier(1 << 200) == null);
+    try std.testing.expect(IntCarrier(std.math.minInt(i128) - 1) == null);
+    const big = 1 << 200;
+    probe("0123456789abcdef0123456789abcdef", big, .{ .line = 1, .column = 1, .name = "big" });
+    var emit_marker = false;
+    _ = &emit_marker;
+    if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "big" }, big);
 }

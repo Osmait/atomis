@@ -9,7 +9,7 @@ import { loadActiveWorkspace, saveActiveWorkspace } from "../../shared/stores/wo
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear(); });
 
 function mount(persistent = false, scratch?: { input: string; dependencies: Dependency[] }) {
-  const old = { sessionId: "old", language: "py", documentUri: "file:///old/main.py", initialSource: "original",
+  const old = { sessionId: "old", authToken: "old-token", language: "py", documentUri: "file:///old/main.py", initialSource: "original",
     ...(persistent ? {workspace: {id: "original-workspace", name: "My work"}} : {}),
   } as CreateSessionResponse;
   const filesRef = {current: [
@@ -33,7 +33,7 @@ test("scratch recovery restores every file and resets the runtime version", asyn
   const {rendered, options}=mount();
   const created={sessionId:"new",language:"py",files:options.filesRef.current,initialSource:"local edits",documentUri:"file:///new/main.py"};
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
-  await act(()=>rendered.result.current.recoverSession(true));
+  await act(()=>rendered.result.current.recoverSession(["main.py"]));
   const body=JSON.parse(fetch.mock.calls[0]?.[1].body ?? "{}");
   expect(body.files.map((file: {path:string})=>file.path)).toEqual(["main.py","lib/helper.py","input.txt"]);
   expect(body.files[0].source).toBe("local edits");
@@ -41,30 +41,38 @@ test("scratch recovery restores every file and resets the runtime version", asyn
   expect(options.versionRef.current).toBe(1);
 });
 
-test("dirty persistent recovery creates a separate workspace before reopening",async()=>{
+test("dirty persistent recovery reopens the same workspace and keeps the unsaved files on screen",async()=>{
   const {rendered, options}=mount(true);
-  const created={sessionId:"new",language:"py",files:options.filesRef.current,workspace:{id:"recovery-copy"}};
-  const fetch=vi.fn().mockResolvedValueOnce({ok:true,json:()=>Promise.resolve({workspace:{id:"recovery-copy"}})})
-    .mockResolvedValueOnce({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
-  await act(()=>rendered.result.current.recoverSession(true));
-  expect(fetch.mock.calls[0]?.[0]).toBe("/api/workspaces");
-  expect(JSON.parse(fetch.mock.calls[0]?.[1].body).name).toBe("My work (recovered)");
-  expect(JSON.parse(fetch.mock.calls[1]?.[1].body)).toEqual({language:"py",workspace:"recovery-copy"});
+  const served=[
+    {path:"main.py",uri:"file:///new/main.py",source:"server copy"},
+    {path:"lib/helper.py",uri:"file:///new/lib/helper.py",source:"server helper"},
+    {path:"gone.py",uri:"file:///new/gone.py",source:"deleted locally"},
+  ];
+  const created={sessionId:"new",language:"py",documentUri:"file:///new/main.py",files:served,workspace:{id:"original-workspace"}};
+  const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
+  await act(()=>rendered.result.current.recoverSession(["main.py","gone.py","input.txt"]));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace",continues:{sessionId:"old",authToken:"old-token"}});
+  expect(options.setProjectFiles).toHaveBeenCalledWith([
+    {path:"lib/helper.py",uri:"file:///new/lib/helper.py",source:"server helper"},
+    {path:"main.py",uri:"file:///new/main.py",source:"local edits"},
+    {path:"input.txt",uri:"file:///new/input.txt",source:"my data"},
+  ]);
 });
 
 test("a clean persistent session reopens the existing workspace",async()=>{
   const {rendered, options}=mount(true);
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve({sessionId:"new",language:"py",files:options.filesRef.current})});
   vi.stubGlobal("fetch",fetch);
-  await act(()=>rendered.result.current.recoverSession(false));
+  await act(()=>rendered.result.current.recoverSession([]));
   expect(fetch).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace"});
+  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace",continues:{sessionId:"old",authToken:"old-token"}});
 });
 
 test("a failed recovery preserves the local files and old session for retry",async()=>{
   const {rendered, options, old}=mount();
   vi.stubGlobal("fetch",vi.fn().mockResolvedValue({ok:false,status:503}));
-  await act(async()=>{await expect(rendered.result.current.recoverSession(true)).rejects.toThrow("503")});
+  await act(async()=>{await expect(rendered.result.current.recoverSession(["main.py"])).rejects.toThrow("503")});
   expect(options.sessionRef.current).toBe(old);
   expect(options.setProjectFiles).not.toHaveBeenCalled();
   expect(options.closeRuntime).not.toHaveBeenCalled();
@@ -76,7 +84,7 @@ test("scratch recovery carries the Input and the dependencies the session had", 
   const {rendered, options}=mount(false, {input: "3 4\n", dependencies: [{name: "requests", version: "==2.32.5"}, ...deps]});
   const created={sessionId:"new",language:"py",files:options.filesRef.current,initialSource:"local edits",documentUri:"file:///new/main.py"};
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve(created)});vi.stubGlobal("fetch",fetch);
-  await act(()=>rendered.result.current.recoverSession(false));
+  await act(()=>rendered.result.current.recoverSession([]));
   const body=JSON.parse(fetch.mock.calls[0]?.[1].body ?? "{}");
   expect(body.input).toBe("3 4\n");
   // The server refuses more than 16, and the whole request with them.
@@ -102,8 +110,8 @@ test("a persistent workspace keeps its own Input and manifest", async()=>{
   const {rendered, options}=mount(true, {input: "typed", dependencies: [{name: "requests", version: ""}]});
   const fetch=vi.fn().mockResolvedValue({ok:true,json:()=>Promise.resolve({sessionId:"new",language:"py",files:options.filesRef.current})});
   vi.stubGlobal("fetch",fetch);
-  await act(()=>rendered.result.current.recoverSession(false));
-  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace"});
+  await act(()=>rendered.result.current.recoverSession([]));
+  expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace",continues:{sessionId:"old",authToken:"old-token"}});
 });
 
 const unknownWorkspace = {ok:false,status:500,json:()=>Promise.resolve({error:"Unknown workspace"})};

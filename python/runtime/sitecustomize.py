@@ -72,12 +72,20 @@ def _probe(probe_id, line, column, name, value):
 
 
 def _stream(fd):
-    return sys.stdout if fd == 1 else sys.stderr
+    """The stream a marker belongs on, or None while the program has swapped
+    it out: a marker written into `contextlib.redirect_stdout`'s StringIO
+    became part of what the program captured, changing its own logic."""
+    if fd == 1:
+        return sys.stdout if sys.stdout is sys.__stdout__ else None
+    return sys.stderr if sys.stderr is sys.__stderr__ else None
 
 
 def _log(fd, file_id, line, column):
+    stream = _stream(fd)
+    if stream is None:
+        return
     try:
-        _stream(fd).write(
+        stream.write(
             f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}"
         )
     except Exception:  # noqa: BLE001
@@ -85,6 +93,9 @@ def _log(fd, file_id, line, column):
 
 
 def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    stream = _stream(fd)
+    if stream is None:
+        return
     preview = _preview_of(value)
     preview, _ = _truncate(preview)
     # The marker travels in-band on stdout: a preview carrying the marker's
@@ -96,7 +107,7 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
         .replace("\n", "\\n")
     )
     try:
-        _stream(fd).write(
+        stream.write(
             f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
             f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
         )

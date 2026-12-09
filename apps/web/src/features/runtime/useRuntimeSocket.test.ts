@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
-import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES } from "@atomis/protocol";
+import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE } from "@atomis/protocol";
 import {
 	runtimeLimitRefusal,
 	HIDDEN_PAUSE_MS,
@@ -50,9 +50,9 @@ class FakeWebSocket {
 		this.readyState = FakeWebSocket.OPEN;
 		for (const handler of this.listeners.get("open") ?? []) handler({});
 	}
-	disconnects(): void {
+	disconnects(code = 1006): void {
 		this.readyState = 3;
-		for (const handler of this.listeners.get("close") ?? []) handler({});
+		for (const handler of this.listeners.get("close") ?? []) handler({ code });
 	}
 	receives(event: object): void {
 		for (const handler of this.listeners.get("message") ?? []) handler({data: JSON.stringify(event)});
@@ -66,15 +66,18 @@ interface MountExtras {
 	onIdlePause?: (languages: Language[]) => void;
 	lspClientsRef?: { current: Record<string, { dispose: () => void }> };
 	handleRuntimeEvent?: (event: RuntimeServerEvent) => void;
+	workspace?: string;
+	setStatus?: (status: string) => void;
 }
 
-function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: MountExtras = {}) {
+function mount(onSessionExpired?: (dirty: readonly string[]) => Promise<void>, extras: MountExtras = {}) {
 	vi.stubGlobal("WebSocket", FakeWebSocket as never);
 	FakeWebSocket.instances = [];
 	const session = {
 		sessionId: "s".repeat(32),
 		authToken: "t",
 		initialSource: "initial",
+		...(extras.workspace ? { workspace: { id: extras.workspace, name: "W" } } : {}),
 	} as never as CreateSessionResponse;
 	const files = [{ path: "main.zig", uri: "u", source: "edited" }];
 	const revisionRef = { current: undefined as number | undefined };
@@ -87,13 +90,13 @@ function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: M
 			versionRef: { current: 1 },
 			revisionRef,
 			lspClientsRef: (extras.lspClientsRef ?? { current: {} }) as never,
-			setStatus: () => {},
+			setStatus: extras.setStatus ?? (() => {}),
 			...(onSessionExpired ? { onSessionExpired } : {}),
 			...(extras.busyRef ? { busyRef: extras.busyRef } : {}),
 			...(extras.onIdlePause ? { onIdlePause: extras.onIdlePause } : {}),
 	};
 	const rendered = renderHook(() => useRuntimeSocket(options));
-	return { rendered, revisionRef, socket: () => FakeWebSocket.instances.at(-1) };
+	return { rendered, options, revisionRef, socket: () => FakeWebSocket.instances.at(-1) };
 }
 
 const parsed = (socket: FakeWebSocket | undefined) =>
@@ -133,7 +136,53 @@ describe("useRuntimeSocket", () => {
 		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "keep me"}));
 		act(() => socket()?.disconnects());
 		await act(() => vi.advanceTimersByTimeAsync(1000));
-		expect(recover).toHaveBeenCalledWith(true);
+		// The open handler's push of the entry (version 2) was never saved either.
+		expect(recover).toHaveBeenCalledWith(["main.zig", "helper.zig"]);
+	});
+
+	test("a refused edit is not unsaved work", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		const recover = vi.fn().mockResolvedValue(undefined);
+		const { rendered, socket } = mount(recover);
+		act(() => socket()?.opens());
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "stale"}));
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 9}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith([]);
+	});
+
+	test("a workspace session that expired replays its unsaved edits into the one that reopens it", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		const reopening = { run: (): void => {} };
+		const recover = vi.fn(() => { reopening.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopening.run = () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		};
+		act(() => socket()?.opens());
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "keep me", baseRevision: 4}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["helper.zig"]);
+		// Typed while the replacement opens: newer than the replay.
+		// Version 4: two earlier keystrokes were coalesced away.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "helper.zig", source: "newer", baseRevision: 4}));
+		act(() => socket()?.opens());
+		const replayed = parsed(socket()).filter(m => m.type === "document.update");
+		expect(replayed).toEqual([
+			expect.objectContaining({ sessionId: "n".repeat(32), version: 2, path: "helper.zig", source: "keep me", baseRevision: 4 }),
+			expect.objectContaining({ sessionId: "n".repeat(32), version: 3, path: "helper.zig", source: "newer" }),
+		]);
+		// The next run is asked at the server's current version.
+		expect(options.versionRef.current).toBe(3);
 	});
 
 	test("acknowledged edits do not require a recovery copy", async () => {
@@ -145,7 +194,117 @@ describe("useRuntimeSocket", () => {
 		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
 		act(() => socket()?.disconnects());
 		await act(() => vi.advanceTimersByTimeAsync(1000));
-		expect(recover).toHaveBeenCalledWith(false);
+		expect(recover).toHaveBeenCalledWith([]);
+	});
+
+	test("every open asks for the dependency catalog, and installs wait out a reconnect", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 200}));
+		const { rendered, socket } = mount(vi.fn().mockResolvedValue(undefined));
+		act(() => socket()?.opens());
+		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
+		act(() => socket()?.disconnects());
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "requests"}));
+		// Refused here: the server would answer with no completion event.
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "foo bar"}));
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "flask"}));
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		act(() => socket()?.opens());
+		const adds = () => parsed(socket()).filter(m => m.type === "deps.add").map(m => (m as {name?: string}).name);
+		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
+		// One at a time: the server refuses the next while one runs.
+		expect(adds()).toEqual(["requests"]);
+		act(() => socket()?.receives({type: "deps.state", state: "installing"}));
+		expect(adds()).toEqual(["requests"]);
+		act(() => socket()?.receives({type: "deps.state", state: "idle"}));
+		expect(adds()).toEqual(["requests", "flask"]);
+	});
+
+	test("an edit too large to send stays unsaved without taking a version", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		let reopen = { run: (): void => {} };
+		const recover = vi.fn(() => { reopen.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopen = { run: () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		} };
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "big.zig", source: huge}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["big.zig"]);
+		act(() => socket()?.opens());
+		// Nothing sent for it, and the next run is asked at the server's version.
+		expect(parsed(socket()).filter(m => m.type === "document.update")).toEqual([]);
+		expect(options.versionRef.current).toBe(1);
+		// Still unsaved: a second expiry recovers it again.
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenLastCalledWith(["big.zig"]);
+	});
+
+	test("a file shrunk while the replacement connects is saved, not left unsaved", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		let reopen = { run: (): void => {} };
+		const recover = vi.fn(() => { reopen.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopen = { run: () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		} };
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "big.zig", source: huge}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["big.zig"]);
+		// Shrunk before the new socket opens.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 2, path: "big.zig", source: "small"}));
+		act(() => socket()?.opens());
+		expect(parsed(socket()).filter(m => m.type === "document.update")).toEqual([
+			expect.objectContaining({ path: "big.zig", source: "small", version: 2 }),
+		]);
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		// Saved: nothing is left to carry over a further expiry.
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenLastCalledWith([]);
+	});
+
+	test("a catalog never replaces text the server does not have", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		(options.filesRef.current as { path: string; source: string }[]).push(
+			{ path: "big.zig", source: "local big" }, { path: "clash.zig", source: "local clash" });
+		act(() => socket()?.opens());
+		const huge = "é".repeat(MAX_SOURCE_BYTES / 2 + 1);
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 5, path: "helper.zig", source: huge}));
+		// Renamed: the record of the oversized text follows the file.
+		act(() => rendered.result.current.sendRuntime({type: "file.rename", version: 6, path: "helper.zig", newPath: "big.zig"}));
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 6}));
+		// Refused: never sent again, but still not the server's text.
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 7, path: "clash.zig", source: "local clash"}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 7}));
+		act(() => socket()?.receives({type: "project.files", documentVersion: 7, files: [
+			{ path: "big.zig", uri: "u", source: "" },
+			{ path: "clash.zig", uri: "u", source: "theirs" },
+			{ path: "new.zig", uri: "u", source: "added" },
+		]}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string; source: string }[] };
+		expect(Object.fromEntries(catalog.files.map(file => [file.path, file.source]))).toEqual({
+			// main.zig: the open pushed it, and nothing confirmed it yet.
+			"main.zig": "edited", "big.zig": "local big", "clash.zig": "local clash", "new.zig": "added",
+		});
 	});
 
 	test("a network failure retries instead of treating the session as expired", async () => {
@@ -159,6 +318,46 @@ describe("useRuntimeSocket", () => {
 		expect(recover).not.toHaveBeenCalled();
 		expect(FakeWebSocket.instances).toHaveLength(2);
 	});
+	test("a socket a newer connection replaced does not reconnect to take the session back", async () => {
+		vi.useFakeTimers();
+		const fetch = vi.fn();
+		vi.stubGlobal("fetch", fetch);
+		const setStatus = vi.fn();
+		const handleRuntimeEvent = vi.fn();
+		const { socket, options } = mount(vi.fn().mockResolvedValue(undefined), { setStatus, handleRuntimeEvent });
+		options.versionRef.current = 7;
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(RUNTIME_REPLACED_CLOSE_CODE));
+		// Its run was stopped with it: the tab must not go on showing it.
+		expect(handleRuntimeEvent).toHaveBeenCalledWith({ type: "run.state", documentVersion: options.versionRef.current, state: "cancelled" });
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("reload"));
+	});
+
+	test("a replaced socket stays down through an idle pause and the wake after it", async () => {
+		vi.useFakeTimers();
+		const { rendered, options, socket } = mount();
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(RUNTIME_REPLACED_CLOSE_CODE));
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
+		act(() => hide(false));
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		// Nor does a re-render that re-runs the connection effect.
+		act(() => rendered.rerender());
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		// A different session is a fresh start.
+		act(() => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32),
+			} as never as CreateSessionResponse;
+			rendered.rerender();
+		});
+		expect(FakeWebSocket.instances).toHaveLength(2);
+	});
+
 	test("messages sent while connecting queue and flush on open, in order", () => {
 		const { rendered, socket } = mount();
 		act(() => {

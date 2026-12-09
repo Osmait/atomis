@@ -4,7 +4,9 @@
 // readable type name extracted from __PRETTY_FUNCTION__.
 #pragma once
 
+#include <atomic>
 #include <cstdio>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -51,7 +53,8 @@ inline void json_escape(std::string &out, std::string_view in) {
 inline void emit(const char *id, int line, int col, const char *name,
                  std::string_view type, std::string_view preview,
                  bool truncated, int size, int align, int bits) {
-	static int sequence = 0;
+	// Threads probing at once share the counter.
+	static std::atomic<int> sequence{0};
 	std::string record = "{\"protocolVersion\":1,\"kind\":\"probe_value\","
 	                     "\"probeId\":\"";
 	record += id;
@@ -70,10 +73,21 @@ inline void emit(const char *id, int line, int col, const char *name,
 		record += ",\"truncated\":";
 	} else record += "\",\"truncated\":";
 	record += truncated ? "true" : "false";
-	record += ",\"sequence\":" + std::to_string(sequence++) + "}\n";
+	const int number = sequence.fetch_add(1, std::memory_order_relaxed);
+	record += ",\"sequence\":" + std::to_string(number) + "}\n";
 	const auto written = write(3, record.data(), record.size());
 	(void)written;
 }
+
+template <class T>
+constexpr bool is_char_array =
+    std::extent_v<T> > 0 && std::rank_v<T> == 1 &&
+    // A volatile array cannot be read through `const char *`; it keeps
+    // the general path.
+    !std::is_volatile_v<std::remove_extent_t<T>> &&
+    (std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, char> ||
+     std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, signed char> ||
+     std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, unsigned char>);
 
 template <class T> std::string preview_of(const T &value, bool &truncated) {
 	std::ostringstream out;
@@ -81,6 +95,14 @@ template <class T> std::string preview_of(const T &value, bool &truncated) {
 	// them as hex/bin; bool keeps its 1/0 rendering via the generic branch.
 	if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>)
 		out << +value;
+	// A char array would decay to a C string, and nothing promises a NUL
+	// inside it: its text stops at the first NUL or at its declared length.
+	else if constexpr (is_char_array<T>) {
+		const auto *chars = reinterpret_cast<const char *>(value);
+		std::size_t length = 0;
+		while (length < std::extent_v<T> && chars[length] != '\0') ++length;
+		out.write(chars, static_cast<std::streamsize>(length));
+	}
 	else if constexpr (requires(std::ostream &os) { os << value; }) out << value;
 	else out << "<no operator<<>";
 	std::string text = out.str();
@@ -105,8 +127,41 @@ void __atomis_probe(const char *id, int line, int col, const char *name,
 	                truncated, int(sizeof(T)), int(alignof(T)), bits);
 }
 
+namespace __atomis {
+
+// Markers go through C stdio, which the constructor above unbuffers. After
+// `std::ios::sync_with_stdio(false)` std::cout keeps its own buffer, so the
+// text a marker follows would arrive after it; flushing first keeps the order
+// in both modes (printf output is already out by then).
+//
+// The flush must add nothing the program did not do before: no exception
+// (a stream with `exceptions(badbit)` whose sync fails keeps its badbit),
+// and no recursion (a custom streambuf whose sync() calls printf, which
+// is instrumented, would flush again from inside its own flush).
+inline void flush_quietly(std::ostream &stream) {
+	static thread_local bool flushing = false;
+	if (flushing) return;
+	flushing = true;
+	try {
+		stream.flush();
+	} catch (...) {
+	}
+	flushing = false;
+}
+
+inline std::FILE *marker_stream(int fd) {
+	if (fd == 1) {
+		flush_quietly(std::cout);
+		return stdout;
+	}
+	flush_quietly(std::cerr);
+	return stderr;
+}
+
+} // namespace __atomis
+
 inline void __atomis_log(int fd, int file_id, int line, int col) {
-	std::fprintf(fd == 1 ? stdout : stderr, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",
+	std::fprintf(__atomis::marker_stream(fd), "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f",
 	             file_id, line, col);
 }
 
@@ -115,7 +170,7 @@ void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
                         int loop_col, const char *variable, const T &value) {
 	bool truncated = false;
 	const std::string preview = __atomis::preview_of(value, truncated);
-	std::fprintf(fd == 1 ? stdout : stderr,
+	std::fprintf(__atomis::marker_stream(fd),
 	             "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id, line,
 	             col, loop_line, loop_col, variable, preview.c_str());
 }

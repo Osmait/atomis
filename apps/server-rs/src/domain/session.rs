@@ -131,6 +131,8 @@ pub struct Session {
     pub probes: Mutex<Vec<ProbeDescriptor>>,
     pub support: HashMap<Language, LanguageSupport>,
     pub runtime_connected: AtomicBool,
+    /// Which runtime socket holds the session: the newest one to attach.
+    pub runtime_seat: RuntimeSeat,
     /// Bumped every time a runtime socket attaches. A disconnect schedules
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
@@ -457,6 +459,19 @@ impl Session {
     }
 }
 
+/// How many destroyed sessions are remembered per workspace for a
+/// replacement to continue. Per workspace, so sessions of other workspaces
+/// never push out the proof one of its own tabs still needs: evicting it
+/// takes this many sessions of the same workspace retiring after it.
+const MAX_RETIRED_PER_WORKSPACE: usize = 32;
+
+struct Retired {
+    id: String,
+    token: String,
+    /// The replacement that claimed it last.
+    successor: Option<String>,
+}
+
 struct PortReservation<'a> {
     ports: &'a std::sync::Mutex<std::collections::HashSet<u16>>,
     port: u16,
@@ -468,6 +483,52 @@ impl Drop for PortReservation<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.port);
+    }
+}
+
+/// Who holds a session's runtime socket. The newest connection wins: a
+/// tablet that lost its network asleep leaves a half-open socket behind —
+/// no FIN, no RST, the server's read never returns — and refusing the
+/// socket it opens on waking would lock it out of its own session until
+/// TCP gave up on the old one, many minutes later.
+#[derive(Default)]
+pub struct RuntimeSeat {
+    /// The connection holding the seat, or the one waiting to take it.
+    holder: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Held by a connection from taking the seat until it has torn down,
+    /// so the next one never runs alongside the last one's teardown.
+    lease: Arc<Mutex<()>>,
+}
+
+/// A connection's hold on the seat; dropping it lets the next one in.
+pub struct RuntimeLease {
+    /// Cancelled when a newer connection takes the seat.
+    pub replaced: tokio_util::sync::CancellationToken,
+    _lease: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RuntimeSeat {
+    /// Takes the seat from whoever holds it: tells that connection it was
+    /// replaced, then waits until it has let go. `None` when a newer
+    /// connection took over while this one was still waiting.
+    pub async fn take(&self) -> Option<RuntimeLease> {
+        let replaced = tokio_util::sync::CancellationToken::new();
+        let previous = self
+            .holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(replaced.clone());
+        if let Some(previous) = previous {
+            previous.cancel();
+        }
+        let lease = tokio::select! {
+            lease = Arc::clone(&self.lease).lock_owned() => lease,
+            () = replaced.cancelled() => return None,
+        };
+        if replaced.is_cancelled() {
+            return None;
+        }
+        Some(RuntimeLease { replaced, _lease: lease })
     }
 }
 
@@ -491,6 +552,9 @@ impl Drop for LspAttachment {
 
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Workspace sessions destroyed lately. A replacement proves it
+    /// continues one with the old token.
+    retired: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Retired>>>,
     /// Ports picked for sessions still being created: they are not in
     /// `sessions` until the scaffold is done, and a concurrent create must
     /// not pick the same one.
@@ -578,6 +642,7 @@ impl SessionManager {
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
+            retired: std::sync::Mutex::new(HashMap::new()),
             reserved_ports: std::sync::Mutex::new(std::collections::HashSet::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
@@ -608,7 +673,7 @@ impl SessionManager {
                 })
                 .map(|session| session.id.clone())
                 .collect();
-            ids.into_iter().map(|id| { let session = sessions.remove(&id); (id, session) }).collect()
+            ids.into_iter().map(|id| { let session = self.take_locked(&mut sessions, &id); (id, session) }).collect()
         };
         let mut ids = Vec::with_capacity(reaped.len());
         for (id, session) in reaped {
@@ -892,6 +957,7 @@ impl SessionManager {
             probes: Mutex::new(Vec::new()),
             support,
             runtime_connected: AtomicBool::new(false),
+            runtime_seat: RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: now_ms(),
@@ -967,8 +1033,27 @@ impl SessionManager {
         self.sessions.lock().await.len()
     }
 
+    /// Takes a session out of the map, retiring a workspace one in the
+    /// same step: from the moment it answers 404, a replacement can prove
+    /// it continues it. Called with the map locked.
+    fn take_locked(&self, sessions: &mut HashMap<String, Arc<Session>>, id: &str) -> Option<Arc<Session>> {
+        let session = sessions.remove(id)?;
+        if let Some(workspace) = &session.workspace_id {
+            let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = retired.entry(workspace.clone()).or_default();
+            if retired.len() >= MAX_RETIRED_PER_WORKSPACE {
+                retired.pop_front();
+            }
+            retired.push_back(Retired { id: session.id.clone(), token: session.token.clone(), successor: None });
+        }
+        Some(session)
+    }
+
     pub async fn destroy(&self, id: &str) {
-        let session = self.sessions.lock().await.remove(id);
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            self.take_locked(&mut sessions, id)
+        };
         Self::clean_up(id, session).await;
     }
 
@@ -987,10 +1072,15 @@ impl SessionManager {
             if !idle {
                 return false;
             }
-            sessions.remove(id)
+            self.take_locked(&mut sessions, id)
         };
         Self::clean_up(id, session).await;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn register(&self, session: Arc<Session>) {
+        self.sessions.lock().await.insert(session.id.clone(), session);
     }
 
     /// Whether this very session is still the one registered under its id.
@@ -1014,6 +1104,24 @@ impl SessionManager {
             }
             let _ = tokio::fs::remove_dir_all(&session.root).await;
         }
+    }
+
+    /// When `credentials` name a destroyed session of `workspace`: the
+    /// session whose run of writes `successor` now continues — the retired
+    /// one, or the replacement an earlier claim made (a retry after its
+    /// response was lost; that replacement was never used).
+    pub fn claim_retired(
+        &self,
+        credentials: &crate::protocol::SessionCredentials,
+        workspace: &str,
+        successor: &str,
+    ) -> Option<String> {
+        let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = retired.get_mut(workspace)?.iter_mut().find(|entry| {
+            entry.id == credentials.session_id && timing_safe_eq(&entry.token, &credentials.auth_token)
+        })?;
+        let from = entry.successor.replace(successor.to_string()).unwrap_or_else(|| entry.id.clone());
+        Some(from)
     }
 
     pub async fn close(&self) {
@@ -1091,6 +1199,28 @@ mod create_tests {
         manager.destroy(&created.session_id).await;
         assert!(!root.exists());
         let _ = std::fs::remove_dir_all(&manager.root);
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    #[test]
+    fn a_continuation_needs_the_token_and_survives_a_retry() {
+        let manager = SessionManager::new();
+        manager.retired.lock().unwrap().entry("w".into()).or_default().push_back(Retired {
+            id: "a".into(),
+            token: "secret".into(),
+            successor: None,
+        });
+        let wrong = crate::protocol::SessionCredentials { session_id: "a".into(), auth_token: "guess".into() };
+        assert_eq!(manager.claim_retired(&wrong, "w", "c"), None);
+        let proof = crate::protocol::SessionCredentials { session_id: "a".into(), auth_token: "secret".into() };
+        assert_eq!(manager.claim_retired(&proof, "other", "c"), None);
+        assert_eq!(manager.claim_retired(&proof, "w", "c").as_deref(), Some("a"));
+        // The answer naming c was lost; the retry hands c's run on to d.
+        assert_eq!(manager.claim_retired(&proof, "w", "d").as_deref(), Some("c"));
     }
 }
 

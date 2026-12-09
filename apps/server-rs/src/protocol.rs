@@ -16,6 +16,9 @@ pub const MAX_RUNTIME_MESSAGE_BYTES: usize = MAX_SOURCE_BYTES + 64 * 1024;
 pub const MAX_INPUT_BYTES: usize = 512 * 1024;
 /// One message of interactive input: a typed (or pasted) line.
 pub const MAX_TYPED_INPUT_BYTES: usize = 64 * 1024;
+/// The close code of a runtime socket that a newer one for the same
+/// session replaced: the client must not reconnect and take it back.
+pub const RUNTIME_REPLACED_CLOSE_CODE: u16 = 4409;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -273,6 +276,20 @@ pub struct CreateSessionRequest {
     /// what the Dependencies view would take; `name[a,b]` asks Cargo for
     /// features a and b.
     pub dependencies: Option<Vec<String>>,
+    /// The expired session of the same workspace this one replaces, with
+    /// its token as proof: the workspace's run of writes from that session
+    /// continues as this one's, so replaying edits whose acknowledgement
+    /// was lost is not mistaken for a conflict.
+    pub continues: Option<SessionCredentials>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../../../packages/protocol/src/generated/"))]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SessionCredentials {
+    pub session_id: String,
+    pub auth_token: String,
 }
 
 /// At most this many dependencies in a new session.
@@ -562,6 +579,18 @@ pub enum RunReason {
 }
 
 impl RuntimeClientMessage {
+    /// The document version an edit or file operation was sent at.
+    pub fn mutation_version(&self) -> Option<u64> {
+        match self {
+            RuntimeClientMessage::DocumentUpdate { version, .. }
+            | RuntimeClientMessage::FileCreate { version, .. }
+            | RuntimeClientMessage::FileRename { version, .. }
+            | RuntimeClientMessage::FileDelete { version, .. }
+            | RuntimeClientMessage::WorkspaceReset { version, .. } => Some(*version),
+            _ => None,
+        }
+    }
+
     pub fn session_id(&self) -> &str {
         match self {
             RuntimeClientMessage::DocumentUpdate { session_id, .. }
@@ -754,6 +783,15 @@ pub enum ServerEvent {
         source: String,
         #[cfg_attr(test, ts(type = "number"))]
         revision: u64,
+    },
+    /// The edit or file operation sent at `document_version` was not applied
+    /// (a conflict, or an error reported beside this). The client stops
+    /// holding it as unsaved work: it will never be acknowledged, and
+    /// keeping it made every later recovery treat the session as dirty.
+    #[serde(rename = "document.refused", rename_all = "camelCase")]
+    DocumentRefused {
+        #[cfg_attr(test, ts(type = "number"))]
+        document_version: u64,
     },
     /// A write was refused because the workspace moved on underneath it.
     #[serde(rename = "document.conflict", rename_all = "camelCase")]
