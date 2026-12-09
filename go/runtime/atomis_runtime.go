@@ -5,8 +5,10 @@ package main
 
 import (
 	"fmt"
-	"io"
-	"log"
+	// Aliased: this file shares package main with the program, and a
+	// program-level `log` or `io` of its own would collide with these.
+	__atomisIo "io"
+	__atomisLog "log"
 	"os"
 	"reflect"
 	"strings"
@@ -179,8 +181,6 @@ func __atomis_log_loop(fd int, fileID int, line int, column int, loopLine int, l
 type __atomisMarked struct {
 	fd     int
 	marker string
-	// Writes where the standard logger writes, not to the bare stream.
-	toLog bool
 }
 
 func __atomis_out(fd int, fileID int, line int, column int) __atomisMarked {
@@ -191,26 +191,29 @@ func __atomis_out_loop(fd int, fileID int, line int, column int, loopLine int, l
 	return __atomisMarked{fd: fd, marker: __atomisLoopMarker(fileID, line, column, loopLine, loopColumn, variable, value)}
 }
 
-// __atomis_to_log aims `out` where the standard logger writes: an
-// instrumented `log.Println` is a one-call logger with the standard one's
-// prefix and flags, writing through it.
-func __atomis_to_log(out __atomisMarked) __atomisMarked {
-	out.toLog = true
-	return out
+// __atomis_log_to is the logger an instrumented `log.Println` calls: one
+// with the standard logger's prefix and flags writing through `out`, while
+// the standard logger writes to stderr. One the program redirected
+// (`log.SetOutput(&buffer)`) is returned as it is — its own lock keeps the
+// program's writer serialized, which a logger per call would not — and the
+// line goes without a marker.
+func __atomis_log_to(std *__atomisLog.Logger, out __atomisMarked) *__atomisLog.Logger {
+	if std.Writer() != __atomisIo.Writer(__atomisFd2) {
+		return std
+	}
+	out.fd = 2
+	return __atomisLog.New(out, std.Prefix(), std.Flags())
 }
 
 func (out __atomisMarked) Write(text []byte) (int, error) {
-	var target io.Writer = os.Stdout
-	if out.toLog {
-		target = log.Writer()
-	} else if out.fd == 2 {
+	target := os.Stdout
+	if out.fd == 2 {
 		target = os.Stderr
 	}
 	stream := __atomisMarkerTarget(out.fd)
-	if target != io.Writer(stream) {
-		// Redirected (os.Stdout swapped, log.SetOutput): the text goes where
-		// the program sent it, unlocked — that writer is the program's own
-		// code and may print — and the marker to the stream, as before.
+	if target != stream {
+		// os.Stdout swapped by the program: the text goes where it sent
+		// it, the marker to the stream, as before.
 		n, err := target.Write(text)
 		__atomisLock.Lock()
 		defer __atomisLock.Unlock()

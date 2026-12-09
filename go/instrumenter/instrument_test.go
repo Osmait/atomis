@@ -289,9 +289,9 @@ func main() {
 		`fmt.Fprintln(__atomis_out(1, 1, 11, 2))`,
 		`fmt.Fprintf(__atomis_out(1, 1, 12, 2), "%d\n", 3)`,
 		`fmt.Fprintln(__atomis_out(1, 1, 13, 2), xs...)`,
-		`log.New(__atomis_to_log(__atomis_out(2, 1, 14, 2)), log.Prefix(), log.Flags()).Println("b")`,
-		`log.New(__atomis_to_log(__atomis_out(2, 1, 15, 2)), log.Prefix(), log.Flags()).Printf("%s", "c")`,
-		`log.New(__atomis_to_log(__atomis_out_loop(2, 1, 17, 3, 16, 2, "i", i)), log.Prefix(), log.Flags()).Print(i)`,
+		`__atomis_log_to(log.Default(), __atomis_out(2, 1, 14, 2)).Println("b")`,
+		`__atomis_log_to(log.Default(), __atomis_out(2, 1, 15, 2)).Printf("%s", "c")`,
+		`__atomis_log_to(log.Default(), __atomis_out_loop(2, 1, 17, 3, 16, 2, "i", i)).Print(i)`,
 	} {
 		if !strings.Contains(result.Generated, want) {
 			t.Fatalf("missing %s in:\n%s", want, result.Generated)
@@ -362,4 +362,137 @@ func main() {
 			t.Fatalf("a line and its marker came apart: %q", text)
 		}
 	}
+}
+
+// The rewrite changes which function is called; where that is not certainly
+// the same call, the marker follows the statement as it always did. Every
+// one of these compiled before instrumentation and must compile after.
+func TestPrintsThatCannotBeRewrittenKeepTheMarkerAfter(t *testing.T) {
+	source := `package main
+
+import (
+	"fmt"
+	"log"
+	"strconv"
+)
+
+func emit(fmt struct{ Println func(...any) }) {
+	fmt.Println(1)
+}
+
+func two() (int, error) { return 1, nil }
+
+func main() {
+	emit(struct{ Println func(...any) }{func(...any) {}})
+	fmt.Println(strconv.Atoi("42"))
+	fmt.Printf(fmt.Sprint("x"))
+	log.Println(two())
+	{
+		log := struct{ Println func(...any) }{func(...any) {}}
+		log.Println("shadowed")
+	}
+}
+`
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	for _, want := range []string{
+		"fmt.Println(1); __atomis_log(1, 1, 10, 2)",
+		`fmt.Println(strconv.Atoi("42")); __atomis_log(1, 1, 17, 2)`,
+		`fmt.Printf(fmt.Sprint("x")); __atomis_log(1, 1, 18, 2)`,
+		// log keeps its variadic signature: a multi-valued call is fine.
+		"__atomis_log_to(log.Default(), __atomis_out(2, 1, 19, 2)).Println(two())",
+		`log.Println("shadowed"); __atomis_log(2, 1, 22, 3)`,
+	} {
+		if !strings.Contains(result.Generated, want) {
+			t.Fatalf("missing %s in:\n%s", want, result.Generated)
+		}
+	}
+	typeChecks(t, result.Generated)
+}
+
+// The runtime shares package main with the program: a program-level `log`
+// or `io` of its own must not collide with the runtime's imports.
+func TestTheRuntimeLeavesTheProgramsNamesAlone(t *testing.T) {
+	source := `package main
+
+import "fmt"
+
+var log = []string{"a"}
+
+type io struct{}
+
+func main() {
+	fmt.Println(log, io{})
+}
+`
+	typeChecks(t, Instrument(source, "file:///main.go", true, nil, 1).Generated)
+}
+
+// A redirected standard logger keeps serializing its writer: goroutines
+// logging into a bytes.Buffer at once, under the race detector.
+func TestARedirectedLoggerStaysSerialized(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a program")
+	}
+	source := `package main
+
+import (
+	"bytes"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+)
+
+func main() {
+	var buffer bytes.Buffer
+	log.SetOutput(&buffer)
+	log.SetFlags(0)
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 100; k++ {
+				log.Println("line", k)
+			}
+		}()
+	}
+	wg.Wait()
+	fmt.Println(strings.Count(buffer.String(), "\n"))
+}
+`
+	output := runInstrumented(t, Instrument(source, "file:///main.go", true, nil, 1).Generated, "-race")
+	if !strings.HasPrefix(output, "800\n") {
+		t.Fatalf("expected 800 logged lines, got %q", output)
+	}
+}
+
+// Builds and runs generated code beside the real runtime; its stdout.
+func runInstrumented(t *testing.T, generated string, flags ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runtimeSource, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"go.mod":            "module atomis\n\ngo 1.22\n",
+		"main.go":           generated,
+		"atomis_runtime.go": string(runtimeSource),
+	}
+	for name, text := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := exec.Command("go", append(append([]string{"run"}, flags...), ".")...)
+	run.Dir = dir
+	run.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
+	var stderr strings.Builder
+	run.Stderr = &stderr
+	output, err := run.Output()
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s\n%s", err, stderr.String(), generated)
+	}
+	return string(output)
 }

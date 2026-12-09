@@ -101,6 +101,8 @@ type collector struct {
 	// Names the file's imports bind: `time` in `time.Since(t) < d` is a
 	// package, not a value to show.
 	packages map[string]bool
+	// `fmt` and `log` when they name the standard packages.
+	standard map[string]bool
 }
 
 func (c *collector) active(id string) bool {
@@ -191,18 +193,45 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 		if !ok {
 			return
 		}
+		position := c.fset.Position(node.Pos())
+		var loop *loopMeta
+		if len(c.loops) > 0 && c.loops[len(c.loops)-1].variable != "" {
+			loop = &c.loops[len(c.loops)-1]
+		}
 		// The print writes through a runtime writer that sends its text
 		// and the source marker in ONE write, under the runtime's lock: a
 		// marker written after the call raced every other goroutine's
 		// print, and a line took someone else's location (and loop value).
 		// `fmt.Println(a)` → `fmt.Fprintln(__atomis_out(…), a)`;
-		// `log.Println(a)` → `log.New(__atomis_to_log(__atomis_out(…)),
-		// log.Prefix(), log.Flags()).Println(a)` — `log` stays named, or
-		// its import would be unused.
-		position := c.fset.Position(node.Pos())
+		// `log.Println(a)` → `__atomis_log_to(log.Default(), __atomis_out(…)).Println(a)`.
+		//
+		// Only where that is certainly the same call. Otherwise the marker
+		// follows the statement, as it always did: a line can then still
+		// take a concurrent line's marker, which is better than a program
+		// that no longer compiles.
+		//   - `fmt`/`log` must be the standard packages, not a parameter,
+		//     a local or another import under that name.
+		//   - `fmt.Println(f())` with a multi-valued f only compiles while
+		//     f() is the sole argument; with a writer before it, it does not.
+		standard := pkg.Obj == nil && c.standard[pkg.Name]
+		multiValued := false
+		if len(call.Args) == 1 && call.Ellipsis == token.NoPos {
+			_, multiValued = call.Args[0].(*ast.CallExpr)
+		}
+		if !standard || (pkg.Name == "fmt" && multiValued) {
+			text := fmt.Sprintf("; __atomis_log(%d, %d, %d, %d)", fd, c.fileID, position.Line, position.Column)
+			if loop != nil {
+				text = fmt.Sprintf(
+					"; __atomis_log_loop(%d, %d, %d, %d, %d, %d, %q, %s)",
+					fd, c.fileID, position.Line, position.Column,
+					loop.line, loop.column, loop.variable, loop.variable,
+				)
+			}
+			c.insertions = append(c.insertions, insertion{offset: c.fset.Position(node.End()).Offset, text: text})
+			return
+		}
 		out := fmt.Sprintf("__atomis_out(%d, %d, %d, %d)", fd, c.fileID, position.Line, position.Column)
-		if len(c.loops) > 0 && c.loops[len(c.loops)-1].variable != "" {
-			loop := c.loops[len(c.loops)-1]
+		if loop != nil {
 			out = fmt.Sprintf(
 				"__atomis_out_loop(%d, %d, %d, %d, %d, %d, %q, %s)",
 				fd, c.fileID, position.Line, position.Column,
@@ -210,9 +239,12 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 			)
 		}
 		if pkg.Name == "log" {
+			// `log` stays named (its import would be unused otherwise), and
+			// a logger the program redirected stays the program's own.
 			c.insertions = append(c.insertions, insertion{
-				offset: c.fset.Position(selector.Sel.Pos()).Offset,
-				text:   "New(__atomis_to_log(" + out + "), log.Prefix(), log.Flags()).",
+				offset: c.fset.Position(pkg.Pos()).Offset,
+				remove: len(pkg.Name),
+				text:   "__atomis_log_to(log.Default(), " + out + ")",
 			})
 			return
 		}
@@ -255,6 +287,18 @@ func initNames(init ast.Stmt) map[string]bool {
 			if ident, ok := lhs.(*ast.Ident); ok {
 				names[ident.Name] = true
 			}
+		}
+	}
+	return names
+}
+
+// The print packages the file imports under their own name.
+func standardPrintImports(file *ast.File) map[string]bool {
+	names := map[string]bool{}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, "`\"")
+		if (path == "fmt" || path == "log") && (spec.Name == nil || spec.Name.Name == path) {
+			names[path] = true
 		}
 	}
 	return names
@@ -388,13 +432,15 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	// Already instrumented: only the generated forms count, the way the
 	// other instrumenters match them. Any mention used to do — a comment
 	// naming `__atomis_log` turned the whole file's instrumentation off.
-	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "(__atomis_out(", "(__atomis_out_loop("} {
+	for _, form := range []string{"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "(__atomis_out(", "(__atomis_out_loop(", "__atomis_log_to(log.Default(), "} {
 		if strings.Contains(source, form) {
 			return Output{Generated: source, HasGenerated: true}
 		}
 	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "input.go", source, parser.SkipObjectResolution)
+	// With objects resolved: a `fmt` that is a parameter or a local has an
+	// Obj, the imported package has none.
+	file, err := parser.ParseFile(fset, "input.go", source, 0)
 	if err != nil {
 		var diagnostics []ParseDiagnostic
 		if list, ok := err.(scanner.ErrorList); ok {
@@ -424,6 +470,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		manualIDs:   manual,
 		initStmts:   map[ast.Stmt]bool{},
 		packages:    importedNames(file),
+		standard:    standardPrintImports(file),
 	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
