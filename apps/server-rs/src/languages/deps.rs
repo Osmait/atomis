@@ -374,7 +374,13 @@ fn zon_decode_string(bytes: &[u8], open: usize) -> Option<(std::borrow::Cow<'_, 
                         (vec![u8::from_str_radix(hex, 16).ok()?], at + 4)
                     }
                     b'u' if bytes.get(at + 2) == Some(&b'{') => {
-                        let length = bytes[at + 3..].iter().position(|c| *c == b'}')?;
+                        // At most six hex digits (U+10FFFF), so a malformed
+                        // escape is rejected where it stands rather than after
+                        // a search to some far `}`.
+                        let length = bytes[at + 3..].iter().take(7).position(|c| *c == b'}')?;
+                        if length == 0 || !bytes[at + 3..at + 3 + length].iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
                         let hex = std::str::from_utf8(&bytes[at + 3..at + 3 + length]).ok()?;
                         let character = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
                         (character.to_string().into_bytes(), at + 4 + length)
@@ -1191,6 +1197,22 @@ require (
         );
         let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
         assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn a_malformed_unicode_escape_is_rejected_where_it_stands() {
+        let mut manifest = String::from(".{\n    .dependencies = .{\n");
+        for _ in 0..40_000 {
+            manifest.push_str("        .@\"\\u{\" = \"\",\n");
+        }
+        manifest.push_str("        .real = .{ .path = \"real\" },\n    },\n}\n");
+        let started = std::time::Instant::now();
+        let names: Vec<String> = parse_build_zon(&manifest).into_iter().map(|d| d.name).collect();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(names.contains(&"real".to_string()), "{names:?}");
+        assert_eq!(zon_decode_string(br#""\u{71}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
+        assert!(zon_decode_string(br#""\u{zz}""#, 0).is_none());
+        assert!(zon_decode_string(br#""\u{1234567}""#, 0).is_none());
     }
 
     #[test]
