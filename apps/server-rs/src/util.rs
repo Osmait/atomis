@@ -156,9 +156,19 @@ impl Utf8Carry {
 /// secret (it is the machine's own name), so on a network where something
 /// other than your browser can reach the port, only a secret distinguishes
 /// them.
-pub fn configured_access_token() -> Option<String> {
-    std::env::var("ATOMIS_TOKEN")
-        .ok()
+pub fn take_access_token() -> Option<String> {
+    take_env_secret("ATOMIS_TOKEN")
+}
+
+/// Reads a variable and removes it from this process's environment, so no
+/// child process inherits it.
+///
+/// Must run before any other thread exists: `remove_var` races with every
+/// concurrent read of the environment (it is `unsafe` from edition 2024).
+fn take_env_secret(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok();
+    std::env::remove_var(name);
+    value
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
 }
@@ -541,6 +551,15 @@ mod tests {
         // The scheme is part of the contract; a bare value is not accepted.
         assert!(!token_ok(expected, Some("s3cret"), None));
         assert!(!token_ok(expected, None, Some("wrong")));
+    }
+
+    #[test]
+    fn a_secret_is_read_once_and_gone_from_the_environment() {
+        const NAME: &str = "ATOMIS_TEST_TAKE_SECRET_7f3a";
+        std::env::set_var(NAME, "  s3cret \n");
+        assert_eq!(take_env_secret(NAME).as_deref(), Some("s3cret"));
+        assert!(std::env::var_os(NAME).is_none(), "children would inherit it");
+        assert_eq!(take_env_secret(NAME), None);
     }
 
     #[test]

@@ -202,7 +202,7 @@ fn spawn(
     confinement: String,
 ) -> Result<Worker, String> {
     let mut command = tokio::process::Command::new(program);
-    crate::exec::supervisor::scrub_bundle_env(&mut command);
+    crate::exec::supervisor::scrub_child_env(&mut command);
     command
         .arg(script)
         .current_dir(script.parent().unwrap_or(Path::new("/")))

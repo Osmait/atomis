@@ -140,8 +140,10 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
     };
     let (parts, body) = response.into_parts();
     let mut reply = Response::builder().status(parts.status);
+    let prefix = format!("/api/sessions/{id}/http");
     for (name, value) in &parts.headers {
         if forwardable(name) {
+            let (name, value) = scoped_response_header(name, value, &prefix, port);
             reply = reply.header(name, value);
         }
     }
@@ -157,6 +159,77 @@ async fn forward(State(state): State<Arc<AppState>>, id: String, path: String, r
         .unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "Invalid response from the program"))
 }
 
+/// Keeps a response header from acting on Atomis's own origin.
+///
+/// The program answers as if it were the whole site, but the browser sees
+/// its answer on Atomis's origin. A `Location: /todos` would send the panel
+/// (which follows redirects) to Atomis's `/todos`, and a 307 to
+/// `/api/workspaces/<id>` would replay a DELETE against Atomis's API; so
+/// redirects are kept inside the session's prefix, as a reverse proxy
+/// mounted on a path does. Cookies are scoped to the prefix too, or the
+/// program would plant them on every Atomis request. `Clear-Site-Data`
+/// would wipe Atomis's own storage, so it is only shown, not obeyed.
+fn scoped_response_header(
+    name: &HeaderName,
+    value: &HeaderValue,
+    prefix: &str,
+    port: u16,
+) -> (HeaderName, HeaderValue) {
+    let text = value.to_str().ok();
+    let rewritten = match name.as_str() {
+        "location" | "content-location" => text.and_then(|location| scoped_location(location, prefix, port)),
+        "set-cookie" => text.map(|cookie| scoped_cookie(cookie, prefix)),
+        "clear-site-data" => {
+            return (HeaderName::from_static("x-program-clear-site-data"), value.clone());
+        }
+        _ => None,
+    };
+    let value = rewritten
+        .and_then(|text| HeaderValue::from_str(&text).ok())
+        .unwrap_or_else(|| value.clone());
+    (name.clone(), value)
+}
+
+/// `/todos` or `http://127.0.0.1:<port>/todos` → `<prefix>/todos`; a
+/// relative or foreign location is left alone (the first already resolves
+/// inside the prefix, the second leaves Atomis altogether).
+fn scoped_location(location: &str, prefix: &str, port: u16) -> Option<String> {
+    let own = [format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}")];
+    let rest = own
+        .iter()
+        .find_map(|origin| location.strip_prefix(origin.as_str()))
+        .map(|rest| if rest.is_empty() { "/" } else { rest })
+        .filter(|rest| rest.starts_with(['/', '?', '#']))
+        .or_else(|| (location.starts_with('/') && !location.starts_with("//")).then_some(location))?;
+    let rest = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
+    Some(format!("{prefix}{rest}"))
+}
+
+/// A cookie's `Path` moved under the prefix, and its `Domain` dropped.
+fn scoped_cookie(cookie: &str, prefix: &str) -> String {
+    let mut parts = cookie.split(';');
+    let mut scoped = parts.next().unwrap_or_default().trim().to_string();
+    let mut path = None;
+    for attribute in parts {
+        let attribute = attribute.trim();
+        let key = attribute.split('=').next().unwrap_or_default().trim().to_ascii_lowercase();
+        match key.as_str() {
+            "domain" => {}
+            "path" => path = attribute.split_once('=').map(|(_, value)| value.trim().to_string()),
+            _ if !attribute.is_empty() => {
+                scoped.push_str("; ");
+                scoped.push_str(attribute);
+            }
+            _ => {}
+        }
+    }
+    let path = path.filter(|path| path.starts_with('/')).unwrap_or_else(|| "/".to_string());
+    let path = if path == "/" { prefix.to_string() } else { format!("{prefix}{path}") };
+    scoped.push_str("; Path=");
+    scoped.push_str(&path);
+    scoped
+}
+
 /// Whether a header would cross the proxy (exposed for tests).
 #[cfg(test)]
 fn crosses(name: &str) -> bool {
@@ -165,7 +238,46 @@ fn crosses(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::crosses;
+    use super::{crosses, scoped_cookie, scoped_location, scoped_response_header};
+    use axum::http::{HeaderName, HeaderValue};
+
+    const PREFIX: &str = "/api/sessions/abc/http";
+
+    #[test]
+    fn redirects_stay_inside_the_sessions_prefix() {
+        let at = |location| scoped_location(location, PREFIX, 20001);
+        assert_eq!(at("/todos").as_deref(), Some("/api/sessions/abc/http/todos"));
+        assert_eq!(at("http://127.0.0.1:20001/todos?x=1").as_deref(), Some("/api/sessions/abc/http/todos?x=1"));
+        assert_eq!(at("http://localhost:20001").as_deref(), Some("/api/sessions/abc/http/"));
+        // Already relative to where the panel is, or somewhere else entirely.
+        assert_eq!(at("todos"), None);
+        assert_eq!(at("https://example.com/login"), None);
+        assert_eq!(at("//evil.example/x"), None);
+        // Another port is another program, not this one.
+        assert_eq!(at("http://127.0.0.1:20002/x"), None);
+        assert_eq!(at("http://127.0.0.1:200011/x"), None);
+    }
+
+    #[test]
+    fn cookies_are_scoped_to_the_prefix() {
+        assert_eq!(scoped_cookie("sid=1; HttpOnly", PREFIX), "sid=1; HttpOnly; Path=/api/sessions/abc/http");
+        assert_eq!(
+            scoped_cookie("sid=1; Path=/admin; Domain=127.0.0.1; SameSite=Lax", PREFIX),
+            "sid=1; SameSite=Lax; Path=/api/sessions/abc/http/admin"
+        );
+    }
+
+    #[test]
+    fn clear_site_data_is_shown_not_obeyed() {
+        let (name, value) = scoped_response_header(
+            &HeaderName::from_static("clear-site-data"),
+            &HeaderValue::from_static("\"storage\""),
+            PREFIX,
+            20001,
+        );
+        assert_eq!(name.as_str(), "x-program-clear-site-data");
+        assert_eq!(value, "\"storage\"");
+    }
 
     #[test]
     fn the_programs_own_headers_cross_and_atomis_ones_do_not() {

@@ -42,6 +42,18 @@ export function normalizePath(path: string): string {
 	}
 }
 
+/**
+ * Whether the path has a `.` or `..` segment, spelled out or percent-encoded.
+ *
+ * The browser resolves those before the request leaves it, so they can never
+ * reach the program as typed — and `..` would climb out of the session's
+ * proxy prefix into Atomis's own API (`/../../../workspaces/<id>`).
+ */
+export function hasDotSegment(path: string): boolean {
+	const pathname = path.split(/[?#]/, 1)[0] ?? "";
+	return pathname.split("/").some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+}
+
 /** "Name: value" lines; anything else is skipped rather than guessed at. */
 export function parseHeaderLines(text: string): [string, string][] {
 	return text.split("\n").flatMap((line): [string, string][] => {
@@ -87,6 +99,18 @@ export async function sendHttp(
 	if (hasBody && !headers.has("content-type"))
 		headers.set("content-type", /^\s*[[{]/.test(draft.body) ? "application/json" : "text/plain");
 	const request = { ...draft, path: normalizePath(draft.path) };
+	if (hasDotSegment(request.path)) {
+		return {
+			id,
+			request,
+			at,
+			ms: 0,
+			headers: [],
+			body: "",
+			bytes: 0,
+			error: "Paths with . or .. segments are resolved by the browser before they are sent, so they cannot reach the program. Remove them from the path.",
+		};
+	}
 	try {
 		const response = await fetcher(`/api/sessions/${session.sessionId}/http${request.path}`, {
 			method: draft.method,
