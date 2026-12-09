@@ -82,16 +82,23 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
             callbacks: StreamCallbacks::default(),
         };
         let compiler = build.compiler.clone();
+        let cancel = build.cancel.clone();
         async move {
+            // A queued compile that comes up after the run was stopped is
+            // never started: the token only reaches a child once it runs.
+            if cancel.is_cancelled() {
+                return (object, supervisor::ProcessResult { cancelled: true, ..Default::default() });
+            }
             let compile = supervisor::run(&compiler, &args, options).await;
             (object, compile)
         }
     }).collect();
-    // In source order, whichever finishes first.
-    let built: Vec<(std::path::PathBuf, supervisor::ProcessResult)> =
-        futures_util::stream::iter(compiles).buffered(object_jobs()).collect().await;
-    let mut objects = Vec::with_capacity(built.len());
-    for (object, compile) in built {
+    // Taken in source order as they finish. The first failure (or a stop)
+    // ends the build there: returning drops the stream, so compiles still
+    // running are killed with it and queued ones never start.
+    let mut built = futures_util::stream::iter(compiles).buffered(object_jobs());
+    let mut objects = Vec::with_capacity(build.sources.len());
+    while let Some((object, compile)) = built.next().await {
         if compile.cancelled || build.cancel.is_cancelled() {
             return ObjectsBuilt::Cancelled;
         }
@@ -1231,6 +1238,39 @@ mod tests {
             // Reaped by the time the build returned: the pid is gone.
             assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "compiler {pid} outlived the build");
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_or_a_stop_starts_no_further_compile() {
+        let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
+        std::fs::create_dir_all(&fixture.0).unwrap();
+        // Records every start; a source named bad* fails at once, the rest
+        // take a moment, so a queue longer than the job limit is still
+        // waiting when the first failure comes back.
+        let script = fixture.0.join("cc.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ntouch \"$8.started\"\ncase \"$(basename \"$6\")\" in bad*) exit 1;; esac\nsleep 0.3\ntouch \"$8\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let compiler = script.to_string_lossy().into_owned();
+        let mut names = vec!["bad.c".to_string()];
+        names.extend((0..24).map(|index| format!("ok{index}.c")));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let build = object_build(&fixture.0, compiler.clone(), &names);
+        let object_dir = build.object_dir.clone();
+        assert!(matches!(compile_objects(build).await, ObjectsBuilt::Failed(_)));
+        let started = |dir: &Path| std::fs::read_dir(dir).map_or(0, |entries| {
+            entries.filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".started"))).count()
+        });
+        assert!(started(&object_dir) <= super::object_jobs(), "{} compiles started after the first failed", started(&object_dir));
+        // Stopped before it began: nothing starts at all.
+        let build = object_build(&fixture.0.join("stopped"), compiler, &["a.c", "b.c"]);
+        build.cancel.cancel();
+        let object_dir = build.object_dir.clone();
+        assert!(matches!(compile_objects(build).await, ObjectsBuilt::Cancelled));
+        assert_eq!(started(&object_dir), 0);
     }
 
     #[tokio::test]
