@@ -15,7 +15,7 @@ use crate::languages::runtime::{self, RunnerEvent};
 use crate::domain::session::Session;
 use crate::util::{now_ms, random_uuid};
 
-pub type Outbox = UnboundedSender<ServerEvent>;
+pub use crate::domain::outbox::Outbox;
 
 /// How many runs may compile or execute at once, across every session:
 /// `ATOMIS_MAX_CONCURRENT_RUNS`, unlimited when unset or `0`.
@@ -898,6 +898,7 @@ pub(crate) mod tests {
             http_port: 20_000,
             last_http_ms: std::sync::atomic::AtomicU64::new(0),
             pending_dependencies: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -911,7 +912,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_cancelled_run_finishing_late_says_nothing() {
         let session = test_session(SessionSettings::default());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::domain::outbox::channel();
         let gate = Arc::new(tokio::sync::Notify::new());
         let release = Arc::clone(&gate);
         let runner: Runner = Arc::new(move |_, _, _, _, _, _| {
@@ -948,7 +949,7 @@ pub(crate) mod tests {
         // generated/, and the old run's cleanup would delete the new run's
         // sources.
         let session = test_session(SessionSettings::default());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let runner: Runner = {
@@ -980,7 +981,7 @@ pub(crate) mod tests {
     async fn an_interactive_run_reads_what_is_typed_and_has_time_for_it() {
         use crate::exec::supervisor::{LiveInput, Stdin};
         let session = test_session(SessionSettings::default());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
         let runner: Runner = Arc::new(move |_, session: Arc<Session>, _, settings: SessionSettings, _, _| {
             let seen_tx = seen_tx.clone();
@@ -1019,7 +1020,7 @@ pub(crate) mod tests {
     async fn typed_input_a_program_never_reads_is_bounded() {
         use crate::exec::supervisor::LiveInput;
         let session = test_session(SessionSettings::default());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         // Runs until the test ends, and never takes its input.
         let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(std::future::pending()) as RunnerFuture);
         let scheduler = RunScheduler::with_runner(session, tx, runner);
@@ -1038,7 +1039,7 @@ pub(crate) mod tests {
     async fn a_plain_run_never_inherits_an_interactive_runs_input() {
         use crate::exec::supervisor::Stdin;
         let session = test_session(SessionSettings::default());
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let (kinds_tx, mut kinds) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
@@ -1087,7 +1088,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_panicking_runner_frees_the_slot_and_tells_the_client() {
         let session = test_session(SessionSettings::default());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::domain::outbox::channel();
         let runner: Runner = Arc::new(|_, _, _, _, _, _| {
             Box::pin(async {
                 panic!("runner exploded");
@@ -1141,7 +1142,7 @@ pub(crate) mod tests {
             ..SessionSettings::default()
         };
         let session = test_session(settings);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let runs = Arc::new(AtomicUsize::new(0));
         let scheduler =
             RunScheduler::with_runner(session, tx, counting_runner(Arc::clone(&runs)));
@@ -1162,7 +1163,7 @@ pub(crate) mod tests {
             ..SessionSettings::default()
         };
         let session = test_session(settings);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
         let runner: Runner = {
@@ -1199,7 +1200,7 @@ pub(crate) mod tests {
             ..SessionSettings::default()
         };
         let session = test_session(settings);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
         let runner: Runner = {
@@ -1255,6 +1256,57 @@ pub(crate) mod tests {
         })
     }
 
+    /// A run's output into a socket that reads nothing: pre-fix all of it
+    /// queued, run after run. Past the connection's budget it is dropped
+    /// with a notice, the run is never held up, and its end still arrives.
+    #[tokio::test]
+    async fn output_for_a_socket_that_is_behind_is_bounded() {
+        const LIMIT: usize = 1024 * 1024;
+        let session = test_session(SessionSettings::default());
+        let (tx, mut rx) = crate::domain::outbox::channel_with_limit(LIMIT);
+        let done = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::clone(&done);
+        let runner: Runner = Arc::new(move |_, _, _, _, _, events: UnboundedSender<RunnerEvent>| {
+            let finished = Arc::clone(&finished);
+            Box::pin(async move {
+                for _ in 0..4096 {
+                    let _ = events.send(RunnerEvent::Output {
+                        stream: crate::protocol::Stream::Stdout,
+                        chunk: "x".repeat(1024),
+                        category: crate::protocol::OutputCategory::Program,
+                        source_location: None,
+                    });
+                }
+                finished.store(1, Ordering::SeqCst);
+                None
+            }) as RunnerFuture
+        });
+        let scheduler = RunScheduler::with_runner(session, tx, runner);
+        scheduler.run(1, Some(Language::Zig)).await;
+        // Nothing read until the run is over, as from a socket far behind.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while done.load(Ordering::SeqCst) == 0 || scheduler.inner.lock().await.active_run.is_some() {
+            assert!(tokio::time::Instant::now() < deadline, "the run was held up");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (mut output, mut notices) = (0, 0);
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the run's end arrives")
+                .expect("an event");
+            match event {
+                ServerEvent::Output { chunk, .. } => output += chunk.len(),
+                ServerEvent::ServerError { message, .. } if message.starts_with("No runner") => break,
+                ServerEvent::ServerError { message, .. } if message.contains("fell behind") => notices += 1,
+                _ => {}
+            }
+        }
+        assert!(output <= LIMIT, "{output} bytes of output queued for a socket that read none");
+        assert!(output > 0, "output within the budget is kept");
+        assert_eq!(notices, 1, "the gap is announced once");
+    }
+
     async fn until(what: &str, condition: impl Fn() -> bool) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         while !condition() {
@@ -1270,7 +1322,7 @@ pub(crate) mod tests {
     async fn sessions_sharing_a_root_never_run_at_once() {
         let root = shared_root();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let first = RunScheduler::with_runner(
             test_session_in(SessionSettings::default(), root.clone()),
             tx.clone(),
@@ -1299,7 +1351,7 @@ pub(crate) mod tests {
     async fn a_run_waiting_for_the_root_stops_at_once() {
         let root = shared_root();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let first = RunScheduler::with_runner(
             test_session_in(SessionSettings::default(), root.clone()),
             tx.clone(),
@@ -1333,8 +1385,8 @@ pub(crate) mod tests {
     async fn a_server_holds_its_root_until_another_run_wants_it() {
         let root = shared_root();
         let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (server_tx, mut server_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (server_tx, mut server_rx) = crate::domain::outbox::channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let server = RunScheduler::with_runner(
             test_session_in(SessionSettings { serve: true, ..SessionSettings::default() }, root.clone()),
             server_tx,
@@ -1413,7 +1465,7 @@ pub(crate) mod tests {
             ..SessionSettings::default()
         };
         let session = test_session(settings);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = crate::domain::outbox::channel();
         let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
         let calls = Arc::new(AtomicUsize::new(0));
         let runner: Runner = {
@@ -1449,7 +1501,7 @@ pub(crate) mod tests {
             ..SessionSettings::default()
         };
         let session = test_session(settings);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = crate::domain::outbox::channel();
         let runs = Arc::new(AtomicUsize::new(0));
         let scheduler =
             RunScheduler::with_runner(session, tx, counting_runner(Arc::clone(&runs)));

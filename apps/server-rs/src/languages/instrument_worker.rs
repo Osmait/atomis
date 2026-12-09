@@ -19,11 +19,13 @@
 //!   and after `IDLE` without a request.
 //!
 //! Any failure — a crash, a malformed answer, a timeout — drops the worker
-//! and returns `None`, and the caller instruments the classic way; the next
+//! and returns `Err`, and the caller instruments the classic way; the next
 //! request starts a fresh worker. Each worker has its own lock, so sessions
 //! with workers of their own never wait on each other; a request that
 //! waits too long for a shared one (another session's parse hung, say)
-//! uses the CLI rather than queueing behind it.
+//! uses the CLI rather than queueing behind it — as long as a CLI slot is
+//! free (`CLI_FALLBACKS`): past that, it goes on waiting for the worker or
+//! a slot, whichever frees first.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::exec::sandbox::SandboxPolicy;
 
@@ -47,6 +49,25 @@ pub const IDLE: Duration = Duration::from_secs(600);
 /// it uses the CLI instead. Answers take milliseconds; a stuck one holds
 /// the worker up to `ANSWER_TIMEOUT`.
 const SLOT_WAIT: Duration = Duration::from_secs(1);
+
+/// CLI instrumenters started because a worker was busy, across every
+/// session: one per core. Each request that waited `SLOT_WAIT` used to
+/// start its own, so a burst of sessions behind one busy worker started as
+/// many processes as there were sessions.
+static CLI_FALLBACKS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    Arc::new(Semaphore::new(
+        std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
+    ))
+});
+
+/// What the caller does when the worker gave no answer: instrument with
+/// the CLI, holding this for as long as that CLI runs.
+#[derive(Default)]
+pub struct CliFallback {
+    /// One of `CLI_FALLBACKS`, when the worker was busy; the other
+    /// fallbacks (a failed or disabled worker) take none.
+    _permit: Option<OwnedSemaphorePermit>,
+}
 
 /// Which worker to use for an instrumenter.
 #[derive(Clone, Debug)]
@@ -111,17 +132,17 @@ struct Wire {
     error: Option<String>,
 }
 
-/// Instruments one file through the worker `spec` names; `None` means "use
-/// the CLI instead". `session` and `sandbox` matter only to per-session
-/// workers.
+/// Instruments one file through the worker `spec` names; `Err` means "use
+/// the CLI instead", holding what it carries until the CLI is done.
+/// `session` and `sandbox` matter only to per-session workers.
 pub async fn instrument(
     spec: &WorkerSpec,
     session: &str,
     sandbox: Option<&Arc<SandboxPolicy>>,
     request: &Request<'_>,
-) -> Option<Answer> {
+) -> Result<Answer, CliFallback> {
     use tracing::Instrument;
-    instrument_inner(spec, session, sandbox, request)
+    instrument_inner(spec, session, sandbox, request, &CLI_FALLBACKS)
         .instrument(tracing::info_span!("worker", label = %spec.program))
         .await
 }
@@ -131,14 +152,15 @@ async fn instrument_inner(
     session: &str,
     sandbox: Option<&Arc<SandboxPolicy>>,
     request: &Request<'_>,
-) -> Option<Answer> {
+    fallbacks: &Arc<Semaphore>,
+) -> Result<Answer, CliFallback> {
     // An escape hatch, and the A side of any comparison with the CLI. Read
     // once: this runs for every instrumented file.
     static DISABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("ATOMIS_INSTRUMENT_WORKERS").is_ok_and(|value| value.trim() == "0")
     });
     if *DISABLED {
-        return None;
+        return Err(CliFallback::default());
     }
     let scope = if spec.per_session { session.to_string() } else { String::new() };
     let confinement = if spec.per_session {
@@ -150,9 +172,16 @@ async fn instrument_inner(
         let mut workers = WORKERS.lock().await;
         Arc::clone(workers.entry((spec.program.clone(), spec.script.clone(), scope)).or_default())
     };
-    let Ok(mut slot) = tokio::time::timeout(SLOT_WAIT, slot.lock()).await else {
-        tracing::warn!("instrumenter worker busy; using the CLI");
-        return None;
+    let mut slot = match tokio::time::timeout(SLOT_WAIT, slot.lock()).await {
+        Ok(slot) => slot,
+        // Busy: the CLI, if one may start; otherwise whichever frees first.
+        Err(_) => tokio::select! {
+            slot = slot.lock() => slot,
+            permit = Arc::clone(fallbacks).acquire_owned() => {
+                tracing::warn!("instrumenter worker busy; using the CLI");
+                return Err(CliFallback { _permit: permit.ok() });
+            }
+        },
     };
     if slot.as_ref().is_some_and(|worker| worker.confinement != confinement) {
         *slot = None;
@@ -163,23 +192,23 @@ async fn instrument_inner(
             Ok(worker) => *slot = Some(worker),
             Err(error) => {
                 tracing::warn!(%error, "instrumenter worker failed to start");
-                return None;
+                return Err(CliFallback::default());
             }
         }
     }
-    let worker = slot.as_mut()?;
+    let worker = slot.as_mut().ok_or_else(CliFallback::default)?;
     worker.last_used = Instant::now();
     match tokio::time::timeout(ANSWER_TIMEOUT, exchange(worker, request)).await {
-        Ok(Ok(answer)) => Some(answer),
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(error)) => {
             tracing::warn!(%error, "instrumenter worker failed; using the CLI");
             *slot = None;
-            None
+            Err(CliFallback::default())
         }
         Err(_) => {
             tracing::warn!("instrumenter worker timed out; using the CLI");
             *slot = None;
-            None
+            Err(CliFallback::default())
         }
     }
 }
@@ -346,8 +375,56 @@ mod tests {
             instrument(&spec, "session", None, &request()),
         )
         .await;
-        assert!(matches!(answer, Ok(None)), "the request queued behind the hung worker");
+        assert!(matches!(answer, Ok(Err(_))), "the request queued behind the hung worker");
         assert!(started.elapsed() >= SLOT_WAIT);
+        let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
+    }
+
+    /// Every request that waited `SLOT_WAIT` on a busy worker used to start
+    /// a CLI of its own, however many were running already. With no CLI
+    /// slot free, it waits for the worker instead, and is answered there.
+    #[tokio::test]
+    async fn with_every_cli_slot_taken_a_request_waits_for_the_worker() {
+        let dir = std::env::temp_dir().join(format!("atomis-worker-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = dir.join("worker.sh");
+        // Answers its first request, then waits.
+        std::fs::write(&script, "read line\nprintf '%s\\n' '{\"id\":1,\"json\":\"{}\"}'\ncat >/dev/null\n").expect("script");
+        let slot = shared_slot(&script).await;
+        let busy = slot.lock().await;
+        let none_free = Arc::new(Semaphore::new(0));
+        let spec = WorkerSpec { program: "sh".to_string(), script: script.clone(), per_session: false, lang: None };
+        let request = tokio::spawn({
+            let none_free = Arc::clone(&none_free);
+            async move { instrument_inner(&spec, "session", None, &request(), &none_free).await }
+        });
+        tokio::time::sleep(SLOT_WAIT + Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "a CLI was started with no slot free");
+        drop(busy);
+        let answer = tokio::time::timeout(Duration::from_secs(5), request).await.expect("answered").expect("task");
+        assert_eq!(answer.ok().map(|answer| answer.json).as_deref(), Some("{}"), "the worker answers it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A CLI slot freed while the request waits is taken, as before.
+    #[tokio::test]
+    async fn a_cli_slot_freed_while_waiting_is_used() {
+        let script = idle_script();
+        let slot = shared_slot(&script).await;
+        let _busy = slot.lock().await;
+        let fallbacks = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&fallbacks).acquire_owned().await.expect("permit");
+        let spec = WorkerSpec { program: "sh".to_string(), script: script.clone(), per_session: false, lang: None };
+        let request = tokio::spawn({
+            let fallbacks = Arc::clone(&fallbacks);
+            async move { instrument_inner(&spec, "session", None, &request(), &fallbacks).await.is_err() }
+        });
+        tokio::time::sleep(SLOT_WAIT + Duration::from_millis(300)).await;
+        assert!(!request.is_finished());
+        drop(held);
+        let fell_back = tokio::time::timeout(Duration::from_secs(5), request).await.expect("in time").expect("task");
+        assert!(fell_back, "the freed slot goes to the waiting request");
+        assert_eq!(fallbacks.available_permits(), 1, "and back once its CLI is done");
         let _ = std::fs::remove_dir_all(script.parent().expect("dir"));
     }
 }

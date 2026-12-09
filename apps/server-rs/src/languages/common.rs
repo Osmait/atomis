@@ -90,9 +90,12 @@ pub async fn instrument_files(
             .root
             .join("generated")
             .join(format!(".atomis-{file_id}.json"));
+        // Held until the CLI below is done: the bound on CLIs started
+        // because the worker was busy.
+        let mut _fallback = None;
         if let Some(spec) = &config.worker {
             let started = std::time::Instant::now();
-            if let Some(json) = instrument_with_worker(
+            match instrument_with_worker(
                 spec,
                 session,
                 &source_path,
@@ -105,13 +108,16 @@ pub async fn instrument_files(
             )
             .await
             {
-                outcome.duration_ms += started.elapsed().as_secs_f64() * 1000.0;
-                if cancel.is_cancelled() {
-                    outcome.cancelled = true;
-                    return outcome;
+                Ok(json) => {
+                    outcome.duration_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    if cancel.is_cancelled() {
+                        outcome.cancelled = true;
+                        return outcome;
+                    }
+                    record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
+                    continue;
                 }
-                record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
-                continue;
+                Err(fallback) => _fallback = Some(fallback),
             }
         }
         let mut args = config.command_prefix_args.clone();
@@ -240,7 +246,8 @@ fn record_metadata(
 }
 
 /// One file through the instrumenter worker, writing what the CLI would
-/// have written. `None`: the worker could not do it; use the CLI.
+/// have written. `Err`: the worker could not do it; use the CLI, holding
+/// the fallback while it runs.
 #[expect(clippy::too_many_arguments, reason = "one per-file request; splitting it is MYP-878's runner refactor")]
 async fn instrument_with_worker(
     spec: &crate::languages::instrument_worker::WorkerSpec,
@@ -252,11 +259,12 @@ async fn instrument_with_worker(
     file_id: u32,
     version: u64,
     settings: &SessionSettings,
-) -> Option<String> {
+) -> Result<String, crate::languages::instrument_worker::CliFallback> {
+    use crate::languages::instrument_worker::CliFallback;
     // The CLI refuses anything over 1 MiB with a message; let it.
-    let source = tokio::fs::read_to_string(source_path).await.ok()?;
+    let source = tokio::fs::read_to_string(source_path).await.map_err(|_| CliFallback::default())?;
     if source.len() > 1024 * 1024 {
-        return None;
+        return Err(CliFallback::default());
     }
     let output = output_path.to_string_lossy();
     let source_map = source_map_path.to_string_lossy();
@@ -281,10 +289,10 @@ async fn instrument_with_worker(
     )
     .await?;
     if let Some(generated) = &answer.generated {
-        write_private(&session.root, output_path, generated).await.ok()?;
-        write_private(&session.root, source_map_path, &answer.json).await.ok()?;
+        write_private(&session.root, output_path, generated).await.map_err(|_| CliFallback::default())?;
+        write_private(&session.root, source_map_path, &answer.json).await.map_err(|_| CliFallback::default())?;
     }
-    Some(answer.json)
+    Ok(answer.json)
 }
 
 /// Owner-only, like the instrumenters' own writes, and never through a

@@ -80,6 +80,17 @@ pub fn workspace_dir(id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| workspaces_root().join(id))
 }
 
+/// Whether `dir` has its metadata file, without reading it: cheap enough
+/// to ask under a lock. Only a file that is not there counts as absent: an
+/// I/O error is not "this workspace was deleted", which a client acts on by
+/// forgetting it, so the request goes on and fails on its own terms.
+pub fn meta_exists(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir.join(META_FILE)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
     let raw = tokio::fs::read_to_string(dir.join(META_FILE)).await.ok()?;
     serde_json::from_str(&raw).ok()

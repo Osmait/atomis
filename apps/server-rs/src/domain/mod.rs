@@ -3,6 +3,7 @@
 //! processes; knows nothing about HTTP or WebSockets.
 
 pub mod collab;
+pub mod outbox;
 pub mod preferences;
 pub mod scheduler;
 pub mod session;

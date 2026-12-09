@@ -19,6 +19,9 @@ pub const MAX_TYPED_INPUT_BYTES: usize = 64 * 1024;
 /// The close code of a runtime socket that a newer one for the same
 /// session replaced: the client must not reconnect and take it back.
 pub const RUNTIME_REPLACED_CLOSE_CODE: u16 = 4409;
+/// The close code of a runtime socket whose session's workspace was
+/// deleted: there is nothing left to reconnect to.
+pub const WORKSPACE_DELETED_CLOSE_CODE: u16 = 4410;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
