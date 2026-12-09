@@ -124,6 +124,9 @@ def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value
 
 # Reentrant: a signal handler that prints runs on the thread holding it.
 _print_lock = threading.RLock()
+# The builtin as it was at startup: replaced later (mock.patch, a logging
+# shim), calls go to the replacement exactly as the program wrote them.
+_builtin_print = builtins.print
 
 
 def _marked_print(fd, marker):
@@ -132,17 +135,19 @@ def _marked_print(fd, marker):
     and the marker came after: threads printing at once interleaved them,
     and a line took another's location and loop value."""
 
-    def marked_print(*args, sep=" ", end="\n", file=None, flush=False):
+    def marked_print(*args, **kwargs):
         stream = _stream(fd)
+        file = kwargs.get("file")
         target = sys.stdout if file is None else file
-        if stream is None or target is not stream:
-            # A stream of the program's own: the plain print, no marker.
-            return builtins.print(*args, sep=sep, end=end, file=file, flush=flush)
+        if builtins.print is not _builtin_print or stream is None or target is not stream:
+            # A print of the program's own, or to a stream of its own: the
+            # call exactly as written, no marker.
+            return builtins.print(*args, **kwargs)
         text = io.StringIO()
-        builtins.print(*args, sep=sep, end=end, file=text)
+        _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
         with _print_lock:
             stream.write(text.getvalue() + marker)
-            if flush:
+            if kwargs.get("flush"):
                 stream.flush()
         return None
 

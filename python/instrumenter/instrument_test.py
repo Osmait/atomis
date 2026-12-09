@@ -1,3 +1,4 @@
+import sys
 import unittest
 
 from pylive_instrument import instrument
@@ -179,6 +180,51 @@ class InstrumentTests(unittest.TestCase):
         )
         self.assertNotIn("_atomis_print(", generated)
         self.assertEqual(markers, [1])
+
+    def test_every_way_to_bind_a_print_of_ones_own_keeps_calling_it(self):
+        for binding in (
+            "from helpers import *\n",
+            "try:\n    pass\nexcept Exception as print:\n    pass\n",
+            "match 1:\n    case print:\n        pass\n",
+            "match [1]:\n    case [*print]:\n        pass\n",
+            "match {}:\n    case {**print}:\n        pass\n",
+            "with open('x') as print:\n    pass\n",
+            "(print := len)\n",
+            "def f(print):\n    pass\n",
+            "def g[print]():\n    pass\n",
+        ):
+            if "[print]" in binding and sys.version_info < (3, 12):
+                continue
+            generated = instrument(binding + "print('mine')\n", "file:///main.py", True, [], 1)["generated"]
+            self.assertNotIn("_atomis_print(", generated, binding)
+            self.assertIn("print('mine'); _atomis_log(", generated, binding)
+
+    def test_a_replaced_builtin_print_gets_the_call_as_written(self):
+        # mock.patch("builtins.print") and logging shims replace the builtin
+        # at run time; they must receive exactly the program's arguments.
+        import builtins
+        import importlib.util
+        import os
+
+        path = os.path.join(os.path.dirname(__file__), "..", "runtime", "sitecustomize.py")
+        spec = importlib.util.spec_from_file_location("atomis_sitecustomize_test", path)
+        runtime = importlib.util.module_from_spec(spec)
+        original = builtins.print
+        saved = {name: getattr(builtins, name, None) for name in ("_atomis_probe", "_atomis_log", "_atomis_log_loop", "_atomis_print", "_atomis_print_loop")}
+        try:
+            spec.loader.exec_module(runtime)
+            calls = []
+            builtins.print = lambda *args, **kwargs: calls.append((args, kwargs))
+            runtime._print(1, 1, 1, 1)("a", 2, sep="-")
+            self.assertEqual(calls, [(("a", 2), {"sep": "-"})])
+        finally:
+            builtins.print = original
+            for name, value in saved.items():
+                if value is None:
+                    if hasattr(builtins, name):
+                        delattr(builtins, name)
+                else:
+                    setattr(builtins, name, value)
 
     def test_threads_printing_at_once_keep_their_own_markers(self):
         # Through the real runtime: every line arrives with its own marker

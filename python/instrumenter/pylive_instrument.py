@@ -301,8 +301,11 @@ def _editor_column(source, lineno, offset):
 
 
 def _binds_print(tree):
-    """Whether the program has a `print` of its own anywhere: a function, a
-    parameter, an assignment or an import of that name."""
+    """Whether the program may have a `print` of its own anywhere: any
+    binding of that name (a function, class, parameter, assignment, import,
+    `except … as`, a match capture, a type parameter), or a wildcard import,
+    which may bring one. Conservative: a false alarm only costs the
+    single-write marker, a miss would call the builtin instead of theirs."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id == "print" and not isinstance(node.ctx, ast.Load):
             return True
@@ -310,7 +313,17 @@ def _binds_print(tree):
             return True
         if isinstance(node, ast.arg) and node.arg == "print":
             return True
-        if isinstance(node, ast.alias) and (node.asname or node.name) == "print":
+        if isinstance(node, ast.alias) and (node.name == "*" or (node.asname or node.name) == "print"):
+            return True
+        if isinstance(node, ast.ExceptHandler) and node.name == "print":
+            return True
+        if getattr(ast, "MatchAs", None) and isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "print":
+            return True
+        if getattr(ast, "MatchMapping", None) and isinstance(node, ast.MatchMapping) and node.rest == "print":
+            return True
+        if type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and getattr(node, "name", None) == "print":
+            return True
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and "print" in node.names:
             return True
     return False
 
