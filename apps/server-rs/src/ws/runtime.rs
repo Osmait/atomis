@@ -10,10 +10,10 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
-    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE,
+    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETING_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
-use crate::domain::session::{Session, SessionSettings};
+use crate::domain::session::{SeatRefusal, Session, SessionSettings};
 use crate::state::AppState;
 
 fn to_json(event: &ServerEvent) -> String {
@@ -27,7 +27,7 @@ fn run_disabled_message(language: Language) -> String {
     )
 }
 
-const WORKSPACE_DELETED_REASON: &str = "This workspace was deleted";
+const WORKSPACE_DELETING_REASON: &str = "This workspace is being deleted";
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
 /// blip can pick it back up instead of losing the workspace.
@@ -53,9 +53,12 @@ impl Default for Heartbeat {
     }
 }
 
-pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
-    serve_runtime(state, session, socket, Heartbeat::default(), RunScheduler::new).await;
+/// `tab` names the browser tab the socket comes from, when it says.
+pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket, tab: Option<String>) {
+    serve_runtime(state, session, socket, tab, Heartbeat::default(), RunScheduler::new).await;
 }
+
+const REPLACED_REASON: &str = "Replaced by a newer connection to this session";
 
 async fn close_with(socket: WebSocket, code: u16, reason: &str) {
     let mut socket = socket;
@@ -72,20 +75,31 @@ async fn serve_runtime(
     state: Arc<AppState>,
     session: Arc<Session>,
     socket: WebSocket,
+    tab: Option<String>,
     heartbeat: Heartbeat,
     new_scheduler: impl FnOnce(Arc<Session>, crate::domain::scheduler::Outbox) -> Arc<RunScheduler>,
 ) {
+    // A tab another tab took the session from, back after missing its
+    // 4409: told again, and not counted as attaching — the session belongs
+    // to its successor, whose teardown must still find it unattached.
+    if session.runtime_seat.displaced(tab.as_deref()) {
+        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, REPLACED_REASON).await;
+        return;
+    }
     // Counted before waiting for the seat: a teardown scheduled by the
     // connection being replaced must already find the session picked up.
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
     // The newest connection wins; the one it replaces tears down first.
-    let Some(lease) = session.runtime_seat.take().await else {
-        if session.runtime_seat.is_evicted() {
-            close_with(socket, WORKSPACE_DELETED_CLOSE_CODE, WORKSPACE_DELETED_REASON).await;
-        } else {
-            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+    let lease = match session.runtime_seat.take(tab.as_deref()).await {
+        Ok(lease) => lease,
+        Err(SeatRefusal::Evicted) => {
+            close_with(socket, WORKSPACE_DELETING_CLOSE_CODE, WORKSPACE_DELETING_REASON).await;
+            return;
         }
-        return;
+        Err(SeatRefusal::Replaced | SeatRefusal::Displaced) => {
+            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, REPLACED_REASON).await;
+            return;
+        }
     };
     // Authenticated just before a teardown removed it: attaching to a
     // session that is no longer registered would run against a deleted
@@ -303,21 +317,8 @@ async fn serve_runtime(
         if message.session_id() != session.id {
             break false;
         }
-        let mutation_version = message.mutation_version();
-        let file_operation = message.is_file_operation();
-        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await {
-            let _ = outbox_tx.send(ServerEvent::ServerError {
-                recoverable: true,
-                message: error,
-                details: None,
-            });
-            if let Some(document_version) = mutation_version {
-                // A workspace's store was refreshed under the edit lock
-                // before the operation was tried: current enough to undo by.
-                let files = if file_operation { Some(session.current().await.files) } else { None };
-                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version, files });
-            }
-        }
+        // A failure is reported by `handle_message` itself.
+        let _ = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await;
     };
 
     scheduler.close().await;
@@ -333,15 +334,14 @@ async fn serve_runtime(
     preferences.abort();
     if replaced {
         // Told, so it does not reconnect and take the session back — or,
-        // its workspace deleted, try to bring it back. A peer that is
-        // really gone never reads it; the wait is bounded.
+        // its workspace being deleted, why it lost it: whether for good is
+        // known only once the deletion is done, and the client learns it
+        // then, recovering the session. A peer that is really gone never
+        // reads it; the wait is bounded.
         let frame = if session.runtime_seat.is_evicted() {
-            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETED_CLOSE_CODE, reason: WORKSPACE_DELETED_REASON.into() }
+            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETING_CLOSE_CODE, reason: WORKSPACE_DELETING_REASON.into() }
         } else {
-            axum::extract::ws::CloseFrame {
-                code: RUNTIME_REPLACED_CLOSE_CODE,
-                reason: "Replaced by a newer connection to this session".into(),
-            }
+            axum::extract::ws::CloseFrame { code: RUNTIME_REPLACED_CLOSE_CODE, reason: REPLACED_REASON.into() }
         };
         let _ = close_tx.send(frame);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
@@ -717,6 +717,9 @@ async fn run_deps_command(
     }
 }
 
+/// Applies one client message. A failure is reported here — the error,
+/// and for a mutation its refusal with what to undo it by, both before the
+/// edit lock goes — and returned for the caller to know.
 async fn handle_message(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
@@ -748,17 +751,37 @@ async fn handle_message(
         _ => None,
     };
     let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
+    let file_operation = message.is_file_operation();
     if let Some(workspace) = session.workspace_id.as_deref() {
         if let Some((path, _, base)) = &shared {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
-                refuse_conflict(session, outbox, path, version, message.is_file_operation(), conflict).await;
+                refuse_conflict(session, outbox, path, version, file_operation, conflict).await;
                 return Ok(());
             }
         }
-        if lock.is_some() { session.sync_files().await?; }
     }
-    let file_operation = message.is_file_operation();
-    handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
+    let synced = match (&lock, session.workspace_id.is_some()) {
+        (Some(_), true) => session.sync_files().await,
+        _ => Ok(()),
+    };
+    let handled = match synced {
+        Ok(()) => handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = handled {
+        let _ = outbox.send(ServerEvent::ServerError { recoverable: true, message: error.clone(), details: None });
+        if let Some(document_version) = version {
+            // Still under the edit lock: the store was refreshed under it
+            // before the operation was tried, and no peer's change can be
+            // queued for this client between taking these files and
+            // sending them. Taken after the lock went, they could be older
+            // than a project.changed sent just before them, and the client
+            // would put files back to text a peer had already replaced.
+            let files = if file_operation { Some(session.current().await.files) } else { None };
+            let _ = outbox.send(ServerEvent::DocumentRefused { document_version, files });
+        }
+        return Err(error);
+    }
     if let Some(version) = version {
         if let (Some(workspace), Some((path, source, base))) = (session.workspace_id.as_deref(), shared) {
             let recorded = match source {
@@ -1113,11 +1136,13 @@ mod tests {
     async fn serve(state: Arc<AppState>, session: Arc<Session>, heartbeat: Heartbeat, runner: Runner) -> String {
         let app = axum::Router::new().route(
             "/ws",
-            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade,
+                                     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
                 let (state, session, runner) = (Arc::clone(&state), Arc::clone(&session), Arc::clone(&runner));
+                let tab = query.get("tab").cloned();
                 async move {
                     upgrade.on_upgrade(move |socket| {
-                        serve_runtime(state, session, socket, heartbeat, move |session, outbox| {
+                        serve_runtime(state, session, socket, tab, heartbeat, move |session, outbox| {
                             RunScheduler::with_runner(session, outbox, runner)
                         })
                     })
@@ -1188,6 +1213,79 @@ mod tests {
         assert!(session.runtime_connected.load(Ordering::SeqCst));
         assert!(!state.sessions.destroy_if_idle(&session.id, 1).await);
         assert!(state.sessions.is_registered(&session).await);
+    }
+
+    /// The close frame that says a tab was replaced can be lost; the tab
+    /// then sees an ordinary drop and reconnects. Pre-fix that reconnect
+    /// took the session back from the tab that had replaced it.
+    #[tokio::test]
+    async fn a_tab_another_tab_replaced_cannot_take_the_session_back() {
+        let (state, session) = registered_session().await;
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), idle_runner()).await;
+        let mut old = connect(&format!("{url}?tab=old-tab")).await;
+        until("the first tab holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        let mut new = connect(&format!("{url}?tab=new-tab")).await;
+        // The old tab never reads its 4409: as far as it knows, the
+        // network dropped. It reconnects.
+        until("the new tab holds the session", || session.attach_generation.load(Ordering::SeqCst) == 2).await;
+        drop(old.close(None).await);
+        let generation = session.attach_generation.load(Ordering::SeqCst);
+        let mut retry = connect(&format!("{url}?tab=old-tab")).await;
+        loop {
+            match next_frame(&mut retry).await {
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the replaced tab must be refused, got {other:?}"),
+            }
+        }
+        // Not counted as attaching: the new tab's teardown still finds it.
+        assert_eq!(session.attach_generation.load(Ordering::SeqCst), generation);
+        // The new tab is still served...
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new tab must keep the session, got {other:?}"),
+            }
+        }
+        // ...and takes it back from its own stale socket, as a tablet
+        // waking on a new network does.
+        let mut again = connect(&format!("{url}?tab=new-tab")).await;
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the stale socket must be told, got {other:?}"),
+            }
+        }
+        again.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut again).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the same tab must get its session back, got {other:?}"),
+            }
+        }
+        // Once that tab is gone there is nobody to take the session back
+        // from: the replaced one may have it again.
+        drop(again.close(None).await);
+        until("the new tab let go", || !session.runtime_seat.displaced(Some("old-tab"))).await;
+        let mut back = connect(&format!("{url}?tab=old-tab")).await;
+        back.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut back).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("a free session must take the replaced tab back, got {other:?}"),
+            }
+        }
     }
 
     fn settings(auto_run: bool, timeout_ms: u64) -> Frame {
@@ -1291,7 +1389,10 @@ mod tests {
 
     /// Deleting a workspace ended its sessions but not the runtime socket
     /// attached to one: its run went on, writing into the directory being
-    /// removed and listening on a port handed back to the pool.
+    /// removed and listening on a port handed back to the pool. The socket
+    /// is told the workspace is being deleted — a code it recovers from,
+    /// since the removal may yet fail. Pre-fix it was told the workspace
+    /// was deleted (4410), and stayed down even when it was not.
     #[tokio::test]
     async fn deleting_a_workspace_stops_its_run_and_tells_the_socket_why() {
         let state = Arc::new(AppState::new(None));
@@ -1326,7 +1427,7 @@ mod tests {
             match next_frame(&mut client).await {
                 Some(Frame::Text(_)) => continue,
                 Some(Frame::Close(Some(frame))) => {
-                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE);
+                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETING_CLOSE_CODE);
                     break;
                 }
                 other => panic!("the socket must be told its workspace is gone, got {other:?}"),
@@ -1335,7 +1436,7 @@ mod tests {
         // One that authenticated just before is turned away the same way.
         let mut late = connect(&url).await;
         match next_frame(&mut late).await {
-            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE),
+            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETING_CLOSE_CODE),
             other => panic!("a late socket must be refused, got {other:?}"),
         }
     }
@@ -1594,6 +1695,32 @@ mod message_tests {
         let after = h.scheduler.write_stdin(LiveInput::Data(b"late".to_vec())).await.unwrap_err();
         assert_eq!(after, "No program is waiting for input", "the EOF was not sent");
         h.scheduler.close().await;
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
+    }
+
+    /// A refused file operation's undo carries the files the server has.
+    /// Pre-fix they were taken after the edit lock was released, so a
+    /// peer's change could be queued for this client first — and the undo,
+    /// arriving after it with the older files, put them back.
+    #[tokio::test]
+    async fn a_failed_file_operation_is_refused_before_the_edit_lock_goes() {
+        let mut h = harness().await;
+        let rename = RuntimeClientMessage::FileRename {
+            session_id: "test-session".into(),
+            version: 2,
+            path: "missing.zig".into(),
+            new_path: "other.zig".into(),
+            base_revision: Some(0),
+        };
+        let lock = h.collab.edit_lock(WORKSPACE).await;
+        assert!(h.send(rename).await.is_err());
+        // The lock is free again: whatever comes next, a peer's change
+        // included, is queued after the refusal.
+        drop(lock.try_lock().expect("the lock is released"));
+        let events = h.drain();
+        let refused = events.iter().position(|e| matches!(e, ServerEvent::DocumentRefused { document_version: 2, files: Some(_) }));
+        let error = events.iter().position(|e| matches!(e, ServerEvent::ServerError { .. }));
+        assert!(error.is_some() && refused.is_some() && error < refused, "{events:?}");
         tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 

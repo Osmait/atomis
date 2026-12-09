@@ -107,6 +107,8 @@ pub enum WorkspaceError {
     Unknown,
     /// Its metadata is there but cannot be read or parsed right now.
     Unreadable,
+    /// A deletion of it is under way, which may yet fail: ask again.
+    Deleting,
     /// The request cannot be honoured as made.
     Invalid(&'static str),
     /// The server failed doing it; says what, and where.
@@ -119,6 +121,7 @@ impl std::fmt::Display for WorkspaceError {
             WorkspaceError::InvalidId => f.write_str("Invalid workspace id"),
             WorkspaceError::Unknown => f.write_str("Unknown workspace"),
             WorkspaceError::Unreadable => f.write_str("Workspace metadata unreadable"),
+            WorkspaceError::Deleting => f.write_str("This workspace is being deleted"),
             WorkspaceError::Invalid(message) => f.write_str(message),
             WorkspaceError::Io(message) => f.write_str(message),
         }

@@ -620,10 +620,17 @@ impl Drop for PortReservation<'_> {
 /// no FIN, no RST, the server's read never returns — and refusing the
 /// socket it opens on waking would lock it out of its own session until
 /// TCP gave up on the old one, many minutes later.
+///
+/// A tab is told when a different tab takes its seat (4409), and stays
+/// down. That close frame can be lost — the network cut just then — and
+/// the tab would see an ordinary drop, reconnect, and take the session back
+/// from its successor. So the seat remembers which tabs it took from
+/// another one, and turns their retries away itself while a connection
+/// holds it.
 #[derive(Default)]
 pub struct RuntimeSeat {
     /// The connection holding the seat, or the one waiting to take it.
-    holder: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    holder: Arc<std::sync::Mutex<SeatHolders>>,
     /// Held by a connection from taking the seat until it has torn down,
     /// so the next one never runs alongside the last one's teardown.
     lease: Arc<Mutex<()>>,
@@ -632,47 +639,127 @@ pub struct RuntimeSeat {
     evicted: AtomicBool,
 }
 
+/// How many displaced tabs a seat remembers. A session is one tab's, now
+/// and then a duplicate's: a handful is already more than it meets.
+const MAX_DISPLACED_TABS: usize = 16;
+
+#[derive(Default)]
+struct SeatHolders {
+    /// The connection holding the seat, or the newest waiting to take it;
+    /// cleared when it lets go.
+    current: Option<SeatHolder>,
+    /// Tabs another tab took the seat from, oldest first.
+    displaced: std::collections::VecDeque<String>,
+    /// Numbers the connections, so one letting go clears only itself.
+    taken: u64,
+}
+
+struct SeatHolder {
+    replaced: tokio_util::sync::CancellationToken,
+    /// The tab it came from, when it said.
+    tab: Option<String>,
+    number: u64,
+}
+
+impl SeatHolders {
+    /// Whether `tab` is one another tab took the seat from, while that
+    /// other one still holds it. With nobody holding the seat there is
+    /// nobody to take it back from: a replaced tab may come back then.
+    fn refuses(&self, tab: Option<&str>) -> bool {
+        self.current.is_some() && tab.is_some_and(|tab| self.displaced.iter().any(|displaced| displaced == tab))
+    }
+}
+
+/// Why a connection did not get the seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatRefusal {
+    /// A newer connection took over while this one waited.
+    Replaced,
+    /// Another tab took the seat from this tab earlier: it stays down.
+    Displaced,
+    /// The session's workspace is being deleted.
+    Evicted,
+}
+
 /// A connection's hold on the seat; dropping it lets the next one in.
 pub struct RuntimeLease {
     /// Cancelled when a newer connection takes the seat.
     pub replaced: tokio_util::sync::CancellationToken,
+    holders: Arc<std::sync::Mutex<SeatHolders>>,
+    number: u64,
     _lease: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        let mut holders = self.holders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holders.current.as_ref().is_some_and(|holder| holder.number == self.number) {
+            holders.current = None;
+        }
+    }
 }
 
 impl RuntimeSeat {
     /// Takes the seat from whoever holds it: tells that connection it was
-    /// replaced, then waits until it has let go. `None` when a newer
-    /// connection took over while this one was still waiting.
-    pub async fn take(&self) -> Option<RuntimeLease> {
+    /// replaced, then waits until it has let go. `tab` is the tab the
+    /// connection comes from: the same tab reconnecting takes the seat back
+    /// from its own stale socket, while a tab some other tab took the seat
+    /// from is refused for good.
+    pub async fn take(&self, tab: Option<&str>) -> Result<RuntimeLease, SeatRefusal> {
         let replaced = tokio_util::sync::CancellationToken::new();
-        let previous = self
-            .holder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(replaced.clone());
+        let (previous, number) = {
+            let mut holders = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if holders.refuses(tab) {
+                return Err(SeatRefusal::Displaced);
+            }
+            if let Some(tab) = tab {
+                holders.displaced.retain(|displaced| displaced != tab);
+            }
+            holders.taken += 1;
+            let number = holders.taken;
+            let previous = holders.current.replace(SeatHolder { replaced: replaced.clone(), tab: tab.map(str::to_string), number });
+            if let Some(previous_tab) = previous.as_ref().and_then(|previous| previous.tab.clone()) {
+                if tab != Some(previous_tab.as_str()) {
+                    if holders.displaced.len() >= MAX_DISPLACED_TABS {
+                        holders.displaced.pop_front();
+                    }
+                    holders.displaced.push_back(previous_tab);
+                }
+            }
+            (previous, number)
+        };
         if let Some(previous) = previous {
-            previous.cancel();
+            previous.replaced.cancel();
         }
         let lease = tokio::select! {
-            lease = Arc::clone(&self.lease).lock_owned() => lease,
-            () = replaced.cancelled() => return None,
+            lease = Arc::clone(&self.lease).lock_owned() => Some(lease),
+            () = replaced.cancelled() => None,
         };
-        if replaced.is_cancelled() || self.is_evicted() {
-            return None;
+        match lease {
+            _ if self.is_evicted() => Err(SeatRefusal::Evicted),
+            Some(lease) if !replaced.is_cancelled() => {
+                Ok(RuntimeLease { replaced, holders: Arc::clone(&self.holder), number, _lease: lease })
+            }
+            _ => Err(SeatRefusal::Replaced),
         }
-        Some(RuntimeLease { replaced, _lease: lease })
+    }
+
+    /// Whether `take` would refuse `tab` as displaced: checked before a
+    /// connection counts as attaching at all.
+    pub fn displaced(&self, tab: Option<&str>) -> bool {
+        self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuses(tab)
     }
 
     /// Takes the seat for good, for deleting the session's workspace: the
     /// connection holding it is told to go (and, seeing `is_evicted`, tells
     /// its client why), and this waits until it has torn down — its run
     /// stopped, its program no longer writing into the directory or
-    /// listening on the session's port. Every later `take` gets `None`.
+    /// listening on the session's port. Every later `take` is refused.
     pub async fn evict(&self) {
         self.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
-        let holder = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let holder = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.take();
         if let Some(holder) = holder {
-            holder.cancel();
+            holder.replaced.cancel();
         }
         drop(Arc::clone(&self.lease).lock_owned().await);
     }
@@ -710,13 +797,15 @@ pub struct SessionManager {
     /// `sessions` until the scaffold is done, and a concurrent create must
     /// not pick the same one.
     reserved_ports: std::sync::Mutex<std::collections::HashSet<u16>>,
-    /// Workspaces being deleted: no session of theirs is created, nor
-    /// registered by a creation that checked the workspace before.
-    deleting: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// One workspace deletion at a time: a second DELETE must not find the
-    /// sessions gone while the first is still stopping them, and remove the
-    /// directory under them.
-    deletion_gate: Mutex<()>,
+    /// Workspaces being deleted, or waiting to be: no session of theirs is
+    /// created, nor registered by a creation that checked the workspace
+    /// before. Each has a gate letting one deletion of it through at a time
+    /// — a second DELETE must not find the sessions gone while the first is
+    /// still stopping them, and remove the directory under them — while
+    /// deletions of different workspaces go side by side: stopping a
+    /// workspace's sessions can take a while, and another workspace's
+    /// deletion has no reason to wait for it.
+    deletions: std::sync::Mutex<HashMap<String, DeletionGate>>,
     pub root: PathBuf,
     toolchain: tokio::sync::OnceCell<HashMap<String, String>>,
 }
@@ -727,12 +816,51 @@ pub struct SessionManager {
 /// from hanging on one that is not.
 const EVICT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// One workspace's deletions: the gate they pass one at a time, and how
+/// many of them hold it or wait for it.
+struct DeletionGate {
+    gate: Arc<Mutex<()>>,
+    deletions: usize,
+}
+
+/// A deletion of a workspace, from the moment it is asked for: counted in
+/// `SessionManager::deletions` until dropped — a request dropped while it
+/// waits for the gate included — and the workspace's entry removed with
+/// the last one.
+struct DeletionTicket<'a> {
+    manager: &'a SessionManager,
+    workspace: String,
+    gate: Arc<Mutex<()>>,
+}
+
+impl<'a> DeletionTicket<'a> {
+    fn new(manager: &'a SessionManager, workspace: &str) -> Self {
+        let mut deletions = manager.deletions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = deletions
+            .entry(workspace.to_string())
+            .or_insert_with(|| DeletionGate { gate: Arc::new(Mutex::new(())), deletions: 0 });
+        entry.deletions += 1;
+        DeletionTicket { manager, workspace: workspace.to_string(), gate: Arc::clone(&entry.gate) }
+    }
+}
+
+impl Drop for DeletionTicket<'_> {
+    fn drop(&mut self) {
+        let mut deletions = self.manager.deletions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = deletions.get_mut(&self.workspace) {
+            entry.deletions -= 1;
+            if entry.deletions == 0 {
+                deletions.remove(&self.workspace);
+            }
+        }
+    }
+}
+
 /// A workspace deletion under way, from `SessionManager::delete_workspace`
 /// until dropped: sessions of the workspace are refused meanwhile.
 pub struct WorkspaceDeletion<'a> {
-    manager: &'a SessionManager,
-    workspace: String,
-    _gate: tokio::sync::MutexGuard<'a, ()>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    ticket: DeletionTicket<'a>,
 }
 
 impl WorkspaceDeletion<'_> {
@@ -742,7 +870,8 @@ impl WorkspaceDeletion<'_> {
     /// themselves — compile servers, instrumenter workers. Returns their
     /// ids, for the caller to close their language servers.
     pub async fn end_sessions(&self) -> Vec<String> {
-        let workspace = self.workspace.as_str();
+        let manager = self.ticket.manager;
+        let workspace = self.ticket.workspace.as_str();
         let of_workspace = |sessions: &HashMap<String, Arc<Session>>| -> Vec<Arc<Session>> {
             sessions
                 .values()
@@ -750,7 +879,7 @@ impl WorkspaceDeletion<'_> {
                 .cloned()
                 .collect()
         };
-        let attached = of_workspace(&*self.manager.sessions.lock().await);
+        let attached = of_workspace(&*manager.sessions.lock().await);
         for session in &attached {
             if tokio::time::timeout(EVICT_WAIT, session.runtime_seat.evict()).await.is_err() {
                 tracing::warn!(session = %session.id, "a runtime connection outlived the wait for it; deleting anyway");
@@ -759,11 +888,11 @@ impl WorkspaceDeletion<'_> {
         // Still in the map until now, so their ports were not handed out
         // while their programs could be listening on them.
         let taken: Vec<(String, Option<Arc<Session>>)> = {
-            let mut sessions = self.manager.sessions.lock().await;
+            let mut sessions = manager.sessions.lock().await;
             of_workspace(&sessions)
                 .into_iter()
                 .map(|session| {
-                    let taken = self.manager.take_locked(&mut sessions, &session.id);
+                    let taken = manager.take_locked(&mut sessions, &session.id);
                     (session.id.clone(), taken)
                 })
                 .collect()
@@ -774,16 +903,6 @@ impl WorkspaceDeletion<'_> {
             ids.push(id);
         }
         ids
-    }
-}
-
-impl Drop for WorkspaceDeletion<'_> {
-    fn drop(&mut self) {
-        self.manager
-            .deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.workspace);
     }
 }
 
@@ -869,8 +988,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             retired: std::sync::Mutex::new(HashMap::new()),
             reserved_ports: std::sync::Mutex::new(std::collections::HashSet::new()),
-            deleting: std::sync::Mutex::new(std::collections::HashSet::new()),
-            deletion_gate: Mutex::new(()),
+            deletions: std::sync::Mutex::new(HashMap::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
         }
@@ -974,8 +1092,10 @@ impl SessionManager {
             Some(workspace_id) => {
                 let dir = crate::domain::workspace::workspace_dir(workspace_id)
                     .ok_or("Invalid workspace id")?;
+                // Not "unknown": the deletion may yet fail, and a client
+                // told the workspace is gone forgets it.
                 if self.is_deleting(workspace_id) {
-                    return Err(crate::domain::workspace::WorkspaceError::Unknown.to_string());
+                    return Err(crate::domain::workspace::WorkspaceError::Deleting.to_string());
                 }
                 let meta = crate::domain::workspace::open_meta(&dir).await.map_err(|error| error.to_string())?;
                 Some((dir, meta))
@@ -1303,16 +1423,13 @@ impl SessionManager {
         Self::clean_up(id, session).await;
     }
 
-    /// Starts deleting `workspace`, once any other deletion is done: from
-    /// here until the returned guard is dropped, no session of it is
+    /// Starts deleting `workspace`, once any other deletion of it is done:
+    /// from here until the returned guard is dropped, no session of it is
     /// created or registered. End its sessions with `end_sessions`.
     pub async fn delete_workspace(&self, workspace: &str) -> WorkspaceDeletion<'_> {
-        let gate = self.deletion_gate.lock().await;
-        self.deleting
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(workspace.to_string());
-        WorkspaceDeletion { manager: self, workspace: workspace.to_string(), _gate: gate }
+        let ticket = DeletionTicket::new(self, workspace);
+        let gate = Arc::clone(&ticket.gate).lock_owned().await;
+        WorkspaceDeletion { _gate: gate, ticket }
     }
 
     /// Registers a session just created. One of a workspace is checked
@@ -1322,7 +1439,10 @@ impl SessionManager {
     async fn admit(&self, session: Arc<Session>, workspace_dir: Option<&Path>) -> Result<(), String> {
         let mut sessions = self.sessions.lock().await;
         if let (Some(workspace), Some(dir)) = (session.workspace_id.as_deref(), workspace_dir) {
-            if self.is_deleting(workspace) || !crate::domain::workspace::meta_exists(dir) {
+            if self.is_deleting(workspace) {
+                return Err(crate::domain::workspace::WorkspaceError::Deleting.to_string());
+            }
+            if !crate::domain::workspace::meta_exists(dir) {
                 return Err(crate::domain::workspace::WorkspaceError::Unknown.to_string());
             }
         }
@@ -1331,10 +1451,10 @@ impl SessionManager {
     }
 
     fn is_deleting(&self, workspace: &str) -> bool {
-        self.deleting
+        self.deletions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(workspace)
+            .contains_key(workspace)
     }
 
     /// Destroys the session only if no socket attached since `generation`
@@ -1555,7 +1675,9 @@ mod reap_tests {
 
         let deletion = manager.delete_workspace("ws").await;
         let refused = manager.admit(workspace_session(&dir, "during", "ws"), Some(&dir)).await;
-        assert_eq!(refused.unwrap_err(), "Unknown workspace");
+        // Not "unknown" yet: the deletion may fail, and a client told the
+        // workspace is gone forgets it.
+        assert_eq!(refused.unwrap_err(), "This workspace is being deleted");
         std::fs::remove_dir_all(&dir).unwrap();
         drop(deletion);
         // Deleted by then: its metadata is gone.
@@ -1582,6 +1704,28 @@ mod reap_tests {
         drop(first);
         tokio::time::timeout(std::time::Duration::from_secs(5), second).await.expect("in time").expect("task");
         assert!(!manager.is_deleting("ws"), "the deletion is over once its guard goes");
+    }
+
+    /// Every deletion used to pass one server-wide gate, held while the
+    /// workspace's sessions stopped (up to 15 s each): deleting one
+    /// workspace held up deleting any other.
+    #[tokio::test]
+    async fn deletions_of_different_workspaces_do_not_wait_for_each_other() {
+        let manager = SessionManager::new();
+        let first = manager.delete_workspace("ws-a").await;
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), manager.delete_workspace("ws-b"))
+            .await
+            .expect("not held up by another workspace's deletion");
+        assert!(manager.is_deleting("ws-a") && manager.is_deleting("ws-b"));
+        drop(second);
+        assert!(!manager.is_deleting("ws-b"));
+        assert!(manager.is_deleting("ws-a"));
+        // A request for the same workspace that gave up while it waited
+        // (its client went away) leaves nothing behind.
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(50), manager.delete_workspace("ws-a")).await;
+        assert!(gave_up.is_err(), "the same workspace still waits");
+        drop(first);
+        assert!(!manager.is_deleting("ws-a"));
     }
 
     #[tokio::test]
