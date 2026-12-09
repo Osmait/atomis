@@ -4,6 +4,7 @@ import {
 	flushPreferencesNow,
 	hydratePreferences,
 	readStoredItem,
+	refreshPreferences,
 	resetPreferencesForTest,
 	subscribeToPreferences,
 	writeStoredItem,
@@ -147,6 +148,38 @@ async function hydrated(
 	stubFetch(() => json({ preferences }));
 	await hydratePreferences();
 }
+
+describe("coming back after being away", () => {
+	it("takes what changed elsewhere meanwhile, but keeps a local change not yet sent", async () => {
+		const SETTINGS = "atomis.settings.v1";
+		await hydrated({ [THEME]: '{"theme":"mocha"}', [SETTINGS]: '{"autoRun":true}' });
+		writeStoredItem(SETTINGS, '{"autoRun":false}');
+		const seen: string[] = [];
+		subscribeToPreferences((changed) => seen.push(...changed));
+		stubFetch(() => json({ preferences: { [THEME]: '{"theme":"latte"}', [SETTINGS]: '{"autoRun":true}' } }));
+
+		await refreshPreferences();
+
+		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
+		expect(readStoredItem(SETTINGS)).toBe('{"autoRun":false}');
+		expect(seen).toEqual([THEME]);
+	});
+
+	it("keeps a change whose save is still on its way", async () => {
+		await hydrated({ [THEME]: '{"theme":"mocha"}' });
+		const put = { finish: (): void => {} };
+		stubFetch((_url, init) => init?.method === "PUT"
+			? new Promise<Response>((resolve) => { put.finish = () => resolve(json({})); })
+			: json({ preferences: { [THEME]: '{"theme":"mocha"}' } }));
+		writeStoredItem(THEME, '{"theme":"latte"}');
+		await vi.advanceTimersByTimeAsync(500);
+
+		await refreshPreferences();
+		put.finish();
+
+		expect(readStoredItem(THEME)).toBe('{"theme":"latte"}');
+	});
+});
 
 describe("changes arriving live from another device", () => {
 	it("applies the new value and reports which keys moved", async () => {

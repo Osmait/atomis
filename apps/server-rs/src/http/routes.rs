@@ -123,6 +123,11 @@ pub(crate) async fn create_session(
     {
         Ok(response) => match restore_new_session(&state, response, request.files.as_deref(), request.input).await {
             Ok(response) => {
+                if let (Some(previous), Some(workspace)) = (&request.continues, &response.workspace) {
+                    if let Some(from) = state.sessions.claim_retired(previous, &workspace.id, &response.session_id) {
+                        state.collab.succeed(&workspace.id, &from, &response.session_id).await;
+                    }
+                }
                 if let Some(dependencies) = request.dependencies.filter(|names| !names.is_empty()) {
                     if let Some(session) = state.sessions.authenticate(&response.session_id, &response.auth_token).await {
                         *session.pending_dependencies.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =

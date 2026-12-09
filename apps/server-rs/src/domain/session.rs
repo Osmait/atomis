@@ -457,6 +457,19 @@ impl Session {
     }
 }
 
+/// How many destroyed sessions are remembered per workspace for a
+/// replacement to continue. Per workspace, so sessions of other workspaces
+/// never push out the proof one of its own tabs still needs: evicting it
+/// takes this many sessions of the same workspace retiring after it.
+const MAX_RETIRED_PER_WORKSPACE: usize = 32;
+
+struct Retired {
+    id: String,
+    token: String,
+    /// The replacement that claimed it last.
+    successor: Option<String>,
+}
+
 struct PortReservation<'a> {
     ports: &'a std::sync::Mutex<std::collections::HashSet<u16>>,
     port: u16,
@@ -491,6 +504,9 @@ impl Drop for LspAttachment {
 
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Workspace sessions destroyed lately. A replacement proves it
+    /// continues one with the old token.
+    retired: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Retired>>>,
     /// Ports picked for sessions still being created: they are not in
     /// `sessions` until the scaffold is done, and a concurrent create must
     /// not pick the same one.
@@ -578,6 +594,7 @@ impl SessionManager {
         let uid = unsafe { libc::getuid() };
         SessionManager {
             sessions: Mutex::new(HashMap::new()),
+            retired: std::sync::Mutex::new(HashMap::new()),
             reserved_ports: std::sync::Mutex::new(std::collections::HashSet::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
@@ -608,7 +625,7 @@ impl SessionManager {
                 })
                 .map(|session| session.id.clone())
                 .collect();
-            ids.into_iter().map(|id| { let session = sessions.remove(&id); (id, session) }).collect()
+            ids.into_iter().map(|id| { let session = self.take_locked(&mut sessions, &id); (id, session) }).collect()
         };
         let mut ids = Vec::with_capacity(reaped.len());
         for (id, session) in reaped {
@@ -967,8 +984,27 @@ impl SessionManager {
         self.sessions.lock().await.len()
     }
 
+    /// Takes a session out of the map, retiring a workspace one in the
+    /// same step: from the moment it answers 404, a replacement can prove
+    /// it continues it. Called with the map locked.
+    fn take_locked(&self, sessions: &mut HashMap<String, Arc<Session>>, id: &str) -> Option<Arc<Session>> {
+        let session = sessions.remove(id)?;
+        if let Some(workspace) = &session.workspace_id {
+            let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retired = retired.entry(workspace.clone()).or_default();
+            if retired.len() >= MAX_RETIRED_PER_WORKSPACE {
+                retired.pop_front();
+            }
+            retired.push_back(Retired { id: session.id.clone(), token: session.token.clone(), successor: None });
+        }
+        Some(session)
+    }
+
     pub async fn destroy(&self, id: &str) {
-        let session = self.sessions.lock().await.remove(id);
+        let session = {
+            let mut sessions = self.sessions.lock().await;
+            self.take_locked(&mut sessions, id)
+        };
         Self::clean_up(id, session).await;
     }
 
@@ -987,7 +1023,7 @@ impl SessionManager {
             if !idle {
                 return false;
             }
-            sessions.remove(id)
+            self.take_locked(&mut sessions, id)
         };
         Self::clean_up(id, session).await;
         true
@@ -1014,6 +1050,24 @@ impl SessionManager {
             }
             let _ = tokio::fs::remove_dir_all(&session.root).await;
         }
+    }
+
+    /// When `credentials` name a destroyed session of `workspace`: the
+    /// session whose run of writes `successor` now continues — the retired
+    /// one, or the replacement an earlier claim made (a retry after its
+    /// response was lost; that replacement was never used).
+    pub fn claim_retired(
+        &self,
+        credentials: &crate::protocol::SessionCredentials,
+        workspace: &str,
+        successor: &str,
+    ) -> Option<String> {
+        let mut retired = self.retired.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = retired.get_mut(workspace)?.iter_mut().find(|entry| {
+            entry.id == credentials.session_id && timing_safe_eq(&entry.token, &credentials.auth_token)
+        })?;
+        let from = entry.successor.replace(successor.to_string()).unwrap_or_else(|| entry.id.clone());
+        Some(from)
     }
 
     pub async fn close(&self) {
@@ -1091,6 +1145,28 @@ mod create_tests {
         manager.destroy(&created.session_id).await;
         assert!(!root.exists());
         let _ = std::fs::remove_dir_all(&manager.root);
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    #[test]
+    fn a_continuation_needs_the_token_and_survives_a_retry() {
+        let manager = SessionManager::new();
+        manager.retired.lock().unwrap().entry("w".into()).or_default().push_back(Retired {
+            id: "a".into(),
+            token: "secret".into(),
+            successor: None,
+        });
+        let wrong = crate::protocol::SessionCredentials { session_id: "a".into(), auth_token: "guess".into() };
+        assert_eq!(manager.claim_retired(&wrong, "w", "c"), None);
+        let proof = crate::protocol::SessionCredentials { session_id: "a".into(), auth_token: "secret".into() };
+        assert_eq!(manager.claim_retired(&proof, "other", "c"), None);
+        assert_eq!(manager.claim_retired(&proof, "w", "c").as_deref(), Some("a"));
+        // The answer naming c was lost; the retry hands c's run on to d.
+        assert_eq!(manager.claim_retired(&proof, "w", "d").as_deref(), Some("c"));
     }
 }
 

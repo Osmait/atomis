@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { refreshPreferences } from "../../shared/stores/storage.js";
 import {
+	isDependencyName,
 	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
@@ -117,7 +119,9 @@ interface RuntimeSocketOptions {
 	revisionRef: React.RefObject<number | undefined>;
 	lspClientsRef: React.RefObject<Partial<Record<Language, LspClient>>>;
 	setStatus: (status: string) => void;
-	onSessionExpired?: (unsaved: boolean) => Promise<void>;
+	/** Called with the paths of local work the expired session never
+	 * confirmed; that work is replayed once the replacement opens. */
+	onSessionExpired?: (dirty: readonly string[]) => Promise<void>;
 	/** True while a run is in flight: an idle tab does not let go then. */
 	busyRef?: React.RefObject<boolean>;
 	/** Told which language clients the idle pause closed, so the next edit
@@ -155,8 +159,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
 	const unacknowledgedRef = useRef(new Map<number, QueuedMessage>());
-	/** Per path, the version of its last update refused here for size. */
-	const refusedRef = useRef(new Map<string, number>());
+	/** Per path, the latest edit too large to send: unsaved work that never
+	 * took a version (the server never saw it), kept apart so the version
+	 * sequence stays exactly what was sent. */
+	const localOnlyRef = useRef(new Map<string, QueuedMessage>());
+	/** Per path, the latest edit the server refused (a conflict): never
+	 * sent again, but its text stays in the editor until the user edits
+	 * the file again, so a peer catalog must not replace it either. */
+	const conflictedRef = useRef(new Map<string, QueuedMessage>());
 	const recoveringRef = useRef(false);
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
@@ -170,6 +180,19 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	 * installs and removals, then the run or cancel of the click that woke
 	 * it — sent once open. */
 	const afterOpenRef = useRef<{ input?: QueuedMessage; deps?: QueuedMessage[]; run?: QueuedMessage }>({});
+	/** Across an expired session's recovery: the workspace it had and the
+	 * edits and file operations it never confirmed, oldest first. */
+	const carryRef = useRef<{ workspace: string | undefined; ops: QueuedMessage[] } | undefined>(undefined);
+	/** Those operations, once the replacement is the same workspace: sent
+	 * when its socket opens. */
+	const replayRef = useRef<QueuedMessage[]>([]);
+	/** Installs and removals that waited out a reconnect: the server runs
+	 * one at a time and refuses the next while one runs, so they go one by
+	 * one, each after the previous finished. */
+	const depsQueueRef = useRef<QueuedMessage[]>([]);
+	/** Set by the first open of the page: every later one (a reconnect, a
+	 * recovered session) re-reads preferences. */
+	const openedRef = useRef(false);
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -177,7 +200,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
-		refusedRef.current.clear();
+		localOnlyRef.current.clear();
+		conflictedRef.current.clear();
 	}, [session]);
 
 	const sendRuntime = useCallback(
@@ -187,27 +211,49 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				typed.baseRevision = revisionRef.current;
 			// Even an update refused locally is unsaved work that recovery
 			// must preserve (or report as too large), never silently discard.
-			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined)
-				unacknowledgedRef.current.set(typed.version, typed);
 			// The server closes the socket outright past its frame limit,
 			// and the reconnect would push the same oversized source again:
 			// a silent forever-loop. Refuse here, visibly.
 			const refusal =
 				typed.type === "document.update" ? runtimeLimitRefusal(typed) : undefined;
 			if (refusal) {
-				// Only the latest refused snapshot of a file is unsaved work:
-				// the earlier ones were never sent, so nothing would ever
-				// acknowledge them, and each holds a whole copy of the file.
-				const path = typed.path ?? "";
-				const earlier = refusedRef.current.get(path);
-				if (earlier !== undefined && earlier !== typed.version) unacknowledgedRef.current.delete(earlier);
-				if (typed.version !== undefined) refusedRef.current.set(path, typed.version);
+				// Only the latest refused snapshot of a file is unsaved work.
+				localOnlyRef.current.set(typed.path ?? "", typed);
 				setStatus(refusal);
 				return;
+			}
+			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined) {
+				unacknowledgedRef.current.set(typed.version, typed);
+				// A newer edit of the file supersedes its oversized or
+				// refused one; a rename or a delete carries them along.
+				if (typed.path !== undefined) {
+					for (const held of [localOnlyRef.current, conflictedRef.current]) {
+						const record = held.get(typed.path);
+						if (record === undefined) continue;
+						if (typed.type === "document.update" || typed.type === "file.delete") held.delete(typed.path);
+						else if (typed.type === "file.rename" && typed.newPath !== undefined) {
+							held.delete(typed.path);
+							held.set(typed.newPath, { ...record, path: typed.newPath });
+						}
+					}
+				}
 			}
 			const socket = runtimeRef.current;
 			if (socket?.readyState === WebSocket.OPEN) {
 				socket.send(JSON.stringify(typed));
+				return;
+			}
+			// The panel already cleared the name it was typed into: an
+			// install or removal waits for any reopen, not only a wake-up —
+			// unless the server would refuse the name outright, which ends
+			// in no completion event and would stall the ones after it.
+			if (typed.type === "deps.add" || typed.type === "deps.remove") {
+				const name = (typed as { name?: string }).name ?? "";
+				if (!isDependencyName(name)) {
+					setStatus(`Not a package name: ${name}`);
+					return;
+				}
+				(afterOpenRef.current.deps ??= []).push(typed);
 				return;
 			}
 			// Only while an idle tab wakes, which is seconds: a run asked for
@@ -216,11 +262,6 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				// Input is state, not a moment: the run after it must read it.
 				if (typed.type === "input.update") {
 					afterOpenRef.current.input = typed;
-					return;
-				}
-				// The panel already cleared the name it was typed into.
-				if (typed.type === "deps.add" || typed.type === "deps.remove") {
-					(afterOpenRef.current.deps ??= []).push(typed);
 					return;
 				}
 				if (typed.type === "run.request" || typed.type === "run.cancel") {
@@ -271,10 +312,52 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				...settingsRef.current,
 				serve: serveRef?.current ?? false,
 			});
+			// The server sends the dependency catalog only when asked, and
+			// a request sent before the socket opened was dropped.
+			sendRuntime({ type: "deps.list", sessionId: session.sessionId });
+			// Preferences changed elsewhere while this tab was away — a
+			// replacement session counts: it opens with a fresh retry count.
+			if (openedRef.current) void refreshPreferences();
+			openedRef.current = true;
 			// Everything that happened while the socket was away, in order:
 			// creates before the edits that need them, versions ascending.
-			const pending = pendingRef.current;
+			// What an expired session never confirmed goes first, before
+			// what was typed while its replacement opened, and the whole
+			// sequence is renumbered for this session so the newest edit
+			// stays last. Each keeps the revision it was made on, so a file
+			// another device has since changed comes back as a conflict.
+			const replay = replayRef.current;
+			replayRef.current = [];
+			let pending = pendingRef.current;
 			pendingRef.current = [];
+			if (replay.length > 0) {
+				for (const queued of pending)
+					if (queued.version !== undefined) unacknowledgedRef.current.delete(queued.version);
+				let version = 1;
+				// Refused since the reopen: newer than anything below, since
+				// a sendable edit of the same file would have cleared it.
+				const newest = new Map(localOnlyRef.current);
+				pending = [...replay, ...pending].flatMap((operation) => {
+					if (operation.version === undefined) return [operation];
+					// Refused locally before, for the same reason: never sent,
+					// and still unsaved, so a later recovery keeps it — unless
+					// a later edit of the file below supersedes it.
+					if (operation.type === "document.update" && runtimeLimitRefusal(operation) !== undefined) {
+						localOnlyRef.current.set(operation.path ?? "", operation);
+						return [];
+					}
+					if (operation.type === "document.update" && operation.path !== undefined)
+						localOnlyRef.current.delete(operation.path);
+					version += 1;
+					const renumbered = { ...operation, sessionId: session.sessionId, version };
+					unacknowledgedRef.current.set(version, renumbered);
+					return [renumbered];
+				});
+				for (const [path, operation] of newest) localOnlyRef.current.set(path, operation);
+				// Exactly the last version used: a run is asked at the
+				// counter, and the server refuses one that is not current.
+				versionRef.current = version;
+			}
 			for (const queued of pending) socket.send(JSON.stringify(queued));
 			const afterOpen = afterOpenRef.current;
 			afterOpenRef.current = {};
@@ -308,12 +391,18 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						: { baseRevision: revisionRef.current }),
 				});
 			}
-			if (afterOpen.input) socket.send(JSON.stringify(afterOpen.input));
-			for (const action of afterOpen.deps ?? []) socket.send(JSON.stringify(action));
+			// Asked of the session a recovery replaced, perhaps: they go to
+			// this one.
+			const here = (queued: QueuedMessage): string => JSON.stringify({ ...queued, sessionId: session.sessionId });
+			if (afterOpen.input) socket.send(here(afterOpen.input));
+			depsQueueRef.current = [...depsQueueRef.current, ...(afterOpen.deps ?? [])]
+				.map(action => ({ ...action, sessionId: session.sessionId }));
+			const firstAction = depsQueueRef.current.shift();
+			if (firstAction) socket.send(JSON.stringify(firstAction));
 			// The push above may have moved the version past the one the run
 			// was asked at, and the server refuses a run of a stale version.
 			if (afterOpen.run)
-				socket.send(JSON.stringify(afterOpen.run.type === "run.request"
+				socket.send(here(afterOpen.run.type === "run.request"
 					? { ...afterOpen.run, version: versionRef.current }
 					: afterOpen.run));
 		});
@@ -330,12 +419,34 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					}
 					return;
 				}
-				if (event.type === "project.changed" && unacknowledgedRef.current.size > 0) {
-					// A peer catalog must not throw away our unconfirmed local work.
-					const dirty = new Set([...unacknowledgedRef.current.values()].flatMap(item =>
-						[item.path, item.newPath].filter((path): path is string => path !== undefined)));
-					const local = filesRef.current.filter(file => dirty.has(file.path));
-					event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
+				// One deferred install or removal finished: the next one.
+				if (event.type === "deps.state" && (event.state === "idle" || event.state === "failed")) {
+					const next = depsQueueRef.current.shift();
+					if (next) socket.send(JSON.stringify(next));
+				}
+				// Refused (a conflict, or an error reported beside this): it
+				// will never be saved, and held here it would make every
+				// later recovery treat the session as dirty.
+				if (event.type === "document.refused") {
+					const refused = unacknowledgedRef.current.get(event.documentVersion);
+					unacknowledgedRef.current.delete(event.documentVersion);
+					if (refused?.type === "document.update" && refused.path !== undefined)
+						conflictedRef.current.set(refused.path, refused);
+					return;
+				}
+				// A catalog (a peer's change, or the one answering a replay)
+				// must not throw away local text the server does not have:
+				// unconfirmed, too large to send, or refused.
+				if (event.type === "project.changed" || event.type === "project.files") {
+					const dirty = new Set([
+						...unacknowledgedRef.current.values(),
+						...localOnlyRef.current.values(),
+						...conflictedRef.current.values(),
+					].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
+					if (dirty.size > 0) {
+						const local = filesRef.current.filter(file => dirty.has(file.path));
+						event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
+					}
 				}
 				handleRuntimeEvent(event);
 			} catch (error) {
@@ -372,7 +483,20 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 							if (disposed) return;
 							if (response.status === 404 && !recoveringRef.current) {
 								recoveringRef.current = true;
-								try { await onSessionExpired(unacknowledgedRef.current.size > 0); return; }
+								// A replay still waiting for its socket is older than
+								// anything since, and as unsaved.
+								const ops = [
+									...replayRef.current,
+									...[...unacknowledgedRef.current.entries()]
+										.toSorted(([a], [b]) => a - b)
+										.map(([, operation]) => operation),
+									...localOnlyRef.current.values(),
+								];
+								const dirty = [...new Set(ops.flatMap(operation =>
+									[operation.path, operation.newPath].filter((path): path is string => path !== undefined)))];
+								carryRef.current = { workspace: session.workspace?.id, ops };
+								try { await onSessionExpired(dirty); return; }
+								catch (error) { carryRef.current = undefined; throw error; }
 								finally { recoveringRef.current = false; }
 							}
 						} catch (error) {
@@ -472,11 +596,21 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		};
 	}, [busyRef, lspClientsRef, onIdlePause, session, setStatus]);
 
-	// A different session starts awake.
+	// A different session starts awake. One that replaces an expired
+	// session of the same workspace (or scratch for scratch) inherits what
+	// the old one left unconfirmed, and the requests of the click that woke
+	// the tab: the session ending under a sleeping tab is the usual case.
 	useEffect(() => {
+		const carry = carryRef.current;
+		carryRef.current = undefined;
+		const inherits = carry !== undefined && carry.workspace === session?.workspace?.id;
+		replayRef.current = inherits && carry.workspace !== undefined ? carry.ops : [];
 		pausedRef.current = false;
-		wakingRef.current = false;
-		afterOpenRef.current = {};
+		if (!inherits) {
+			wakingRef.current = false;
+			afterOpenRef.current = {};
+			depsQueueRef.current = [];
+		}
 		setPaused(false);
 	}, [session]);
 
@@ -494,7 +628,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
-		refusedRef.current.clear();
+		localOnlyRef.current.clear();
+		conflictedRef.current.clear();
 		if (retryTimerRef.current !== undefined) {
 			clearTimeout(retryTimerRef.current);
 			retryTimerRef.current = undefined;

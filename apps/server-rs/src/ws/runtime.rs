@@ -294,12 +294,16 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         if message.session_id() != session.id {
             break;
         }
+        let mutation_version = message.mutation_version();
         if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
                 message: error,
                 details: None,
             });
+            if let Some(document_version) = mutation_version {
+                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version });
+            }
         }
     }
 
@@ -663,6 +667,9 @@ async fn handle_message(
         if let Some((_, path, _, base)) = &mutation {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
                 let _ = outbox.send(ServerEvent::DocumentConflict { path: path.clone(), revision: conflict.current });
+                if let Some((version, ..)) = &mutation {
+                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: *version });
+                }
                 return Ok(());
             }
         }

@@ -127,6 +127,18 @@ impl Collab {
         else { Err(Conflict { current }) }
     }
 
+    /// `to` carries on the run of writes `from` was making (the same client
+    /// in a new session): its edits on a base inside that run are not
+    /// conflicts. Nothing changes when someone else wrote last.
+    pub async fn succeed(&self, workspace: &str, from: &str, to: &str) {
+        let mut state = self.state.lock().await;
+        if let Some((writer, _)) = state.writers.get_mut(workspace) {
+            if writer == from {
+                *writer = to.to_string();
+            }
+        }
+    }
+
     pub async fn revision(&self, workspace: &str) -> u64 {
         self.state.lock().await.revisions.get(workspace).copied().unwrap_or(0)
     }
@@ -212,6 +224,19 @@ mod tests {
             assert_eq!(collab.record_edit("w", "a", "main.py", "text", Some(0)).await.unwrap(), expected);
         }
         assert!(collab.check_writer_base("w", "a", Some(99)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_session_that_continues_another_keeps_its_run_of_writes() {
+        let collab = Collab::new();
+        // `a` wrote on base 0; its acknowledgement was lost with the socket.
+        collab.record_edit("w", "a", "main.py", "A", Some(0)).await.unwrap();
+        collab.succeed("w", "a", "c").await;
+        collab.record_edit("w", "c", "main.py", "B", Some(0)).await.unwrap();
+        // Only the last writer can be continued: a peer's write still wins.
+        collab.record_edit("w", "b", "main.py", "peer", Some(2)).await.unwrap();
+        collab.succeed("w", "c", "d").await;
+        assert!(collab.record_edit("w", "d", "main.py", "stale", Some(2)).await.is_err());
     }
 
     #[tokio::test]
