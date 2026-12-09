@@ -41,12 +41,8 @@ class Collector(ast.NodeVisitor):
         self.manual_ids = set(manual_ids)
         self.line_starts = line_starts
         self.probes = []
-        # (line, byte column, text[, bytes of the line the text replaces])
         self.insertions = []
         self.loops = []
-        # Whether the program binds a `print` of its own, which a rewritten
-        # call would bypass.
-        self.own_print = False
 
     def _offset(self, lineno, col_offset):
         return self.line_starts[lineno - 1] + col_offset
@@ -229,34 +225,6 @@ class Collector(ast.NodeVisitor):
             end_line = node.end_lineno or node.lineno
             end_col = node.end_col_offset or 0
             enclosing = self.loops[-1] if self.loops else None
-            if not self.own_print:
-                # `print(…)` → `_atomis_print(…)(…)`: the runtime's print
-                # writes the text and its marker in one write. A marker
-                # call after the print raced every other thread's output.
-                if enclosing and enclosing[2]:
-                    loop_line, loop_col, variable = enclosing
-                    printer = '_atomis_print_loop(%d, %d, %d, %d, %d, %d, "%s", %s)' % (
-                        fd,
-                        self.file_id,
-                        node.lineno,
-                        node.col_offset + 1,
-                        loop_line,
-                        loop_col,
-                        variable,
-                        variable,
-                    )
-                else:
-                    printer = "_atomis_print(%d, %d, %d, %d)" % (
-                        fd,
-                        self.file_id,
-                        node.lineno,
-                        node.col_offset + 1,
-                    )
-                self.insertions.append(
-                    (call.func.lineno, call.func.col_offset, printer, len(b"print"))
-                )
-                self.generic_visit(node)
-                return
             if enclosing and enclosing[2]:
                 loop_line, loop_col, variable = enclosing
                 self.insertions.append(
@@ -300,42 +268,8 @@ def _editor_column(source, lineno, offset):
     return len(before.encode("utf-16-le")) // 2 + max(0, offset - 1 - len(before)) + 1
 
 
-def _binds_print(tree):
-    """Whether the program may have a `print` of its own anywhere: any
-    binding of that name (a function, class, parameter, assignment, import,
-    `except … as`, a match capture, a type parameter), or a wildcard import,
-    which may bring one. Conservative: a false alarm only costs the
-    single-write marker, a miss would call the builtin instead of theirs."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id == "print" and not isinstance(node.ctx, ast.Load):
-            return True
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "print":
-            return True
-        if isinstance(node, ast.arg) and node.arg == "print":
-            return True
-        if isinstance(node, ast.alias) and (node.name == "*" or (node.asname or node.name) == "print"):
-            return True
-        if isinstance(node, ast.ExceptHandler) and node.name == "print":
-            return True
-        if getattr(ast, "MatchAs", None) and isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == "print":
-            return True
-        if getattr(ast, "MatchMapping", None) and isinstance(node, ast.MatchMapping) and node.rest == "print":
-            return True
-        if type(node).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple") and getattr(node, "name", None) == "print":
-            return True
-        if isinstance(node, (ast.Global, ast.Nonlocal)) and "print" in node.names:
-            return True
-    return False
-
-
 def instrument(source, uri, auto_inspect, manual_ids, file_id):
-    if (
-        "; _atomis_probe(\"" in source
-        or "; _atomis_log(" in source
-        or "; _atomis_log_loop(" in source
-        or "_atomis_print(" in source
-        or "_atomis_print_loop(" in source
-    ):
+    if "; _atomis_probe(\"" in source or "; _atomis_log(" in source or "; _atomis_log_loop(" in source:
         return {"generated": source, "probes": [], "parseDiagnostics": []}
     try:
         tree = ast.parse(source)
@@ -358,14 +292,12 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
         line_starts.append(offset)
         offset += len(line) + 1
     collector = Collector(uri, file_id, auto_inspect, manual_ids, line_starts)
-    collector.own_print = _binds_print(tree)
     collector.visit(tree)
     collector.insertions.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    for line_number, col, text, *replaced in collector.insertions:
+    for line_number, col, text in collector.insertions:
         line = encoded_lines[line_number - 1]
-        removed = replaced[0] if replaced else 0
         encoded_lines[line_number - 1] = (
-            line[:col] + text.encode("utf-8") + line[col + removed:]
+            line[:col] + text.encode("utf-8") + line[col:]
         )
     generated = b"\n".join(encoded_lines).decode("utf-8")
     if generated.count("\n") != source.count("\n"):

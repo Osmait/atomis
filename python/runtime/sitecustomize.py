@@ -7,12 +7,10 @@ log markers ride the same stream objects `print` uses so ordering is exact.
 """
 
 import builtins
-import io
 import json
 import os
 import reprlib
 import sys
-import threading
 
 _MAX_PREVIEW = 512
 _MARKER_START = "\x1e"
@@ -94,7 +92,10 @@ def _log(fd, file_id, line, column):
         pass
 
 
-def _loop_marker(file_id, line, column, loop_line, loop_column, variable, value):
+def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
+    stream = _stream(fd)
+    if stream is None:
+        return
     preview = _preview_of(value)
     preview, _ = _truncate(preview)
     # The marker travels in-band on stdout: a preview carrying the marker's
@@ -105,67 +106,15 @@ def _loop_marker(file_id, line, column, loop_line, loop_column, variable, value)
         .replace(_MARKER_END, "?")
         .replace("\n", "\\n")
     )
-    return (
-        f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
-        f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
-    )
-
-
-def _log_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
-    stream = _stream(fd)
-    if stream is None:
-        return
-    marker = _loop_marker(file_id, line, column, loop_line, loop_column, variable, value)
     try:
-        stream.write(marker)
+        stream.write(
+            f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}"
+            f":{loop_line}:{loop_column}:{variable}:{preview}{_MARKER_END}"
+        )
     except Exception:  # noqa: BLE001
         pass
-
-
-# Reentrant: a signal handler that prints runs on the thread holding it.
-_print_lock = threading.RLock()
-# The builtin as it was at startup: replaced later (mock.patch, a logging
-# shim), calls go to the replacement exactly as the program wrote them.
-_builtin_print = builtins.print
-
-
-def _marked_print(fd, marker):
-    """`print`, writing its text and the source marker in ONE write under a
-    lock. `print` itself writes each argument, separator and ending apart,
-    and the marker came after: threads printing at once interleaved them,
-    and a line took another's location and loop value."""
-
-    def marked_print(*args, **kwargs):
-        stream = _stream(fd)
-        file = kwargs.get("file")
-        target = sys.stdout if file is None else file
-        if builtins.print is not _builtin_print or stream is None or target is not stream:
-            # A print of the program's own, or to a stream of its own: the
-            # call exactly as written, no marker.
-            return builtins.print(*args, **kwargs)
-        text = io.StringIO()
-        _builtin_print(*args, **{**kwargs, "file": text, "flush": False})
-        with _print_lock:
-            stream.write(text.getvalue() + marker)
-            if kwargs.get("flush"):
-                stream.flush()
-        return None
-
-    return marked_print
-
-
-def _print(fd, file_id, line, column):
-    return _marked_print(fd, f"{_MARKER_START}ATOMIS_LOG:{file_id}:{line}:{column}{_MARKER_END}")
-
-
-def _print_loop(fd, file_id, line, column, loop_line, loop_column, variable, value):
-    return _marked_print(
-        fd, _loop_marker(file_id, line, column, loop_line, loop_column, variable, value)
-    )
 
 
 builtins._atomis_probe = _probe
 builtins._atomis_log = _log
 builtins._atomis_log_loop = _log_loop
-builtins._atomis_print = _print
-builtins._atomis_print_loop = _print_loop
