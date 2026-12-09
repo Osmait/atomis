@@ -488,11 +488,21 @@ fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
     })
 }
 
-/// The panic's own report, from the last `panicked at` on: a path the
-/// program printed to stderr before it panicked is not where it panicked.
-/// All of stderr when there is no such line (an abort, a signal).
+/// The panic's own report, from the last `thread '…' panicked at` header
+/// on: a path the program printed to stderr before it panicked is not where
+/// it panicked, and a header is a line of its own, so a payload that merely
+/// says "panicked at" does not move it. Empty when nothing panicked (an
+/// abort, a signal, a plain non-zero exit): ordinary stderr is no location.
 fn panic_report(stderr: &str) -> &str {
-    stderr.rfind("panicked at").map_or(stderr, |at| &stderr[at..])
+    let mut at = None;
+    let mut offset = 0;
+    for line in stderr.split_inclusive('\n') {
+        if line.starts_with("thread '") && line.contains("' panicked at ") {
+            at = Some(offset);
+        }
+        offset += line.len();
+    }
+    at.map_or("", |at| &stderr[at..])
 }
 
 #[cfg(test)]
@@ -1033,7 +1043,11 @@ mod panic_report_tests {
     #[test]
     fn a_path_printed_before_the_panic_is_not_its_location() {
         let stderr = "see src/main.rs:1:1\n\nthread 'main' panicked at src/main.rs:7:5:\nboom\n";
-        assert!(super::panic_report(stderr).starts_with("panicked at src/main.rs:7:5"));
-        assert_eq!(super::panic_report("Aborted\n"), "Aborted\n");
+        assert!(super::panic_report(stderr).starts_with("thread 'main' panicked at src/main.rs:7:5"));
+        // A payload quoting the words keeps the real header.
+        let quoting = "thread 'main' panicked at src/main.rs:3:5:\nit panicked at src/main.rs:9:1 earlier\n";
+        assert!(super::panic_report(quoting).starts_with("thread 'main' panicked at src/main.rs:3:5"));
+        // Nothing panicked: ordinary stderr is not a crash location.
+        assert_eq!(super::panic_report("see src/main.rs:1:1\nAborted\n"), "");
     }
 }
