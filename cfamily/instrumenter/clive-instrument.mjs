@@ -130,6 +130,7 @@ export function instrument(source, options) {
 	} finally {
 		rmSync(stubDir, { recursive: true, force: true });
 	}
+	resolveLocations(dump);
 
 	// Names the program gives its own meaning to: a print rewritten to the
 	// runtime's must be the library's. System headers are empty stubs here,
@@ -486,6 +487,50 @@ export function instrument(source, options) {
 	if (newlines(source) !== newlines(generated))
 		return { generated: source, probes: [] };
 	return { generated, probes };
+}
+
+/** Gives every location in clang's JSON dump its own `file` and `line`.
+ * clang writes them only when they differ from the location it wrote last,
+ * in document order — a macro's spelling location and its expansion
+ * location alike, so after `__ATOMIC_ACQUIRE` (spelled in `<built-in>`,
+ * expanded in the input) the input's name is on the expansion. Reading
+ * spelling locations alone, in the walk's own order, left the file at
+ * `<built-in>` for the rest of the function, and every later probe was
+ * dropped as not the input's. Resolved here in the order clang wrote them,
+ * each location reads on its own. */
+function resolveLocations(dump) {
+	const last = { file: "", line: 0 };
+	const bare = (location) => {
+		if (!location || typeof location !== "object") return;
+		if (typeof location.file === "string") last.file = location.file;
+		if (typeof location.line === "number") last.line = location.line;
+		// An invalid location is written as `{}` and moves nothing.
+		if (typeof location.offset !== "number") return;
+		location.file = last.file;
+		location.line = last.line;
+	};
+	const located = (location) => {
+		if (!location || typeof location !== "object") return;
+		if (location.spellingLoc || location.expansionLoc) {
+			bare(location.spellingLoc);
+			bare(location.expansionLoc);
+		} else bare(location);
+	};
+	const walk = (value) => {
+		if (Array.isArray(value)) {
+			for (const item of value) walk(item);
+			return;
+		}
+		if (!value || typeof value !== "object") return;
+		for (const [key, child] of Object.entries(value)) {
+			if (key === "loc") located(child);
+			else if (key === "range") {
+				located(child?.begin);
+				located(child?.end);
+			} else walk(child);
+		}
+	};
+	walk(dump);
 }
 
 /** Every name the program declares (functions, variables, parameters,

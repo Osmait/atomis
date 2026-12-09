@@ -168,7 +168,7 @@ fn go_env(root: &std::path::Path) -> Vec<(String, String)> {
         // module path matches closes the first; what is cached was checked
         // when it was fetched, so the second has nothing to add offline.
         ("GOPROXY".into(), "off".into()),
-        ("GONOPROXY".into(), "atomis.invalid".into()),
+        ("GONOPROXY".into(), crate::languages::deps::GO_NO_MODULE.into()),
         ("GOSUMDB".into(), "off".into()),
         ("GO111MODULE".into(), "on".into()),
         ("CGO_ENABLED".into(), "0".into()),
@@ -636,9 +636,37 @@ mod tests {
         let env = go_env(std::path::Path::new("/tmp/atomis-go"));
         let value = |key: &str| env.iter().rev().find_map(|(name, value)| (name == key).then_some(value.as_str()));
         assert_eq!(value("GOPROXY"), Some("off"));
-        assert_eq!(value("GONOPROXY"), Some("atomis.invalid"));
+        assert_eq!(value("GONOPROXY"), Some(crate::languages::deps::GO_NO_MODULE));
         assert_eq!(value("GOSUMDB"), Some("off"));
         assert_eq!(value("GOTOOLCHAIN"), Some("local"));
+    }
+
+    /// Against go itself: a module whose path the GONOPROXY pattern
+    /// matched was fetched straight from its host, GOPROXY=off or not.
+    #[test]
+    fn go_fetches_no_module_directly_whatever_its_path() {
+        if std::process::Command::new("go").arg("version").output().is_err() {
+            eprintln!("go not installed: skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("atomis-gonoproxy-{}", crate::util::random_hex(8)));
+        let module = dir.join("m");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(module.join("go.mod"), "module example.com/m\n\ngo 1.22\n\nrequire atomis.invalid/x v1.0.0\n").unwrap();
+        std::fs::write(module.join("main.go"), "package main\n\nimport _ \"atomis.invalid/x\"\n\nfunc main() {}\n").unwrap();
+        let output = std::process::Command::new("go")
+            .args(["build", "."])
+            .current_dir(&module)
+            .envs(go_env(&dir))
+            // As a `go env -w GOPRIVATE` would: GONOPROXY must override it.
+            .env("GOPRIVATE", "atomis.invalid")
+            .env("GOMODCACHE", dir.join("modcache"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(stderr.contains("module lookup disabled by GOPROXY=off"), "{stderr}");
+        assert!(!stderr.contains("https fetch"), "{stderr}");
     }
 
     #[test]

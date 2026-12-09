@@ -53,13 +53,18 @@ pub struct DepsSupport {
 /// defaults to GOPRIVATE, from the environment or `go env -w`) is fetched
 /// straight from its host whatever GOPROXY says, and a set-but-empty
 /// variable falls back to the `go env -w` value — so GONOPROXY is pinned
-/// to a pattern no module path matches. GOSUMDB=off: with no proxy, a
+/// to [`GO_NO_MODULE`]. GOSUMDB=off: with no proxy, a
 /// missing go.sum line is checked against sum.golang.org directly.
 /// GOTOOLCHAIN=local: a go.mod asking for a newer Go would download one.
+/// A GONOPROXY pattern no module path matches: `!` is in none (module
+/// paths are letters, digits and `-._~`). `atomis.invalid` matched the
+/// module `atomis.invalid/x`, which go then fetched straight from its host.
+pub const GO_NO_MODULE: &str = "!atomis.invalid";
+
 const REMOVE_OFFLINE: &[(&str, &str)] = &[
     ("CARGO_NET_OFFLINE", "true"),
     ("GOPROXY", "off"),
-    ("GONOPROXY", "atomis.invalid"),
+    ("GONOPROXY", GO_NO_MODULE),
     ("GOSUMDB", "off"),
     ("GOTOOLCHAIN", "local"),
     // `uv remove` syncs the environment afterwards: a missing .venv or an
@@ -156,7 +161,15 @@ pub static GO: DepsSupport = DepsSupport {
     manifest: "go.mod",
     add: &["go", "get"],
     remove: Some(&["go", "get"]),
-    fetch_env: &[("GOPROXY", "https://proxy.golang.org,direct"), ("GOFLAGS", "-mod=mod")],
+    // GOSUMDB pinned: builds run with it off and trust the module cache,
+    // so the add is where a download is checked against the checksum
+    // database, whatever `go env -w GOSUMDB=off` or the server's
+    // environment says. (GOPRIVATE/GONOSUMDB still exempt private modules.)
+    fetch_env: &[
+        ("GOPROXY", "https://proxy.golang.org,direct"),
+        ("GOFLAGS", "-mod=mod"),
+        ("GOSUMDB", "sum.golang.org"),
+    ],
     // `go get` populates the module cache itself.
     fetch_after_add: None,
     runs_untrusted_code: false,
@@ -583,6 +596,32 @@ fn zon_dependencies(zon: &Zon) -> Vec<ZonEntry> {
         });
     }
     found
+}
+
+/// Whether a build.zig.zon's root `.dependencies` has any entry, scanned
+/// as [`parse_build_zon`] scans it: a `}` in a comment or a string closes
+/// nothing. Braces that do not balance count as entries too, for the
+/// classic build to make sense of.
+pub fn zon_names_dependencies(text: &str) -> bool {
+    let zon = Zon::new(text);
+    if !zon_dependencies(&zon).is_empty() {
+        return true;
+    }
+    let mut depth = 0isize;
+    for (byte, kind) in zon.bytes.iter().zip(&zon.kinds) {
+        if *kind != ZonByte::Code {
+            continue;
+        }
+        match byte {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return true;
+        }
+    }
+    depth != 0
 }
 
 /// The `.dependencies` block of a build.zig.zon. The hash zig writes
@@ -1284,7 +1323,7 @@ require (
         // would still be fetched from its host, a missing go.sum line
         // checked against sum.golang.org, a newer toolchain downloaded.
         let go = env(&GO, false);
-        assert_eq!(go.get("GONOPROXY").map(String::as_str), Some("atomis.invalid"));
+        assert_eq!(go.get("GONOPROXY").map(String::as_str), Some(GO_NO_MODULE));
         assert_eq!(go.get("GOSUMDB").map(String::as_str), Some("off"));
         assert_eq!(go.get("GOTOOLCHAIN").map(String::as_str), Some("local"));
         // `uv remove` syncs the environment, downloading what is missing.
@@ -1292,6 +1331,8 @@ require (
         assert!(!env(&PY, true).contains_key("UV_OFFLINE"));
         assert_eq!(env(&RUST, true).get("CARGO_NET_OFFLINE").map(String::as_str), Some("false"));
         assert_eq!(env(&GO, true).get("GOPROXY").map(String::as_str), Some("https://proxy.golang.org,direct"));
+        // The add checks what it downloads, which builds then trust.
+        assert_eq!(env(&GO, true).get("GOSUMDB").map(String::as_str), Some("sum.golang.org"));
     }
 
     #[test]

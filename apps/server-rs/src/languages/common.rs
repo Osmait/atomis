@@ -761,9 +761,15 @@ fn align_inserted(generated: &[char], source: &[char]) -> Option<Vec<usize>> {
 }
 
 /// [`align_inserted`], affordable for any line: one too long to align whole
-/// is aligned on what differs, between the text both lines start and end
-/// with. Clamping the generated column instead put a squiggle after a long
-/// line's probe insertion well past its identifier.
+/// is lined up on the text it has once in each line, extended to whole
+/// runs, and the pieces between those runs are aligned on their own.
+/// Mapping a whole long middle to where it starts instead put `nope` after
+/// a probe before a long string and a print around the call at column 10
+/// rather than 1229.
+///
+/// The text both lines start and end with is lined up first, in linear
+/// time: on a line too long even to look for unique text in, the middle
+/// alone falls back, and an error after it keeps its column.
 fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
     if let Some(map) = align_inserted(generated, source) {
         return map;
@@ -776,18 +782,125 @@ fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
         .zip(source[prefix..].iter().rev())
         .take_while(|(g, s)| g == s)
         .count();
-    let middle = align_inserted(&generated[prefix..g_len - suffix], &source[prefix..s_len - suffix]);
-    (0..=g_len)
-        .map(|g| {
-            if g < prefix {
-                g
-            } else if g >= g_len - suffix {
-                s_len - (g_len - g)
-            } else {
-                prefix + middle.as_ref().map_or(0, |map| map[g - prefix])
+    let mut map = vec![s_len; g_len + 1];
+    for (g, column) in map.iter_mut().enumerate().take(prefix) {
+        *column = g;
+    }
+    for (g, column) in map.iter_mut().enumerate().take(g_len).skip(g_len - suffix) {
+        *column = s_len - (g_len - g);
+    }
+    align_span(&generated[prefix..g_len - suffix], &source[prefix..s_len - suffix], prefix, prefix, &mut map, 0);
+    map
+}
+
+/// Fills `map[g_at..g_at + generated.len()]` for this piece of the two
+/// lines, which starts at `s_at` in the source.
+fn align_span(generated: &[char], source: &[char], g_at: usize, s_at: usize, map: &mut [usize], depth: u32) {
+    /// A piece left between two runs is aligned again on what is unique to
+    /// it; past this, it maps to where it starts.
+    const MAX_DEPTH: u32 = 4;
+    /// Lines past this many characters are not worth the work.
+    const MAX_CHARS: usize = 1 << 18;
+    if let Some(local) = align_inserted(generated, source) {
+        for (g, s) in local.into_iter().take(generated.len()).enumerate() {
+            map[g_at + g] = s_at + s;
+        }
+        return;
+    }
+    let anchors = if depth < MAX_DEPTH && generated.len().max(source.len()) <= MAX_CHARS {
+        unique_anchors(generated, source)
+    } else {
+        Vec::new()
+    };
+    let (mut g_done, mut s_done) = (0, 0);
+    for (g, s) in anchors {
+        if g < g_done || s < s_done {
+            continue; // inside the run an earlier anchor grew into
+        }
+        let (mut g_start, mut s_start) = (g, s);
+        while g_start > g_done && s_start > s_done && generated[g_start - 1] == source[s_start - 1] {
+            g_start -= 1;
+            s_start -= 1;
+        }
+        let (mut g_end, mut s_end) = (g, s);
+        while g_end < generated.len() && s_end < source.len() && generated[g_end] == source[s_end] {
+            g_end += 1;
+            s_end += 1;
+        }
+        align_span(&generated[g_done..g_start], &source[s_done..s_start], g_at + g_done, s_at + s_done, map, depth + 1);
+        for offset in 0..g_end - g_start {
+            map[g_at + g_start + offset] = s_at + s_start + offset;
+        }
+        (g_done, s_done) = (g_end, s_end);
+    }
+    if (g_done, s_done) == (0, 0) {
+        // Nothing to hold on to: past the text both start with, the piece
+        // maps to where that text ends.
+        let prefix = generated.iter().zip(source).take_while(|(g, s)| g == s).count();
+        for (offset, column) in map[g_at..g_at + generated.len()].iter_mut().enumerate() {
+            *column = s_at + offset.min(prefix);
+        }
+        return;
+    }
+    align_span(&generated[g_done..], &source[s_done..], g_at + g_done, s_at + s_done, map, depth + 1);
+}
+
+/// Where the text each line has exactly once (in stretches of a few
+/// characters, so not a probe id's digit) sits in both, as (index in
+/// `generated`, index in `source`) in line order: the longest chain of them
+/// that is in the same order in both lines, as patience diff picks its
+/// lines.
+fn unique_anchors(generated: &[char], source: &[char]) -> Vec<(usize, usize)> {
+    const WIDTH: usize = 8;
+    const BASE: u64 = 0x100_0000_01b3;
+    // Each WIDTH-character window's hash, and where it is when it is there
+    // only once (`None` when more than once).
+    let once = |text: &[char]| -> HashMap<u64, Option<usize>> {
+        let mut seen: HashMap<u64, Option<usize>> = HashMap::new();
+        let high = (1..WIDTH).fold(1u64, |power, _| power.wrapping_mul(BASE));
+        let mut hash = 0u64;
+        for (i, &c) in text.iter().enumerate() {
+            if i >= WIDTH {
+                hash = hash.wrapping_sub(u64::from(text[i - WIDTH]).wrapping_mul(high));
             }
-        })
-        .collect()
+            hash = hash.wrapping_mul(BASE).wrapping_add(u64::from(c));
+            if i + 1 >= WIDTH {
+                let start = i + 1 - WIDTH;
+                seen.entry(hash).and_modify(|at| *at = None).or_insert(Some(start));
+            }
+        }
+        seen
+    };
+    let in_source = once(source);
+    let mut pairs: Vec<(usize, usize)> = once(generated)
+        .into_iter()
+        .filter_map(|(hash, g)| Some((g?, (*in_source.get(&hash)?)?)))
+        .filter(|&(g, s)| generated[g..g + WIDTH] == source[s..s + WIDTH])
+        .collect();
+    pairs.sort_unstable();
+    // Longest chain increasing in `s`: `tails[k]` ends the best chain of
+    // length k + 1 seen so far, `previous` links each pair to its chain.
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; pairs.len()];
+    for (index, &(_, s)) in pairs.iter().enumerate() {
+        let length = tails.partition_point(|&tail| pairs[tail].1 < s);
+        if length > 0 {
+            previous[index] = tails[length - 1];
+        }
+        if length == tails.len() {
+            tails.push(index);
+        } else {
+            tails[length] = index;
+        }
+    }
+    let mut chain = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied().unwrap_or(usize::MAX);
+    while at != usize::MAX {
+        chain.push(pairs[at]);
+        at = previous[at];
+    }
+    chain.reverse();
+    chain
 }
 
 /// The instrumented copy of a project file, read only to line its columns
@@ -1468,6 +1581,37 @@ mod editor_column_tests {
         let mut diagnostics = vec![diagnostic(3, generated_line.find("nope").unwrap() as u32 + 1)];
         editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
         assert_eq!(diagnostics[0].column, source.split('\n').nth(2).unwrap().find("nope").unwrap() as u32 + 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_long_line_instrumented_on_both_sides_of_its_long_text_still_maps_its_columns() {
+        // Verbatim golive-instrument output: the probe before the string and
+        // the print around the call leave a middle too long to align whole.
+        let padding = "a".repeat(1200);
+        let source = format!("package main\n\nimport \"fmt\"\n\nfunc main() {{\n\tx := 1; fmt.Println(x, \"{padding}\", nope)\n}}\n");
+        let generated = format!("package main\n\nimport \"fmt\"\n\nfunc main() {{\n\tx := 1; __atomis_probe(\"68a0d0d8e0b853b36974cf701773aafd\", 6, 2, \"x\", x); __atomis_print(1, 0, 6, 10, fmt.Sprintln(x, \"{padding}\", nope))\n}}\n");
+        let (root, files) = project(&source, Some(&generated));
+        let at = |text: &str, needle: &str| text.split('\n').nth(5).unwrap().find(needle).unwrap() as u32 + 1;
+        let mut diagnostics = vec![diagnostic(6, at(&generated, "nope")), diagnostic(6, at(&generated, "fmt.")), diagnostic(6, at(&generated, "\"a"))];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        let columns: Vec<u32> = diagnostics.iter().map(|diagnostic| diagnostic.column).collect();
+        assert_eq!(columns, [1229, at(&source, "fmt."), at(&source, "\"a")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_line_too_long_to_search_still_maps_what_follows_its_insertions() {
+        // Verbatim golive-instrument output: a line past what is searched
+        // for unique text (2^18 characters), still under the source limit.
+        let padding = "a".repeat(262_144);
+        let source = format!("package main\n\nfunc main() {{ x := \"{padding}\"; _ = nope }}\n");
+        let generated = format!("package main\n\nfunc main() {{ defer __atomis_flush(); x := \"{padding}\"; __atomis_probe(\"c6e8b4c886e76de31bae1d8bac8273ad\", 3, 15, \"x\", x); _ = nope }}\n");
+        let (root, files) = project(&source, Some(&generated));
+        let at = |text: &str, needle: &str| text.split('\n').nth(2).unwrap().find(needle).unwrap() as u32 + 1;
+        let mut diagnostics = vec![diagnostic(3, at(&generated, "nope"))];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, at(&source, "nope"));
         let _ = std::fs::remove_dir_all(root);
     }
 }
