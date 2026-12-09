@@ -7,6 +7,7 @@ import {
 	bytesLE,
 	flipBit,
 	formatInt,
+	isUnboundedInt,
 	parseBitopLine,
 	parseIntegerPreview,
 	type ValueFmt,
@@ -46,6 +47,11 @@ export function PeekPanel({
 	const parsed = parseIntegerPreview(value.preview);
 	const current = override ?? parsed;
 	const isInt = current !== undefined && width !== undefined;
+	// Python's int has no width: no bits or bytes to draw, but the bases
+	// still apply (signed — formatInt knows).
+	const showBases =
+		current !== undefined &&
+		(width !== undefined || isUnboundedInt(value.typeName, language));
 	const showBits = isInt && width <= 64;
 	const showBytes = isInt && width >= 8 && width <= 128;
 
@@ -185,7 +191,7 @@ export function PeekPanel({
 						<b>{value.alignBytes}</b>
 					</div>
 				)}
-				{isInt && (
+				{showBases && current !== undefined && (
 					<>
 						<div className="peek-kv">
 							<span>dec</span>

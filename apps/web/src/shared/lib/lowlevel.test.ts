@@ -49,6 +49,11 @@ describe("bitsForType", () => {
 		expect(bitsForType("byte")).toBe(8);
 	});
 
+	it("gives Python's int no width", () => {
+		expect(bitsForType("int", "py")).toBeUndefined();
+		expect(bitsForType("int", "c")).toBe(32);
+	});
+
 	it("returns undefined for non-integers", () => {
 		expect(bitsForType("f64")).toBeUndefined();
 		expect(bitsForType("[]const u8")).toBeUndefined();
@@ -80,6 +85,24 @@ describe("formatInt", () => {
 
 	it("handles 64-bit values via bigint", () => {
 		expect(formatInt(2n ** 63n, 64, "hex")).toBe("0x8000000000000000");
+	});
+
+	it("renders signed when there is no width", () => {
+		expect(formatInt(-1n, undefined, "hex")).toBe("-0x1");
+		expect(formatInt(-42n, undefined, "bin")).toBe("-0b10_1010");
+		expect(formatInt(-8n, undefined, "oct")).toBe("-0o10");
+		expect(formatInt(2n ** 70n, undefined, "hex")).toBe("0x400000000000000000");
+	});
+
+	it("renders signed when the value does not fit the width", () => {
+		expect(formatInt(-705_032_704n, 16, "hex")).toBe("-0x2A05F200");
+		expect(formatInt(-10_000_000_000n, 32, "hex")).toBe("-0x2540BE400");
+		expect(formatInt(300n, 8, "hex")).toBe("0x12C");
+	});
+
+	it("groups binary digits from the right", () => {
+		expect(formatInt(43n, undefined, "bin")).toBe("0b10_1011");
+		expect(formatInt(5n, 7, "bin")).toBe("0b000_0101");
 	});
 });
 
@@ -221,6 +244,18 @@ describe("displayPreview", () => {
 		expect(
 			displayPreview({ preview: '"hola"', typeName: "*const [4:0]u8" }, "hex"),
 		).toBe('"hola"');
+	});
+
+	it("re-formats Python ints signed, with no width", () => {
+		const value = { preview: "-1", typeName: "int" };
+		expect(displayPreview(value, "hex", "py")).toBe("-0x1");
+		expect(displayPreview(value, "bin", "py")).toBe("-0b1");
+		expect(
+			displayPreview({ preview: "4294967296", typeName: "int" }, "hex", "py"),
+		).toBe("0x100000000");
+		expect(displayPreview({ preview: "-1", typeName: "int" }, "hex", "c")).toBe(
+			"0xFFFFFFFF",
+		);
 	});
 
 	it("keeps non-integer previews untouched", () => {

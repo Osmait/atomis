@@ -138,8 +138,14 @@ pub(crate) async fn create_session(
             }
             Err(error) => internal(error),
         },
+        // A workspace that is not there is a 404, so a client can tell
+        // "gone, forget it" from "failed, try again".
         Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            if matches!(error.as_str(), "Unknown workspace" | "Invalid workspace id") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
             Json(json!({ "error": error })),
         )
             .into_response(),

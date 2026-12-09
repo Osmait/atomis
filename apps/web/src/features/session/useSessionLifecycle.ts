@@ -63,6 +63,38 @@ interface SessionLifecycleOptions {
 	scratchStateRef?: React.RefObject<{ input: string; dependencies: Dependency[] }>;
 }
 
+/**
+ * What the create-session handler says when the workspace asked for does
+ * not exist (session.rs `create`). It answers 404 with it; the text is
+ * also read, for a server from before that.
+ */
+const GONE_WORKSPACE_ERRORS: ReadonlySet<string> = new Set([
+	"Unknown workspace",
+	"Invalid workspace id",
+]);
+
+/**
+ * Reads a failed session request: whether the workspace it named is gone
+ * for good, and a message to show. Only "gone" may forget a stored
+ * workspace — a restart, a full disk or a dropped connection must not send
+ * someone to a scratch session and lose track of their work.
+ */
+export async function sessionFailure(
+	response: Response,
+): Promise<{ gone: boolean; message: string }> {
+	let error: string | undefined;
+	try {
+		const body = (await response.json()) as { error?: string };
+		if (typeof body.error === "string") error = body.error;
+	} catch {
+		// No JSON body (a proxy's error page): nothing more to say.
+	}
+	return {
+		gone: response.status === 404 || (error !== undefined && GONE_WORKSPACE_ERRORS.has(error)),
+		message: `Session creation failed (${response.status})${error ? `: ${error}` : ""}`,
+	};
+}
+
 /** protocol.rs MAX_SESSION_DEPENDENCIES: more and the request is refused. */
 const MAX_SESSION_DEPENDENCIES = 16;
 
@@ -196,14 +228,22 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 			const isSwitch = sessionRef.current !== undefined;
 			try {
 				let response = await requestSession(workspace, demo);
-				// A stored workspace that no longer exists falls back to a
-				// scratch session rather than failing the boot.
 				if (!response.ok && workspace) {
+					const failure = await sessionFailure(response);
+					// A newer open may have taken over while the body was
+					// read: the stored workspace is its now, not ours to clear.
+					if (operation !== operationRef.current) return;
+					// Any other failure keeps the stored workspace, to try
+					// again: the boot screen's Retry, or the switcher.
+					if (!failure.gone) throw new Error(failure.message);
 					saveActiveWorkspace(undefined);
+					// A switch reports it; the boot falls back to a scratch
+					// session rather than failing over a workspace deleted
+					// elsewhere.
+					if (isSwitch) throw new Error(failure.message);
 					response = await requestSession(undefined);
 				}
-				if (!response.ok)
-					throw new Error(`Session creation failed (${response.status})`);
+				if (!response.ok) throw new Error((await sessionFailure(response)).message);
 				const created = (await response.json()) as CreateSessionResponse;
 				if (operation !== operationRef.current) return;
 				adoptSession(created);

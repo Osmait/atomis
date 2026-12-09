@@ -94,8 +94,21 @@ async fn parent_gone() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // The token is read once and then taken out of the environment, before
+    // the runtime has started a single thread: everything this server
+    // spawns — programs, install scripts, language servers, compilers —
+    // inherits the environment, and a secret there is a secret handed to
+    // every postinstall script a project pulls in.
+    let access_token = util::take_access_token();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(serve(access_token));
+}
+
+async fn serve(access_token: Option<String>) {
     // `atomis-server --doctor` replaces the old `tsx apps/server/doctor.ts`.
     if std::env::args().any(|argument| argument == "--doctor") {
         let checks = languages::doctor::run_doctor().await;
@@ -138,7 +151,7 @@ async fn main() {
         .find_map(|name| std::env::var(name).ok().and_then(|value| value.trim().parse().ok()))
         .unwrap_or(4317);
 
-    let state = Arc::new(AppState::new());
+    let state = Arc::new(AppState::new(access_token));
     if let Err(error) = state.sessions.initialize().await {
         tracing::warn!(%error, "session root initialization failed");
     }
@@ -212,15 +225,26 @@ async fn main() {
         });
     }
 
+    // Routes that take a body are guarded before the body is read; see
+    // `require_allowed`. The handlers keep their own checks as well.
+    let guarded = || axum::middleware::from_fn_with_state(Arc::clone(&state), http::guards::require_allowed);
+    let project_limit = || axum::extract::DefaultBodyLimit::max(protocol::MAX_PROJECT_BYTES * 6 + 65536);
     let mut app = Router::new()
         .route("/api/health", get(health))
         .route("/api/doctor", get(doctor_route))
         .route("/api/metrics", get(metrics_route))
-        .route("/api/sessions", post(create_session).layer(axum::extract::DefaultBodyLimit::max(protocol::MAX_PROJECT_BYTES * 6 + 65536)))
+        .route("/api/sessions", post(create_session).layer(project_limit()).layer(guarded()))
         .route("/api/sessions/{id}", get(session_alive))
         // A program run as a server, reached on the session's port.
         .route(
             "/api/sessions/{id}/http",
+            axum::routing::any(http::proxy::http_proxy_root)
+                .layer(axum::extract::DefaultBodyLimit::max(http::proxy::MAX_PROXY_BODY_BYTES)),
+        )
+        // `/http/` too: a wildcard never matches an empty tail, and a
+        // program's redirect to `/` is rewritten to exactly this.
+        .route(
+            "/api/sessions/{id}/http/",
             axum::routing::any(http::proxy::http_proxy_root)
                 .layer(axum::extract::DefaultBodyLimit::max(http::proxy::MAX_PROXY_BODY_BYTES)),
         )
@@ -231,15 +255,15 @@ async fn main() {
         )
         .route(
             "/api/workspaces",
-            get(list_workspaces).post(create_workspace).layer(axum::extract::DefaultBodyLimit::max(protocol::MAX_PROJECT_BYTES * 6 + 65536)),
+            get(list_workspaces).post(create_workspace).layer(project_limit()).layer(guarded()),
         )
         .route(
             "/api/workspaces/{id}",
-            axum::routing::patch(rename_workspace).delete(delete_workspace),
+            axum::routing::patch(rename_workspace).delete(delete_workspace).layer(guarded()),
         )
         .route(
             "/api/preferences",
-            get(get_preferences).put(put_preferences),
+            get(get_preferences).put(put_preferences).layer(guarded()),
         )
         .route("/ws/runtime", get(ws_runtime_route))
         .route("/ws/lsp", get(ws_lsp_route));

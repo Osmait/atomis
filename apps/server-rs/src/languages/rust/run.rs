@@ -411,13 +411,25 @@ struct LibtestLine {
 fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"^test (\S+) \.\.\. (ok|FAILED|ignored)(?:,.*)?$").expect("static")
+        // `test boom - should panic ... ok` for a #[should_panic] test.
+        Regex::new(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:,.*)?$").expect("static")
     });
     let capture = re.captures(line.trim())?;
     Some(LibtestLine {
         name: capture.get(1)?.as_str().to_string(),
         status: capture.get(2)?.as_str().to_string(),
     })
+}
+
+#[cfg(test)]
+mod libtest_line_tests {
+    #[test]
+    fn a_should_panic_test_gets_its_row() {
+        let line = super::parse_libtest_line("test tests::boom - should panic ... ok").expect("parsed");
+        assert_eq!((line.name.as_str(), line.status.as_str()), ("tests::boom", "ok"));
+        let plain = super::parse_libtest_line("test tests::adds ... FAILED").expect("parsed");
+        assert_eq!(plain.name, "tests::adds");
+    }
 }
 
 fn extract_failure_messages(stdout: &str) -> std::collections::HashMap<String, String> {
@@ -653,7 +665,7 @@ pub async fn run(
         &cancel,
         &events,
         ExecuteConfig {
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             command: executable.to_string_lossy().into_owned(),
             args: Vec::new(),
             cwd: session.root.join("src"),
@@ -796,7 +808,7 @@ async fn run_tests(
                 cancel: cancel.clone(),
                 probe_fd: false,
                 env: Vec::new(),
-                sandbox: session.sandbox(settings),
+                sandbox: session.program_sandbox(settings),
                 callbacks: StreamCallbacks {
                     stdout: Some(Box::new(move |chunk: &str| {
                         full.push_str(chunk);

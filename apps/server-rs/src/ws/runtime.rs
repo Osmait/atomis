@@ -448,7 +448,8 @@ async fn run_deps_command(
     let language = session.language;
     let support = crate::languages::deps::support(language).ok_or("This language has no package manager")?;
     let settings = session.settings.lock().await.clone();
-    let base = session.sandbox(&settings);
+    // Install scripts are third-party code: no writes to the shared cache.
+    let base = session.program_sandbox(&settings);
     let sandbox = match (&base, installing) {
         (Some(policy), true) => Some(std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(
             policy,
@@ -460,12 +461,13 @@ async fn run_deps_command(
     // manifest edit, not a process.
     if !installing && support.remove.is_none() {
         let path = session.root.join(support.manifest);
-        let text = tokio::fs::read_to_string(&path)
+        let text = crate::exec::beneath::read(&session.root, &path)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))?;
         let state = match crate::languages::deps::manifest_without(language, &text, &name) {
             Some(updated) => {
-                tokio::fs::write(&path, updated)
+                crate::exec::beneath::write(&session.root, &path, updated, None)
                     .await
                     .map_err(|error| error.to_string())?;
                 crate::protocol::DepsState::Idle

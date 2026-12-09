@@ -12,11 +12,9 @@ if (probe.error || probe.status !== 0) {
 // a --manifest-path invocation from the repo root would ask crates.io.
 const test = spawnSync(
 	"cargo",
-	[
-	"test",
-	"--release",
-	"--offline",
-	],
+	// Debug, not --release: the instrumenter's line-count assertion is a
+	// debug_assert, and under --release it never ran (and was wrong).
+	["test", "--offline"],
 	{ stdio: "inherit", cwd: join(import.meta.dirname, "../rust/instrumenter") },
 );
 process.exit(test.status ?? 1);

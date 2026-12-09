@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { refreshPreferences } from "../../shared/stores/storage.js";
 import {
 	isDependencyName,
+	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
 	type Language,
@@ -78,6 +79,32 @@ interface QueuedMessage {
 	baseRevision?: number;
 }
 
+/**
+ * Why the server would refuse an edit, as a status line, or undefined if
+ * it would not: past its 1 MiB source limit, or past its frame limit
+ * (ws/runtime.rs), which it measures on the whole JSON frame in UTF-8 and
+ * answers by closing the socket. The frame is the one
+ * that bites unseen: JSON escaping makes up to six bytes of one character
+ * (`\u0001`), so a source well inside 1 MiB can still overflow it.
+ */
+export function runtimeLimitRefusal(
+	message: QueuedMessage,
+): string | undefined {
+	const source = message.source ?? "";
+	// No character costs more than six bytes in either measure: below this
+	// neither limit is in reach, and typing in an ordinary file skips the
+	// encoding (a copy of the whole file per keystroke).
+	if (source.length * 6 <= MAX_SOURCE_BYTES) return undefined;
+	const encoder = new TextEncoder();
+	if (encoder.encode(source).length > MAX_SOURCE_BYTES)
+		return "File exceeds 1 MiB — edits stay local until it shrinks";
+	// Under 1 MiB, yet too big once escaped: saying "exceeds 1 MiB" here
+	// would be false, and point at the wrong thing to change.
+	if (encoder.encode(JSON.stringify(message)).length > MAX_RUNTIME_MESSAGE_BYTES)
+		return "File too large to send (control characters escape to several bytes each) — edits stay local until it shrinks";
+	return undefined;
+}
+
 interface RuntimeSocketOptions {
 	session: CreateSessionResponse | undefined;
 	handleRuntimeEvent: (event: RuntimeServerEvent) => void;
@@ -111,12 +138,6 @@ interface RuntimeSocketOptions {
  * the way down because the servers behind them went with the session's
  * socket and the cached ones would be talking to nothing.
  */
-/** Past what the server takes in one frame: it would close the socket. */
-function tooLargeToSend(message: QueuedMessage): boolean {
-	const source = message.source ?? "";
-	return source.length > MAX_SOURCE_BYTES / 3 && new TextEncoder().encode(source).length > MAX_SOURCE_BYTES;
-}
-
 export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const {
 		session,
@@ -188,9 +209,12 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// The server closes the socket outright past its frame limit,
 			// and the reconnect would push the same oversized source again:
 			// a silent forever-loop. Refuse here, visibly.
-			if (typed.type === "document.update" && tooLargeToSend(typed)) {
+			const refusal =
+				typed.type === "document.update" ? runtimeLimitRefusal(typed) : undefined;
+			if (refusal) {
+				// Only the latest refused snapshot of a file is unsaved work.
 				localOnlyRef.current.set(typed.path ?? "", typed);
-				setStatus("File exceeds 1 MiB — edits stay local until it shrinks");
+				setStatus(refusal);
 				return;
 			}
 			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined) {
@@ -302,7 +326,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					// Refused locally before, for the same reason: never sent,
 					// and still unsaved, so a later recovery keeps it — unless
 					// a later edit of the file below supersedes it.
-					if (operation.type === "document.update" && tooLargeToSend(operation)) {
+					if (operation.type === "document.update" && runtimeLimitRefusal(operation) !== undefined) {
 						localOnlyRef.current.set(operation.path ?? "", operation);
 						return [];
 					}

@@ -3,9 +3,28 @@ import {
 	changePairEdits,
 	deletePairEdits,
 	findEnclosingPair,
+	promptKey,
 	surroundPairFor,
 	wrapEdits,
 } from "./surround.js";
+
+describe("promptKey", () => {
+	it("waits through modifiers and closes on the next real key", () => {
+		for (const key of [
+			"Shift",
+			"Control",
+			"Alt",
+			"AltGraph",
+			"Meta",
+			"CapsLock",
+			"Dead",
+		])
+			expect(promptKey(key)).toBeUndefined();
+		expect(promptKey('"')).toEqual({ char: '"' });
+		expect(promptKey("(")).toEqual({ char: "(" });
+		expect(promptKey("Escape")).toEqual({});
+	});
+});
 
 describe("surroundPairFor", () => {
 	it("maps brackets, aliases and quotes", () => {

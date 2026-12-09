@@ -1427,6 +1427,7 @@ export function App(): React.JSX.Element {
 			{settingsOpen && (
 				<SettingsModal
 					defaultTemplate={defaultTemplate}
+					focusFallback={() => editorRef.current?.focus()}
 					font={appearance.font}
 					onClose={() => {
 						setPreviewTheme(undefined);

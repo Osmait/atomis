@@ -4,6 +4,7 @@ import {
 	changePairEdits,
 	deletePairEdits,
 	findEnclosingPair,
+	promptKey,
 	surroundPairFor,
 	wrapEdits,
 	type Position,
@@ -271,8 +272,12 @@ export function installVimExtensions(): void {
 			onKeyDown: (event, _value, close) => {
 				event.preventDefault();
 				event.stopPropagation();
+				// Shift (and friends) arrive on their own before `"` or `(`:
+				// closing on them would end the prompt before the character.
+				const pressed = promptKey(event.key);
+				if (!pressed) return true;
 				close();
-				if (event.key.length === 1) change(event.key);
+				if (pressed.char) change(pressed.char);
 				return true;
 			},
 			},

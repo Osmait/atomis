@@ -94,6 +94,8 @@ struct LoopMeta {
 }
 
 struct Collector<'a> {
+    /// The text being instrumented, for copying a statement's `#[cfg]`.
+    source: &'a str,
     uri: &'a str,
     file_id: u32,
     auto_inspect: bool,
@@ -129,23 +131,78 @@ fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn first_ident(expr: &syn::Expr) -> Option<String> {
-    struct Finder(Option<String>);
-    impl<'ast> Visit<'ast> for Finder {
-        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-            if self.0.is_none() && path.qself.is_none() {
-                if let Some(ident) = path.path.get_ident() {
-                    self.0 = Some(ident.to_string());
-                }
+/// The variable a `while` loop is about.
+///
+/// For `while let`, the one name its pattern binds — never the scrutinee:
+/// borrowing `current` at the top of the body of
+/// `while let Some(node) = current { …; current = node.next; }` conflicts
+/// with the partial move the pattern made (E0382), and `stack.last_mut()`
+/// with the body's own use of the borrow (E0502).
+///
+/// Otherwise the leftmost operand, through unary operators, parentheses,
+/// and negation — `i` in `i < n`; a field, an index or a method call
+/// (`queue.len() > 0`) gives none.
+fn loop_condition_variable(expr: &syn::Expr) -> Option<String> {
+    let mut expr = expr;
+    loop {
+        expr = match expr {
+            syn::Expr::Let(binding) => return single_binding(&binding.pat),
+            syn::Expr::Paren(inner) => &inner.expr,
+            syn::Expr::Group(inner) => &inner.expr,
+            syn::Expr::Unary(inner) => &inner.expr,
+            syn::Expr::Binary(inner) => &inner.left,
+            // Not through a field or an index: the capture borrows the whole
+            // base at the top of the body, and a body that moves another
+            // field out of it (`while p.n > 0 { drop(p.name); … }`) then
+            // fails to compile on the next iteration (E0382).
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                return path
+                    .path
+                    .get_ident()
+                    .map(ToString::to_string)
+                    .filter(|name| name.starts_with(|c: char| c.is_lowercase() || c == '_') && name != "_");
             }
+            _ => return None,
+        };
+    }
+}
+
+/// The only variable a pattern binds, if it binds exactly one. A capitalised
+/// bare name (`None`, a constant) is a path, not a binding.
+fn single_binding(pat: &syn::Pat) -> Option<String> {
+    struct Bindings(Vec<String>);
+    impl<'ast> Visit<'ast> for Bindings {
+        fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
+            let name = ident.ident.to_string();
+            if name.starts_with(|c: char| c.is_lowercase() || c == '_') && name != "_" {
+                self.0.push(name);
+            }
+            syn::visit::visit_pat_ident(self, ident);
         }
     }
-    let mut finder = Finder(None);
-    finder.visit_expr(expr);
-    finder.0
+    let mut bindings = Bindings(Vec::new());
+    bindings.visit_pat(pat);
+    (bindings.0.len() == 1).then(|| bindings.0.remove(0))
 }
 
 impl<'a> Collector<'a> {
+    /// The statement's `#[cfg(...)]` attributes, as written, to put in front
+    /// of what is inserted after it: a probe of a `let` that is compiled out
+    /// names a variable that does not exist (E0425). `None` when one spans
+    /// lines — copying it would change the line count; nothing is inserted.
+    fn cfg_prefix(&self, attrs: &[syn::Attribute]) -> Option<String> {
+        let mut prefix = String::new();
+        for attr in attrs.iter().filter(|attr| attr.path().is_ident("cfg")) {
+            let text = self.source.get(attr.span().byte_range())?;
+            if text.contains('\n') {
+                return None;
+            }
+            prefix.push_str(text);
+            prefix.push(' ');
+        }
+        Some(prefix)
+    }
+
     fn active(&self, id: &str) -> bool {
         self.auto_inspect || self.manual_ids.iter().any(|manual| manual == id)
     }
@@ -254,6 +311,39 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         self.const_depth -= 1;
     }
 
+    // Array lengths, const generic arguments and enum discriminants are
+    // const contexts too: `[0u8; { let n = 4; n }]` must not get a probe.
+    fn visit_expr_repeat(&mut self, node: &'ast syn::ExprRepeat) {
+        self.visit_expr(&node.expr);
+        self.const_depth += 1;
+        self.visit_expr(&node.len);
+        self.const_depth -= 1;
+    }
+
+    fn visit_type_array(&mut self, node: &'ast syn::TypeArray) {
+        self.visit_type(&node.elem);
+        self.const_depth += 1;
+        self.visit_expr(&node.len);
+        self.const_depth -= 1;
+    }
+
+    fn visit_generic_argument(&mut self, node: &'ast syn::GenericArgument) {
+        let konst = matches!(node, syn::GenericArgument::Const(_));
+        if konst {
+            self.const_depth += 1;
+        }
+        syn::visit::visit_generic_argument(self, node);
+        if konst {
+            self.const_depth -= 1;
+        }
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        self.const_depth += 1;
+        syn::visit::visit_variant(self, node);
+        self.const_depth -= 1;
+    }
+
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         self.with_loop_barrier(|c| syn::visit::visit_expr_closure(c, node));
     }
@@ -287,7 +377,7 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
         let start = node.while_token.span.start();
-        let variable = first_ident(&node.cond);
+        let variable = loop_condition_variable(&node.cond);
         let body_start = node.body.brace_token.span.open().byte_range().end;
         self.push_loop(start.line, start.column + 1, variable, body_start);
         syn::visit::visit_expr_while(self, node);
@@ -358,9 +448,12 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
             return;
         }
         let statement_end = local.span().byte_range().end;
+        let Some(cfg) = self.cfg_prefix(&local.attrs) else {
+            return;
+        };
         let active = self.active(&id);
         let insertion = format!(
-            " crate::atomis_probe!(\"{id}\", {line}, {column}, \"{name}\", &{name});",
+            " {cfg}crate::atomis_probe!(\"{id}\", {line}, {column}, \"{name}\", &{name});",
             line = range.start_line,
             column = range.start_column,
         );
@@ -402,6 +495,9 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         } else {
             1
         };
+        let Some(cfg) = self.cfg_prefix(&stmt_macro.attrs) else {
+            return;
+        };
         let start = stmt_macro.span().start();
         let line = start.line;
         let column = start.column + 1;
@@ -417,17 +513,20 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
             // at the top of the body, so a print after the variable moved
             // (consumed, sent down a channel) still compiles and reports.
             Some((lline, lcolumn, variable, shadow)) => format!(
-                " crate::atomis_log_loop!({fd}, {file}, {line}, {column}, {lline}, {lcolumn}, \"{variable}\", captured &{shadow});",
+                " {cfg}crate::atomis_log_loop!({fd}, {file}, {line}, {column}, {lline}, {lcolumn}, \"{variable}\", captured &{shadow});",
                 file = self.file_id,
             ),
             None => format!(
-                " crate::atomis_log!({fd}, {file}, {line}, {column});",
+                " {cfg}crate::atomis_log!({fd}, {file}, {line}, {column});",
                 file = self.file_id,
             ),
         };
         self.insertions.push((end, insertion));
     }
 }
+
+/// Appended to the entry file: the runtime, as a module of the user's crate.
+const RUNTIME_MODULE: &str = "\n#[path = \"atomis_runtime.rs\"]\nmod __atomis_runtime;\n";
 
 pub fn instrument(
     source: &str,
@@ -475,6 +574,7 @@ pub fn instrument(
         }
     };
     let mut collector = Collector {
+        source,
         uri,
         file_id,
         auto_inspect,
@@ -497,10 +597,10 @@ pub fn instrument(
         }
     }
     if entry {
-        generated.push_str("\n#[path = \"atomis_runtime.rs\"]\nmod __atomis_runtime;\n");
+        generated.push_str(RUNTIME_MODULE);
     }
     debug_assert_eq!(
-        source.matches('\n').count() + if entry { 2 } else { 0 },
+        source.matches('\n').count() + if entry { RUNTIME_MODULE.matches('\n').count() } else { 0 },
         generated.matches('\n').count(),
     );
     Output {
@@ -649,6 +749,70 @@ mod tests {
         assert!(bad.generated.is_none());
         assert_eq!(bad.parse_diagnostics[0].line, 2);
         assert!(bad.parse_diagnostics[0].column >= 12);
+    }
+
+    /// Parsing is not enough: these programs parsed fine and still did not
+    /// compile. Builds the instrumented entry with the real runtime.
+    fn must_compile(source: &str) {
+        let output = instrument(source, "file:///main.rs", true, &[], 1, true);
+        let generated = output.generated.expect("generated");
+        let dir = std::env::temp_dir().join(format!(
+            "rustlive-compile-{}-{:x}",
+            std::process::id(),
+            source.len() * 7919 + source.bytes().map(usize::from).sum::<usize>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), &generated).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../runtime/atomis_runtime.rs"),
+            dir.join("atomis_runtime.rs"),
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--crate-type", "bin", "--emit", "metadata", "-o"])
+            .arg(dir.join("out"))
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            compiled.status.success(),
+            "instrumented program does not compile:\n{}\n{generated}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+
+    #[test]
+    fn cfg_gated_statements_keep_their_cfg() {
+        must_compile(
+            "fn main() {\n    #[cfg(feature = \"verbose\")] let level = 3;\n    #[cfg(not(debug_assertions))]\n    let mode = 1;\n    #[cfg(feature = \"verbose\")] println!(\"{level}\");\n    for i in 0..2 {\n        #[cfg(feature = \"verbose\")]\n        println!(\"{i}\");\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn array_lengths_const_arguments_and_discriminants_are_const_contexts() {
+        must_compile(
+            "struct Buf<const N: usize>([u8; N]);\nenum E { A = { let a = 1; a }, B }\nfn main() {\n    let a = [0u8; { let n = 4; n }];\n    let b: Buf<{ let m = 2; m }> = Buf([0; 2]);\n    let t: [u8; { let k = 1; k }] = [7];\n    println!(\"{} {} {} {}\", a.len(), b.0.len(), t[0], E::B as i32);\n}\n",
+        );
+    }
+
+    #[test]
+    fn while_let_loops_never_borrow_their_scrutinee() {
+        must_compile(
+            "struct Node { val: i32, next: Option<Box<Node>> }\nfn main() {\n    let list = Some(Box::new(Node { val: 1, next: None }));\n    let mut current = list;\n    while let Some(node) = current {\n        println!(\"{}\", node.val);\n        current = node.next;\n    }\n    let mut stack = vec![3];\n    while let Some(top) = stack.last_mut() {\n        *top -= 1;\n        println!(\"top\");\n        if *top == 0 { stack.pop(); }\n    }\n    let mut i = 0;\n    while i < 2 {\n        println!(\"{i}\");\n        i += 1;\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn a_loop_over_a_field_never_borrows_its_base() {
+        must_compile(
+            "struct P { n: i32, name: String }\nfn main() {\n    let mut p = P { n: 1, name: String::from(\"a\") };\n    while p.n > 0 {\n        let taken = p.name;\n        println!(\"{taken}\");\n        p.n -= 1;\n        p.name = String::new();\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn a_crate_that_forbids_unsafe_code_still_builds() {
+        must_compile("#![forbid(unsafe_code)]\nfn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n");
     }
 
     #[test]
