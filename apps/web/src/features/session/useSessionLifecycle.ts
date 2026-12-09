@@ -100,9 +100,9 @@ const MAX_SESSION_DEPENDENCIES = 16;
 
 /** What re-adds each declared dependency at the version its manifest had:
  * a bare name would let `go get` or `npm install` move it to the latest.
- * A pin the add command cannot take (a `>=` range) falls back to the name;
- * an entry it cannot take at all (a requirement with an environment
- * marker) is left out, so it cannot fail the whole recovery. */
+ * A pin the server would refuse falls back to the name; an entry it
+ * cannot take at all (a requirement with an environment marker) is left
+ * out, so it cannot fail the whole recovery. */
 export function recoveryDependencies(language: Language, dependencies: Dependency[]): string[] {
 	return dependencies
 		.flatMap(({ name, version }) => {

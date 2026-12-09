@@ -11,6 +11,7 @@ import type { LspClient } from "../editor/lsp/LspClient.js";
 import {
 	isValidProjectPath,
 	normalizeFolderName,
+	pathConflict,
 } from "../../shared/lib/paths.js";
 import { closeTab as computeCloseTab } from "../../shared/lib/tabs.js";
 import { confirmAction } from "../../shared/ui/confirm.js";
@@ -157,8 +158,12 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				setStatus("Invalid file path");
 				return false;
 			}
-			if (filesRef.current.some((file) => file.path === path)) {
-				setStatus(`File ${path} already exists`);
+			const conflict = pathConflict(
+				filesRef.current.map((file) => file.path),
+				path,
+			);
+			if (conflict) {
+				setStatus(conflict);
 				return false;
 			}
 			if (filesRef.current.length >= MAX_PROJECT_FILES) {
@@ -238,8 +243,13 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				setStatus("Invalid file path");
 				return false;
 			}
-			if (filesRef.current.some((file) => file.path === newPath)) {
-				setStatus(`File ${newPath} already exists`);
+			const conflict = pathConflict(
+				filesRef.current.map((file) => file.path),
+				newPath,
+				path,
+			);
+			if (conflict) {
+				setStatus(conflict);
 				return false;
 			}
 			const current = filesRef.current.find((file) => file.path === path);

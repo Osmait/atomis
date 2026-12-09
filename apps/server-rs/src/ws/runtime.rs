@@ -350,6 +350,7 @@ async fn serve_runtime(
             break false;
         }
         let mutation_version = message.mutation_version();
+        let file_operation = message.is_file_operation();
         if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
@@ -357,7 +358,10 @@ async fn serve_runtime(
                 details: None,
             });
             if let Some(document_version) = mutation_version {
-                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version });
+                // A workspace's store was refreshed under the edit lock
+                // before the operation was tried: current enough to undo by.
+                let files = if file_operation { Some(session.current().await.files) } else { None };
+                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version, files });
             }
         }
     };
@@ -426,7 +430,9 @@ struct FirstSettings {
     arrived: tokio_util::sync::CancellationToken,
 }
 
-/// One dependency operation at a time, cancelled when its socket goes.
+/// One dependency operation at a time from this socket, cancelled when it
+/// goes. Across sessions, the workspace's own gate (`deps::lock_workspace`)
+/// serializes them: a persistent workspace is shared.
 struct DepsControl {
     gate: Arc<tokio::sync::Mutex<()>>,
     cancel: tokio_util::sync::CancellationToken,
@@ -478,7 +484,7 @@ fn install_then_run(
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
     settings_arrived: &tokio_util::sync::CancellationToken,
-    names: Vec<String>,
+    names: Vec<crate::protocol::DependencyName>,
 ) {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
         return;
@@ -490,6 +496,9 @@ fn install_then_run(
     let settings_arrived = settings_arrived.clone();
     tokio::spawn(async move {
         let _guard = guard;
+        let Some(_workspace) = wait_for_workspace(&session, &outbox, &cancel).await else {
+            return;
+        };
         for name in names {
             if cancel.is_cancelled() {
                 return;
@@ -527,7 +536,7 @@ fn spawn_deps_command(
     session: &Arc<Session>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
-    name: String,
+    name: crate::protocol::DependencyName,
     installing: bool,
 ) -> Result<(), String> {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
@@ -538,6 +547,9 @@ fn spawn_deps_command(
     let cancel = deps.cancel.child_token();
     tokio::spawn(async move {
         let _guard = guard;
+        let Some(_workspace) = wait_for_workspace(&session, &outbox, &cancel).await else {
+            return;
+        };
         if let Err(error) = run_deps_command(&session, &outbox, name, installing, cancel).await {
             let _ = outbox.send(ServerEvent::ServerError {
                 recoverable: true,
@@ -549,10 +561,26 @@ fn spawn_deps_command(
     Ok(())
 }
 
+/// The workspace's dependency gate, said out loud when another session
+/// holds it; `None` if this socket closed while waiting.
+async fn wait_for_workspace(
+    session: &Arc<Session>,
+    outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    if crate::languages::deps::workspace_busy(&session.root) {
+        let _ = outbox.send(ServerEvent::DepsOutput {
+            stream: crate::protocol::Stream::Stdout,
+            chunk: "Waiting for another session's dependency operation in this workspace…\n".to_string(),
+        });
+    }
+    crate::languages::deps::lock_workspace(&session.root, cancel).await
+}
+
 async fn run_deps_command(
     session: &Arc<Session>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-    name: String,
+    name: crate::protocol::DependencyName,
     installing: bool,
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
@@ -579,7 +607,7 @@ async fn run_deps_command(
             .await
             .map_err(|error| error.to_string())
             .and_then(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))?;
-        let state = match crate::languages::deps::manifest_without(language, &text, &name) {
+        let state = match crate::languages::deps::manifest_without(language, &text, name.as_str()) {
             Some(updated) => {
                 crate::exec::beneath::write(&session.root, &path, updated, None)
                     .await
@@ -591,7 +619,7 @@ async fn run_deps_command(
         send_deps_catalog(session, outbox).await;
         let _ = outbox.send(ServerEvent::DepsState {
             state,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: (state == crate::protocol::DepsState::Failed)
                 .then(|| "not found in the manifest".to_string()),
         });
@@ -606,9 +634,9 @@ async fn run_deps_command(
     let (command, leading) = template.split_first().ok_or("empty command")?;
     let mut args: Vec<String> = leading.iter().map(|arg| (*arg).to_string()).collect();
     if installing {
-        args.extend(crate::languages::deps::add_arguments(language, &name));
+        args.extend(crate::languages::deps::add_arguments(language, name.as_str()));
     } else {
-        args.push(crate::languages::deps::remove_argument(language, &name));
+        args.push(crate::languages::deps::remove_argument(language, name.as_str()));
     }
 
     let _ = outbox.send(ServerEvent::DepsState {
@@ -617,21 +645,14 @@ async fn run_deps_command(
         } else {
             crate::protocol::DepsState::Removing
         },
-        name: Some(name.clone()),
+        name: Some(name.to_string()),
         error: None,
     });
 
+    // The toolchain's own environment, then what this command needs: a
+    // removal pins every package manager offline.
     let mut env = crate::languages::packs::toolchain_env(language, &session.root);
-    env.extend(
-        support
-            .fetch_env
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
-    );
-    if !installing {
-        // Removal is a local edit; keep it offline.
-        env.retain(|(key, _)| key != "CARGO_NET_OFFLINE" && key != "GOPROXY");
-    }
+    env.extend(crate::languages::deps::command_env(support, installing));
 
     let stdout_events = outbox.clone();
     let stderr_events = outbox.clone();
@@ -713,7 +734,7 @@ async fn run_deps_command(
     if result.exit_code == Some(0) {
         let _ = outbox.send(ServerEvent::DepsState {
             state: crate::protocol::DepsState::Idle,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: None,
         });
         Ok(())
@@ -727,7 +748,7 @@ async fn run_deps_command(
         };
         let _ = outbox.send(ServerEvent::DepsState {
             state: crate::protocol::DepsState::Failed,
-            name: Some(name),
+            name: Some(name.to_string()),
             error: Some(reason),
         });
         Ok(())
@@ -770,7 +791,12 @@ async fn handle_message(
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
                 let _ = outbox.send(ServerEvent::DocumentConflict { path: path.clone(), revision: conflict.current });
                 if let Some(version) = version {
-                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: version });
+                    let files = if message.is_file_operation() {
+                        session.refresh_files().await.ok().map(|snapshot| snapshot.files)
+                    } else {
+                        None
+                    };
+                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: version, files });
                 }
                 return Ok(());
             }
@@ -1197,7 +1223,7 @@ mod tests {
             let state = Arc::new(AppState::new(None));
             let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
             let session = crate::domain::scheduler::tests::test_session_for(Language::C, SessionSettings::default(), root);
-            *session.pending_dependencies.lock().unwrap() = vec!["left-pad".to_string()];
+            *session.pending_dependencies.lock().unwrap() = vec![crate::protocol::DependencyName::try_from("left-pad".to_string()).unwrap()];
             state.sessions.register(Arc::clone(&session)).await;
             let (runner, runs) = recording_runner();
             let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;

@@ -83,3 +83,18 @@ test("a change to the output takes what is queued first", () => {
   expect(result.current.runState).toBe("succeeded");
   expect(result.current.output.at(-1)?.chunk).toBe("bye\n");
 });
+
+test("a refused file operation's catalog applies whatever version the editor is at", () => {
+  const setProjectFiles=vi.fn();
+  const options={versionRef:{current:9},filesRef:{current:[]},setProjectFiles,
+    monacoRef:{current:undefined},entryRef:{current:"main.py"},pinnedLogLocationRef:{current:undefined},
+    logSourceDecorationsRef:{current:undefined},setStatus:vi.fn()};
+  const {result}=renderHook(()=>useRuntimeEvents(options));
+  const files=[{path:"main.py",uri:"file:///main.py",source:"server"}];
+  // Refused at version 3; the user has typed on to 9 since.
+  act(()=>result.current.handleRuntimeEvent({type:"document.refused",documentVersion:3,files}));
+  // A plain refusal (an edit's) carries nothing to apply.
+  act(()=>result.current.handleRuntimeEvent({type:"document.refused",documentVersion:4}));
+  expect(setProjectFiles).toHaveBeenCalledTimes(1);
+  expect(setProjectFiles).toHaveBeenCalledWith(files);
+});

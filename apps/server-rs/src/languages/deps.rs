@@ -43,6 +43,46 @@ pub struct DepsSupport {
     pub remove_argument: fn(&str) -> String,
 }
 
+/// Pins that keep a removal off the network: it edits the manifest and
+/// the lock file, from what the add already downloaded. Dropping the add's
+/// overrides instead (as before) left a removal with the sandbox off free
+/// to go online. A cache miss then fails ("module lookup disabled by
+/// GOPROXY=off") rather than fetching.
+///
+/// Go needs more than `GOPROXY=off`: a module matching GONOPROXY (which
+/// defaults to GOPRIVATE, from the environment or `go env -w`) is fetched
+/// straight from its host whatever GOPROXY says, and a set-but-empty
+/// variable falls back to the `go env -w` value — so GONOPROXY is pinned
+/// to a pattern no module path matches. GOSUMDB=off: with no proxy, a
+/// missing go.sum line is checked against sum.golang.org directly.
+/// GOTOOLCHAIN=local: a go.mod asking for a newer Go would download one.
+const REMOVE_OFFLINE: &[(&str, &str)] = &[
+    ("CARGO_NET_OFFLINE", "true"),
+    ("GOPROXY", "off"),
+    ("GONOPROXY", "atomis.invalid"),
+    ("GOSUMDB", "off"),
+    ("GOTOOLCHAIN", "local"),
+    // `uv remove` syncs the environment afterwards: a missing .venv or an
+    // uncached wheel would be downloaded.
+    ("UV_OFFLINE", "true"),
+];
+
+/// The environment of an add (the one step meant to reach the network) or
+/// of a removal (pinned offline).
+pub fn command_env(support: &DepsSupport, installing: bool) -> Vec<(String, String)> {
+    let owned = |(key, value): &(&str, &str)| ((*key).to_string(), (*value).to_string());
+    if installing {
+        return support.fetch_env.iter().map(owned).collect();
+    }
+    support
+        .fetch_env
+        .iter()
+        .filter(|(key, _)| !REMOVE_OFFLINE.iter().any(|(pinned, _)| pinned == key))
+        .chain(REMOVE_OFFLINE)
+        .map(owned)
+        .collect()
+}
+
 fn same_name(name: &str) -> String {
     name.to_string()
 }
@@ -50,6 +90,47 @@ fn same_name(name: &str) -> String {
 /// Go removes a module by asking for the null version.
 fn go_null_version(name: &str) -> String {
     format!("{name}@none")
+}
+
+/// One gate per workspace root: a persistent workspace is shared by every
+/// session that has it open, and two `npm install`s, or two `cargo add`
+/// read-modify-writes of one manifest, must not run at once. Held weakly,
+/// so a root nobody is using costs nothing.
+fn workspace_gate(root: &std::path::Path) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{Arc, Weak};
+    type Gates = std::collections::HashMap<std::path::PathBuf, Weak<tokio::sync::Mutex<()>>>;
+    static GATES: std::sync::LazyLock<std::sync::Mutex<Gates>> = std::sync::LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    if let Some(gate) = gates.get(root).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(root.to_path_buf(), Arc::downgrade(&gate));
+    gate
+}
+
+/// Whether some session is running a dependency operation in `root` now.
+pub fn workspace_busy(root: &std::path::Path) -> bool {
+    workspace_gate(root).try_lock().is_err()
+}
+
+/// Waits for `root`'s dependency gate. `None` once `cancel` fires first:
+/// a socket that closes while its operation waits leaves nothing queued.
+pub async fn lock_workspace(
+    root: &std::path::Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let gate = workspace_gate(root);
+    // Cancellation first: a waiter whose socket closed while the gate was
+    // being released must not take it, and then edit a manifest for a
+    // session that is gone. Dropping the lock future hands the gate on.
+    let guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        guard = gate.lock_owned() => Some(guard),
+    }?;
+    (!cancel.is_cancelled()).then_some(guard)
 }
 
 pub fn support(language: Language) -> Option<&'static DepsSupport> {
@@ -88,7 +169,9 @@ pub static GO: DepsSupport = DepsSupport {
 pub static TS: DepsSupport = DepsSupport {
     manifest: "package.json",
     add: &["npm", "install"],
-    remove: Some(&["npm", "uninstall"]),
+    // A removal is a local edit: --offline keeps npm (and the audit it
+    // runs by default) off the registry when the sandbox is off.
+    remove: Some(&["npm", "uninstall", "--offline"]),
     fetch_env: &[],
     // `npm install` writes node_modules as it goes.
     fetch_after_add: None,
@@ -211,60 +294,318 @@ fn parse_requirement(raw: &str) -> Option<Dependency> {
     })
 }
 
+/// One `.name = .{ … }` entry of a build.zig.zon's `.dependencies`.
+struct ZonEntry {
+    name: String,
+    /// Where the entry starts: the `.` of its name.
+    start: usize,
+    /// Between the entry's own braces.
+    body: std::ops::Range<usize>,
+    /// The comma that separates it from what follows, wherever it is
+    /// (the next line, past a comment), if there is one.
+    separator: Option<usize>,
+}
+
+/// What each byte of a ZON text is part of. Braces, dots and commas only
+/// count in code: a URL with `{}` in it, or a commented-out entry, is text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZonByte {
+    Code,
+    Str,
+    Comment,
+}
+
+fn zon_classify(text: &str) -> Vec<ZonByte> {
+    let bytes = text.as_bytes();
+    let mut kinds = vec![ZonByte::Code; bytes.len()];
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len() && bytes[index] != b'"' && bytes[index] != b'\n' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                let end = (index + 1).min(bytes.len());
+                kinds[start..end].iter_mut().for_each(|kind| *kind = ZonByte::Str);
+                index = end;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    kinds[index] = ZonByte::Comment;
+                    index += 1;
+                }
+            }
+            // A multiline string line, `\\ …` to the end of the line: a
+            // brace in it is text.
+            b'\\' if bytes.get(index + 1) == Some(&b'\\') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    kinds[index] = ZonByte::Str;
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    kinds
+}
+
+/// The string literal whose opening quote is at `open`, decoded (`\n`,
+/// `\t`, `\r`, `\\`, `\'`, `\"`, `\xNN`, `\u{N…}`), and the index of
+/// its closing quote. `None` for a malformed one, or one that is not UTF-8
+/// once decoded.
+fn zon_decode_string(bytes: &[u8], open: usize) -> Option<(std::borrow::Cow<'_, str>, usize)> {
+    let mut decoded = Vec::new();
+    let mut escaped = false;
+    let mut at = open + 1;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'"' => break,
+            b'\n' => return None,
+            b'\\' => {
+                escaped = true;
+                let (value, next) = match *bytes.get(at + 1)? {
+                    b'n' => (vec![b'\n'], at + 2),
+                    b'r' => (vec![b'\r'], at + 2),
+                    b't' => (vec![b'\t'], at + 2),
+                    quoted @ (b'\\' | b'\'' | b'"') => (vec![quoted], at + 2),
+                    b'x' => {
+                        let hex = std::str::from_utf8(bytes.get(at + 2..at + 4)?).ok()?;
+                        (vec![u8::from_str_radix(hex, 16).ok()?], at + 4)
+                    }
+                    b'u' if bytes.get(at + 2) == Some(&b'{') => {
+                        // Hex digits up to the `}`, nothing else: a malformed
+                        // escape is rejected where it stands rather than after
+                        // a search to some far `}`. Leading zeros are allowed;
+                        // what is left must fit U+10FFFF's six digits.
+                        let length = bytes[at + 3..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+                        if length == 0 || bytes.get(at + 3 + length) != Some(&b'}') {
+                            return None;
+                        }
+                        let digits = &bytes[at + 3..at + 3 + length];
+                        let significant = digits.iter().position(|c| *c != b'0').map_or(&digits[digits.len() - 1..], |first| &digits[first..]);
+                        if significant.len() > 6 {
+                            return None;
+                        }
+                        let hex = std::str::from_utf8(significant).ok()?;
+                        let character = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+                        (character.to_string().into_bytes(), at + 4 + length)
+                    }
+                    _ => return None,
+                };
+                decoded.extend(value);
+                at = next;
+                continue;
+            }
+            other => decoded.push(other),
+        }
+        at += 1;
+    }
+    if bytes.get(at) != Some(&b'"') {
+        return None;
+    }
+    let raw = std::str::from_utf8(&bytes[open + 1..at]).ok()?;
+    let name = if escaped {
+        std::borrow::Cow::Owned(String::from_utf8(decoded).ok()?)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    Some((name, at))
+}
+
+/// The ZON text with what each byte is.
+struct Zon<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    kinds: Vec<ZonByte>,
+}
+
+impl<'a> Zon<'a> {
+    fn new(text: &'a str) -> Self {
+        Zon { text, bytes: text.as_bytes(), kinds: zon_classify(text) }
+    }
+
+    fn is_code(&self, at: usize, byte: u8) -> bool {
+        self.bytes.get(at) == Some(&byte) && self.kinds[at] == ZonByte::Code
+    }
+
+    /// Past whitespace and comments (never a string) from `at`.
+    fn skip_trivia(&self, mut at: usize) -> usize {
+        while at < self.bytes.len()
+            && (self.kinds[at] == ZonByte::Comment
+                || (self.kinds[at] == ZonByte::Code && self.bytes[at].is_ascii_whitespace()))
+        {
+            at += 1;
+        }
+        at
+    }
+
+    /// After whitespace and comments, `token` in code at `at`: the index
+    /// just past it.
+    fn expect(&self, at: usize, token: &[u8]) -> Option<usize> {
+        let at = self.skip_trivia(at);
+        (self.bytes.get(at..at + token.len()) == Some(token) && self.kinds[at] == ZonByte::Code)
+            .then_some(at + token.len())
+    }
+
+    /// The `}` matching the `{` at `open`, counting only code braces.
+    fn matching_brace(&self, open: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for index in open..self.bytes.len() {
+            if self.kinds[index] != ZonByte::Code {
+                continue;
+            }
+            match self.bytes[index] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The field name at `at` (a code `.`): `.name` or `.@"name"`, which
+    /// Zig reads as the same identifier — escapes decoded, so `.@"f\x6fo"`
+    /// is `foo`. The `.` and the name are two tokens, trivia allowed
+    /// between them. The decoded name and the index just past it.
+    fn field_name(&self, at: usize) -> Option<(std::borrow::Cow<'a, str>, usize)> {
+        if !self.is_code(at, b'.') {
+            return None;
+        }
+        let start = self.skip_trivia(at + 1);
+        if self.bytes.get(start) == Some(&b'@') && self.bytes.get(start + 1) == Some(&b'"') {
+            let (name, close) = zon_decode_string(self.bytes, start + 1)?;
+            return Some((name, close + 1));
+        }
+        let length = self.bytes[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+            .count();
+        (length > 0).then(|| (std::borrow::Cow::Borrowed(&self.text[start..start + length]), start + length))
+    }
+
+    /// After `=` at `at`, an anonymous struct `.{` — `.` and `{` being two
+    /// tokens, trivia may sit between them too: the index of its `{`.
+    fn struct_value(&self, at: usize) -> Option<usize> {
+        let value = self.expect(at, b"=")?;
+        let dot = self.expect(value, b".")?;
+        self.expect(dot, b"{").map(|brace| brace - 1)
+    }
+
+    /// The fields of the struct literal whose braces are `open`/`close`, at
+    /// its own level only: each one's decoded name, where its `.` is, and
+    /// where its name ends. A field of a nested struct is not one of them.
+    fn fields(&self, open: usize, close: usize) -> Vec<(std::borrow::Cow<'a, str>, usize, usize)> {
+        let mut found = Vec::new();
+        let mut depth = 0usize;
+        let mut at = open + 1;
+        while at < close {
+            if self.kinds[at] != ZonByte::Code {
+                at += 1;
+                continue;
+            }
+            match self.bytes[at] {
+                b'{' => depth += 1,
+                b'}' => depth = depth.saturating_sub(1),
+                b'.' if depth == 0 => {
+                    if let Some((name, end)) = self.field_name(at) {
+                        if self.expect(end, b"=").is_some() {
+                            found.push((name, at, end));
+                        }
+                        at = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        found
+    }
+
+    /// `.field = "value"` at the struct's own level: the string's contents.
+    /// A field in a comment, or inside a nested struct, is not it.
+    fn string_field(&self, open: usize, close: usize, field: &str) -> Option<&'a str> {
+        let (_, _, end) = self.fields(open, close).into_iter().find(|(name, _, _)| *name == field)?;
+        let quote = self.skip_trivia(self.expect(end, b"=")?);
+        if self.bytes.get(quote) != Some(&b'"') || self.kinds[quote] != ZonByte::Str {
+            return None;
+        }
+        let length = self.text[quote + 1..].find('"')?;
+        Some(&self.text[quote + 1..quote + 1 + length])
+    }
+}
+
+/// The entries of the root struct's `.dependencies = .{ … }`, found by
+/// matching braces rather than by lines: an entry written on one line
+/// (`.foo = .{ .url = "u", .hash = "h" },`) is one entry, not the opening
+/// of a block that runs into the next one. Only the root's own field
+/// counts — a `.dependencies` nested in some other struct is not it.
+/// Linear in the text: line boundaries are only looked for by the one
+/// removal that needs them.
+fn zon_dependencies(zon: &Zon) -> Vec<ZonEntry> {
+    // An optional byte order mark first; edits only cut spans, so it stays.
+    let first = if zon.text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let Some(root_open) = zon.expect(first, b".").and_then(|dot| zon.expect(dot, b"{")).map(|brace| brace - 1) else {
+        return Vec::new();
+    };
+    let Some(root_close) = zon.matching_brace(root_open) else {
+        return Vec::new();
+    };
+    let Some((open, close)) = zon
+        .fields(root_open, root_close)
+        .into_iter()
+        .filter(|(name, _, _)| *name == "dependencies")
+        .find_map(|(_, _, end)| {
+            let open = zon.struct_value(end)?;
+            Some((open, zon.matching_brace(open)?))
+        })
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (name, start, end) in zon.fields(open, close) {
+        let Some(body_open) = zon.struct_value(end) else { continue };
+        let Some(body_close) = zon.matching_brace(body_open) else { break };
+        let next = zon.skip_trivia(body_close + 1);
+        let separator = (next < close && zon.is_code(next, b',')).then_some(next);
+        found.push(ZonEntry {
+            name: name.to_string(),
+            start,
+            body: body_open + 1..body_close,
+            separator,
+        });
+    }
+    found
+}
+
 /// The `.dependencies` block of a build.zig.zon. The hash zig writes
 /// carries `name-version-digest`, which is where the version shown comes
 /// from — the manifest records no version field of its own.
 fn parse_build_zon(text: &str) -> Vec<Dependency> {
-    let Some(start) = text.find(".dependencies") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    let mut depth = 0i32;
-    let mut current: Option<String> = None;
-    for line in text[start..].lines().skip(1) {
-        let trimmed = line.trim();
-        // An entry opens at the block's first level: `.name = .{`.
-        if depth == 0 {
-            if let Some(name) = trimmed
-                .strip_prefix('.')
-                .and_then(|rest| rest.split('=').next())
-                .map(str::trim)
-                .filter(|name| !name.is_empty() && trimmed.ends_with(".{"))
-            {
-                current = Some(name.to_string());
-                depth = 1;
-                found.push(Dependency {
-                    name: name.to_string(),
-                    version: String::new(),
-                    ..Default::default()
-                });
-                continue;
+    let zon = Zon::new(text);
+    zon_dependencies(&zon)
+        .into_iter()
+        .map(|entry| {
+            // `.hash = "clap-0.12.0-oBaj…"` — the middle field is the version.
+            let version = zon
+                .string_field(entry.body.start - 1, entry.body.end, "hash")
+                .and_then(|hash| hash.split('-').nth(1))
+                .unwrap_or_default()
+                .to_string();
+            Dependency {
+                name: entry.name,
+                version,
+                ..Default::default()
             }
-            // `},` at this level closes the whole dependencies block.
-            if trimmed.starts_with('}') {
-                break;
-            }
-            continue;
-        }
-        if trimmed.starts_with('}') {
-            depth = 0;
-            current = None;
-            continue;
-        }
-        // `.hash = "clap-0.12.0-oBaj…"` — the middle field is the version.
-        if let (Some(name), Some(hash)) = (
-            current.as_ref(),
-            trimmed
-                .strip_prefix(".hash")
-                .and_then(|rest| rest.split('"').nth(1)),
-        ) {
-            let version = hash.split('-').nth(1).unwrap_or_default();
-            if let Some(entry) = found.iter_mut().find(|entry| &entry.name == name) {
-                entry.version = version.to_string();
-            }
-        }
-    }
-    found
+        })
+        .collect()
 }
 
 /// Removes one dependency from a build.zig.zon, returning the new text.
@@ -274,60 +615,53 @@ pub fn manifest_without(language: Language, text: &str, name: &str) -> Option<St
     edit(text, name)
 }
 
-/// Drops one `.name = .{ … }` block from a build.zig.zon.
-fn zon_without(text: &str, name: &str) -> Option<String> {
-    let opener = format!(".{name} = .{{");
-    let mut out = String::with_capacity(text.len());
-    let mut skipping = false;
-    let mut removed = false;
-    let mut depth = 0i32;
-    for line in text.lines() {
-        if !skipping && line.trim().starts_with(&opener) {
-            skipping = true;
-            removed = true;
-            depth = 1;
-            continue;
-        }
-        if skipping {
-            let (opens, closes) = braces_outside_strings(line);
-            depth += opens as i32;
-            depth -= closes as i32;
-            if depth <= 0 {
-                skipping = false;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
+/// The whole line around `range` when nothing else is on it (its newline
+/// included), else `range` itself.
+fn zon_line_or(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let line_start = text[..range.start].rfind('\n').map_or(0, |newline| newline + 1);
+    let line_end = text[range.end..].find('\n').map_or(text.len(), |newline| range.end + newline);
+    if text[line_start..range.start].trim().is_empty() && text[range.end..line_end].trim().is_empty() {
+        line_start..(line_end + 1).min(text.len())
+    } else {
+        range
     }
-    // `removed`, not `out != text`: a manifest without a final newline
-    // differs from its round-trip even untouched, and reporting a removal
-    // that never happened tells the UI a dependency is gone while the
-    // build keeps using it.
-    removed.then_some(out)
 }
 
-/// Braces that structure the ZON, not the ones inside a string — a
-/// dependency URL with `{}` in it must not unbalance the block scan.
-fn braces_outside_strings(line: &str) -> (usize, usize) {
-    let mut opens = 0;
-    let mut closes = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for c in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' if in_string => escaped = true,
-            '"' => in_string = !in_string,
-            '{' if !in_string => opens += 1,
-            '}' if !in_string => closes += 1,
-            _ => {}
+/// Drops one `.name = .{ … }` entry from a build.zig.zon: exactly the
+/// entry `parse_build_zon` lists under that name, brace-matched the same
+/// way, and its separating comma — never a comment between the two.
+/// `None` when there is no such entry.
+fn zon_without(text: &str, name: &str) -> Option<String> {
+    let zon = Zon::new(text);
+    let entry = zon_dependencies(&zon).into_iter().find(|entry| entry.name == name)?;
+    let entry_end = entry.body.end + 1;
+    // A comma right after the entry goes with it; one further on (its own
+    // line, past a comment) is cut out alone.
+    let (entry_end, lone_comma) = match entry.separator {
+        Some(comma) if text[entry_end..comma].bytes().all(|c| c == b' ' || c == b'\t') => (comma + 1, None),
+        other => (entry_end, other),
+    };
+    let mut entry_span = zon_line_or(text, entry.start..entry_end);
+    if entry_span.start == entry.start {
+        // Mid-line: the spaces before it go too, not the line's indent.
+        let line_start = text[..entry.start].rfind('\n').map_or(0, |newline| newline + 1);
+        if !text[line_start..entry.start].trim().is_empty() {
+            entry_span.start = text[..entry.start].trim_end_matches([' ', '\t']).len();
         }
     }
-    (opens, closes)
+    let mut cuts = vec![entry_span];
+    if let Some(comma) = lone_comma {
+        cuts.push(zon_line_or(text, comma..comma + 1));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut kept = 0;
+    for cut in cuts {
+        let cut = cut.start.max(kept)..cut.end.max(kept);
+        out.push_str(&text[kept..cut.start]);
+        kept = cut.end;
+    }
+    out.push_str(&text[kept..]);
+    Some(out)
 }
 
 fn strip_quotes(value: &str) -> String {
@@ -455,6 +789,69 @@ fn parse_package_json(text: &str) -> Vec<Dependency> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod gate_tests {
+    #[tokio::test]
+    async fn a_waiter_cancelled_as_the_gate_frees_never_takes_it() {
+        // Repeated: pre-fix select! picked a ready branch at random.
+        for round in 0..64 {
+            let root = std::env::temp_dir().join(format!("atomis-gate-race-{round}-{}", crate::util::random_hex(8)));
+            let never = tokio_util::sync::CancellationToken::new();
+            let held = super::lock_workspace(&root, &never).await.expect("free");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut gone = std::pin::pin!(super::lock_workspace(&root, &cancel));
+            let mut live = std::pin::pin!(super::lock_workspace(&root, &never));
+            assert!(futures_util::poll!(gone.as_mut()).is_pending());
+            assert!(futures_util::poll!(live.as_mut()).is_pending());
+            // Both happen before the queued waiter is polled again.
+            cancel.cancel();
+            drop(held);
+            assert!(matches!(futures_util::poll!(gone.as_mut()), std::task::Poll::Ready(None)));
+            // The live waiter behind it still gets the gate.
+            let std::task::Poll::Ready(Some(guard)) = futures_util::poll!(live.as_mut()) else {
+                panic!("the live waiter must acquire");
+            };
+            drop(guard);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_operation_per_workspace_and_a_waiter_can_be_cancelled() {
+        let root = std::env::temp_dir().join(format!("atomis-gate-{}", crate::util::random_hex(8)));
+        let other = root.with_extension("other");
+        let never = tokio_util::sync::CancellationToken::new();
+        let first = super::lock_workspace(&root, &never).await.expect("free");
+        assert!(super::workspace_busy(&root));
+        // Another workspace is not held up.
+        assert!(!super::workspace_busy(&other));
+        drop(super::lock_workspace(&other, &never).await.expect("other root"));
+
+        // A second session's operation waits for the first…
+        let waiter_root = root.clone();
+        let waiting = tokio::spawn(async move {
+            let never = tokio_util::sync::CancellationToken::new();
+            super::lock_workspace(&waiter_root, &never).await.is_some()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "ran beside the first");
+        drop(first);
+        assert!(waiting.await.unwrap());
+
+        // …unless its socket goes first.
+        let held = super::lock_workspace(&root, &never).await.expect("free again");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let gone = tokio::spawn({
+            let root = root.clone();
+            let cancel = cancel.clone();
+            async move { super::lock_workspace(&root, &cancel).await.is_none() }
+        });
+        cancel.cancel();
+        assert!(gone.await.unwrap());
+        drop(held);
+        assert!(!super::workspace_busy(&root));
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +1066,232 @@ require (
         // swallowed the next dependency whole.
         assert!(without.contains(".keeper = .{"), "{without}");
         assert!(without.contains(".paths = .{ \"build.zig\", \"src\" }"));
+    }
+
+    fn zon_names(text: &str) -> Vec<(String, String)> {
+        parse_manifest(Language::Zig, text)
+            .into_iter()
+            .map(|dep| (dep.name, dep.version))
+            .collect()
+    }
+
+    const MIXED_ZON: &str = r#".{
+    .name = .demo,
+    .dependencies = .{
+        .foo = .{ .url = "https://example.com/foo.tar.gz", .hash = "foo-1.0.0-AAAA" },
+        .bar = .{
+            .url = "git+https://example.com/bar#abc",
+            .hash = "bar-0.2.0-BBBB",
+        },
+        // .old = .{ .url = "https://example.com/old", .hash = "old-9.9.9-CCCC" },
+        .@"with-dash" = .{ .path = "../with-dash" },
+        .last = .{
+            .url = "https://example.com/{v1}/last.tar.gz",
+            .hash = "last-3.0.0-DDDD",
+        },
+    },
+    .paths = .{ "build.zig", "src" },
+}
+"#;
+
+    #[test]
+    fn the_zon_reader_and_the_zon_editor_agree_on_every_entry_shape() {
+        assert_eq!(
+            zon_names(MIXED_ZON),
+            [("foo", "1.0.0"), ("bar", "0.2.0"), ("with-dash", ""), ("last", "3.0.0")]
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        // Removing each entry takes it alone: pre-fix a one-line entry
+        // opened a "block" that ran on through the next entry and the
+        // closing brace of .dependencies.
+        for (name, _) in zon_names(MIXED_ZON) {
+            let without = manifest_without(Language::Zig, MIXED_ZON, &name).expect("removed");
+            let expected: Vec<_> = zon_names(MIXED_ZON).into_iter().filter(|(other, _)| *other != name).collect();
+            assert_eq!(zon_names(&without), expected, "removing {name}:\n{without}");
+            assert!(without.contains("    },\n    .paths = .{ \"build.zig\", \"src\" },\n}\n"), "{without}");
+            assert!(without.contains("// .old = .{"), "a comment is not an entry");
+        }
+        let without = manifest_without(Language::Zig, MIXED_ZON, "foo").expect("removed");
+        assert!(without.contains("    .dependencies = .{\n        .bar = .{\n"), "{without}");
+        // A commented-out entry is not there to remove.
+        assert!(manifest_without(Language::Zig, MIXED_ZON, "old").is_none());
+    }
+
+    #[test]
+    fn removing_the_only_and_the_inline_entries_leaves_valid_blocks() {
+        let only = ".{\n    .dependencies = .{\n        .foo = .{ .url = \"u\", .hash = \"foo-1.0.0-h\" },\n    },\n}\n";
+        assert_eq!(
+            manifest_without(Language::Zig, only, "foo").as_deref(),
+            Some(".{\n    .dependencies = .{\n    },\n}\n")
+        );
+        let inline = ".{ .dependencies = .{ .a = .{ .path = \"a\" }, .b = .{ .path = \"b\" } }, .paths = .{\"src\"} }";
+        assert_eq!(zon_names(inline).len(), 2);
+        let without = manifest_without(Language::Zig, inline, "a").expect("removed");
+        assert_eq!(without, ".{ .dependencies = .{ .b = .{ .path = \"b\" } }, .paths = .{\"src\"} }");
+        let without = manifest_without(Language::Zig, inline, "b").expect("removed");
+        assert_eq!(zon_names(&without), [("a".to_string(), String::new())]);
+        assert!(without.ends_with(" }, .paths = .{\"src\"} }"), "{without}");
+    }
+
+    #[test]
+    fn comments_between_zon_tokens_are_trivia_and_strings_are_not() {
+        let zon = ".{\n    .dependencies // packages\n    = // the list\n    .{\n        .foo // a name\n        = .{ .url = \"u\", .hash = \"foo-1.0.0-h\" },\n    },\n}\n";
+        assert_eq!(zon_names(zon), [("foo".to_string(), "1.0.0".to_string())]);
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        assert!(zon_names(&without).is_empty());
+        assert!(without.contains(".dependencies // packages\n    = // the list\n    .{\n    },"), "{without}");
+        // A string where `=` belongs is not skipped over as if it were trivia.
+        assert!(zon_names(".{ .dependencies \"x\" = .{ .foo = .{ .path = \"f\" } } }").is_empty());
+    }
+
+    #[test]
+    fn a_separator_on_its_own_line_goes_and_the_comments_stay() {
+        let zon = ".{\n    .dependencies = .{\n        .foo = .{\n            .url = \"u\",\n            .hash = \"foo-1.0.0-h\",\n        }\n        // why foo\n        ,\n    },\n    .paths = .{\"src\"},\n}\n";
+        assert_eq!(zon_names(zon).len(), 1);
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        // Pre-fix a bare `,` was left inside .dependencies.
+        assert_eq!(without, ".{\n    .dependencies = .{\n        // why foo\n    },\n    .paths = .{\"src\"},\n}\n");
+        assert!(zon_names(&without).is_empty());
+        // The remaining manifest still reads, entries and all.
+        let two = zon.replace("    },\n    .paths", "        .bar = .{ .path = \"b\" },\n    },\n    .paths");
+        let without = manifest_without(Language::Zig, &two, "foo").expect("removed");
+        assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+        assert!(!without.contains("\n        ,\n"), "{without}");
+    }
+
+    #[test]
+    fn a_huge_one_line_manifest_is_read_in_linear_time() {
+        let entries: String = (0..80_000).map(|index| format!(".d{index} = .{{ .path = \"p{index}\" }}, ")).collect();
+        let zon = format!(".{{ .dependencies = .{{ {entries}}}, .paths = .{{\"src\"}} }}");
+        let started = std::time::Instant::now();
+        assert_eq!(parse_manifest(Language::Zig, &zon).len(), 80_000);
+        let without = manifest_without(Language::Zig, &zon, "d79999").expect("removed");
+        assert_eq!(parse_manifest(Language::Zig, &without).len(), 79_999);
+        // Pre-fix each entry searched its line both ways: quadratic, ~200 GB.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn the_version_comes_from_the_hash_field_itself() {
+        let zon = ".{\n    .dependencies = .{\n        .foo = .{\n            .url = \"https://x/foo.hash-thing\",\n            // .hash = \"foo-9.9.9-old\",\n            .hash = \"foo-1.0.0-new\",\n        },\n        .inline = .{ .url = \"u\", .hash = \"inline-2.0.0-h\" },\n        .local = .{ .path = \"../local\" },\n        .nested = .{ .lazy = .{ .hash = \"nested-7.0.0-x\" }, .hash = \"nested-3.0.0-y\" },\n    },\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", "1.0.0"), ("inline", "2.0.0"), ("local", ""), ("nested", "3.0.0")]
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_brace_in_a_multiline_string_is_text() {
+        let zon = ".{\n    .dependencies = .{\n        .foo = .{\n            .url = \"u\",\n            .note =\n                \\\\ a } in here\n                \\\\ and a { there\n            ,\n            .hash = \"foo-1.0.0-h\",\n        },\n        .bar = .{ .path = \"b\" },\n    },\n    .paths = .{\"src\"},\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", "1.0.0"), ("bar", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        // Pre-fix the `}` in the string closed .foo early: the removal left
+        // half of it behind.
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        assert_eq!(without, ".{\n    .dependencies = .{\n        .bar = .{ .path = \"b\" },\n    },\n    .paths = .{\"src\"},\n}\n");
+        assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn quoted_identifiers_are_the_same_fields() {
+        let zon = ".{\n    .@\"dependencies\" = .{\n        .foo = .{ .url = \"u\", .@\"hash\" = \"foo-2.1.0-h\" },\n    },\n}\n";
+        assert_eq!(zon_names(zon), [("foo".to_string(), "2.1.0".to_string())]);
+        assert!(zon_names(&manifest_without(Language::Zig, zon, "foo").expect("removed")).is_empty());
+    }
+
+    #[test]
+    fn only_the_root_dependencies_are_dependencies() {
+        let zon = ".{\n    .metadata = .{\n        .dependencies = .{\n            .decoy = .{ .path = \"d\" },\n        },\n    },\n    .dependencies = .{\n        .real = .{ .path = \"r\" },\n    },\n}\n";
+        // Pre-fix the nested block, coming first, was taken for the real one.
+        assert_eq!(zon_names(zon), [("real".to_string(), String::new())]);
+        assert!(manifest_without(Language::Zig, zon, "decoy").is_none());
+        let without = manifest_without(Language::Zig, zon, "real").expect("removed");
+        assert!(without.contains(".decoy = .{ .path = \"d\" },"), "{without}");
+        assert!(zon_names(&without).is_empty());
+    }
+
+    #[test]
+    fn the_dot_and_the_brace_of_an_initializer_are_two_tokens() {
+        let zon = ".{\n    .dependencies = . // packages\n    {\n        .foo = . { .path = \"f\" },\n        .bar = .\n        { .path = \"b\" },\n    },\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", ""), ("bar", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        let without = manifest_without(Language::Zig, zon, "foo").expect("removed");
+        assert_eq!(zon_names(&without), [("bar".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn a_malformed_unicode_escape_is_rejected_where_it_stands() {
+        let mut manifest = String::from(".{\n    .dependencies = .{\n");
+        for _ in 0..40_000 {
+            manifest.push_str("        .@\"\\u{\" = \"\",\n");
+        }
+        manifest.push_str("        .real = .{ .path = \"real\" },\n    },\n}\n");
+        let started = std::time::Instant::now();
+        let names: Vec<String> = parse_build_zon(&manifest).into_iter().map(|d| d.name).collect();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(names.contains(&"real".to_string()), "{names:?}");
+        assert_eq!(zon_decode_string(br#""\u{71}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
+        assert!(zon_decode_string(br#""\u{zz}""#, 0).is_none());
+        assert!(zon_decode_string(br#""\u{1234567}""#, 0).is_none());
+        assert_eq!(zon_decode_string(br#""\u{0000071}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
+        assert_eq!(zon_decode_string(br#""\u{0}""#, 0).map(|(name, _)| name.into_owned()), Some("\0".into()));
+    }
+
+    #[test]
+    fn spaced_and_escaped_field_names_and_a_bom_are_still_zon() {
+        // `.` and the name are two tokens; a quoted name decodes its escapes.
+        let zon = "\u{feff}.{\n    . dependencies = .{\n        . // spaced\n        foo = .{ .path = \"f\" },\n        .@\"b\\x61r\" = .{ .url = \"u\", .hash = \"bar-1.2.3-h\" },\n        .@\"\\u{71}ux\" = .{ .path = \"q\" },\n    },\n}\n";
+        assert_eq!(
+            zon_names(zon),
+            [("foo", ""), ("bar", "1.2.3"), ("qux", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        // Removal keys on the decoded name, cuts the raw text, keeps the BOM.
+        let without = manifest_without(Language::Zig, zon, "bar").expect("removed");
+        assert!(without.starts_with('\u{feff}'));
+        assert!(!without.contains("b\\x61r"), "{without}");
+        assert_eq!(
+            zon_names(&without),
+            [("foo", ""), ("qux", "")].map(|(name, version)| (name.to_string(), version.to_string()))
+        );
+        let without = manifest_without(Language::Zig, &without, "foo").expect("removed");
+        assert!(!without.contains("foo ="), "{without}");
+        assert_eq!(zon_names(&without), [("qux".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn npm_removes_offline_and_installs_online() {
+        let remove = TS.remove.expect("npm uninstall");
+        assert_eq!(remove.last(), Some(&"--offline"));
+        assert!(!TS.add.contains(&"--offline"));
+    }
+
+    #[test]
+    fn a_removal_is_pinned_offline_and_an_add_is_not() {
+        let env = |support: &DepsSupport, installing: bool| -> std::collections::HashMap<String, String> {
+            command_env(support, installing).into_iter().collect()
+        };
+        // Pre-fix the add's overrides were dropped, and with the sandbox
+        // off the removal inherited whatever let it reach the network.
+        assert_eq!(env(&RUST, false).get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
+        assert_eq!(env(&GO, false).get("GOPROXY").map(String::as_str), Some("off"));
+        assert_eq!(env(&GO, false).get("GOFLAGS").map(String::as_str), Some("-mod=mod"));
+        // A private module (GONOPROXY/GOPRIVATE, perhaps from `go env -w`)
+        // would still be fetched from its host, a missing go.sum line
+        // checked against sum.golang.org, a newer toolchain downloaded.
+        let go = env(&GO, false);
+        assert_eq!(go.get("GONOPROXY").map(String::as_str), Some("atomis.invalid"));
+        assert_eq!(go.get("GOSUMDB").map(String::as_str), Some("off"));
+        assert_eq!(go.get("GOTOOLCHAIN").map(String::as_str), Some("local"));
+        // `uv remove` syncs the environment, downloading what is missing.
+        assert_eq!(env(&PY, false).get("UV_OFFLINE").map(String::as_str), Some("true"));
+        assert!(!env(&PY, true).contains_key("UV_OFFLINE"));
+        assert_eq!(env(&RUST, true).get("CARGO_NET_OFFLINE").map(String::as_str), Some("false"));
+        assert_eq!(env(&GO, true).get("GOPROXY").map(String::as_str), Some("https://proxy.golang.org,direct"));
     }
 
     #[test]

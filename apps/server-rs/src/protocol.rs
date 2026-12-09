@@ -295,24 +295,49 @@ pub struct SessionCredentials {
 /// At most this many dependencies in a new session.
 pub const MAX_SESSION_DEPENDENCIES: usize = 16;
 
-/// A dependency name reaches a command line, so it is bounded and kept
-/// clear of option syntax and shell-looking characters. It is passed as an
-/// argv entry (never through a shell), so this is the belt to that
-/// suspenders.
-pub fn validate_dependency_name(name: &str) -> Result<(), String> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 214 {
-        return Err("dependency name length".into());
+/// A dependency as the user typed it, trimmed once and checked here: the
+/// value that reaches the command line and the manifest edit is the very
+/// one that was checked.
+///
+/// It is passed as an argv entry, never through a shell, so the real guard
+/// is that it cannot start with `-` (an option); the rest keeps it bounded
+/// and free of anything that only makes sense to a shell. Version
+/// specifiers are names here: `requests>=2.31`, `fastapi[standard]>=0.115`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct DependencyName(String);
+
+impl TryFrom<String> for DependencyName {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        let name = raw.trim();
+        if name.is_empty() || name.len() > 214 {
+            return Err("dependency name length".into());
+        }
+        if name.starts_with('-') {
+            return Err("dependency name may not start with '-'".into());
+        }
+        if name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "\"'`$;&|()".contains(c))
+        {
+            return Err("dependency name has invalid characters".into());
+        }
+        Ok(DependencyName(name.to_string()))
     }
-    if name.starts_with('-') {
-        return Err("dependency name may not start with '-'".into());
+}
+
+impl DependencyName {
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
-    if name.chars().any(|c| {
-        c.is_control() || c.is_whitespace() || "\"'`$;&|<>()".contains(c)
-    }) {
-        return Err("dependency name has invalid characters".into());
+}
+
+impl std::fmt::Display for DependencyName {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
     }
-    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -544,13 +569,15 @@ pub enum RuntimeClientMessage {
     DepsAdd {
         #[serde(rename = "sessionId")]
         session_id: String,
-        name: String,
+        #[cfg_attr(test, ts(type = "string"))]
+        name: DependencyName,
     },
     #[serde(rename = "deps.remove")]
     DepsRemove {
         #[serde(rename = "sessionId")]
         session_id: String,
-        name: String,
+        #[cfg_attr(test, ts(type = "string"))]
+        name: DependencyName,
     },
 }
 
@@ -591,6 +618,17 @@ impl RuntimeClientMessage {
         }
     }
 
+    /// Whether this creates, renames or deletes a file: what a client
+    /// applies ahead of the answer and must undo on a refusal.
+    pub fn is_file_operation(&self) -> bool {
+        matches!(
+            self,
+            RuntimeClientMessage::FileCreate { .. }
+                | RuntimeClientMessage::FileRename { .. }
+                | RuntimeClientMessage::FileDelete { .. }
+        )
+    }
+
     pub fn session_id(&self) -> &str {
         match self {
             RuntimeClientMessage::DocumentUpdate { session_id, .. }
@@ -611,7 +649,6 @@ impl RuntimeClientMessage {
 
     /// zod-parity validation beyond serde's shape checks.
     pub fn validate(&self) -> Result<(), String> {
-        let check_dependency = validate_dependency_name;
         let check_version = |version: u64| -> Result<(), String> {
             if version == 0 {
                 Err("version must be positive".into())
@@ -620,9 +657,10 @@ impl RuntimeClientMessage {
             }
         };
         match self {
-            RuntimeClientMessage::DepsAdd { name, .. }
-            | RuntimeClientMessage::DepsRemove { name, .. } => check_dependency(name),
-            RuntimeClientMessage::DepsList { .. } => Ok(()),
+            // Checked as they were parsed (`DependencyName`).
+            RuntimeClientMessage::DepsAdd { .. }
+            | RuntimeClientMessage::DepsRemove { .. }
+            | RuntimeClientMessage::DepsList { .. } => Ok(()),
             RuntimeClientMessage::DocumentUpdate {
                 version,
                 path,
@@ -793,10 +831,18 @@ pub enum ServerEvent {
     /// (a conflict, or an error reported beside this). The client stops
     /// holding it as unsaved work: it will never be acknowledged, and
     /// keeping it made every later recovery treat the session as dirty.
+    ///
+    /// A refused file operation (create, rename, delete) carries the files
+    /// the store holds, so the client can undo what it applied ahead of the
+    /// answer: a phantom file left active takes every keystroke into a
+    /// file the server does not have.
     #[serde(rename = "document.refused", rename_all = "camelCase")]
     DocumentRefused {
         #[cfg_attr(test, ts(type = "number"))]
         document_version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        files: Option<Vec<ProjectFile>>,
     },
     /// A write was refused because the workspace moved on underneath it.
     #[serde(rename = "document.conflict", rename_all = "camelCase")]
@@ -1131,3 +1177,29 @@ pub const DEFAULT_C_TEST_SOURCE: &str = "#include <assert.h>\n\nint apply_tax(in
 pub const DEFAULT_CPP_SOURCE: &str = "#include <iostream>\n#include <string>\n\nint apply_tax(int price, int tax) {\n\treturn price + tax;\n}\n\nint main() {\n\tint price = 40;\n\tint tax = 3;\n\tint total = apply_tax(price, tax);\n\tstd::string label = \"total\";\n\n\tstd::cout << label << \": \" << total << \"\\n\";\n\treturn 0;\n}\n";
 
 pub const DEFAULT_CPP_TEST_SOURCE: &str = "#include <cassert>\n\nint apply_tax(int price, int tax);\n\n// test_* functions run after main(): check the tests panel →\nvoid test_apply_tax_adds_the_tax() {\n\tassert(apply_tax(40, 3) == 43);\n}\n\nvoid test_apply_tax_with_zero_tax() {\n\tassert(apply_tax(40, 0) == 40);\n}\n";
+
+#[cfg(test)]
+mod dependency_name_tests {
+    use super::*;
+
+    #[test]
+    fn names_take_version_specifiers_and_are_trimmed_once() {
+        let parse = |raw: &str| DependencyName::try_from(raw.to_string()).map(|name| name.to_string());
+        // Pre-fix `<` and `>` were refused: uv's ranges could not be added.
+        assert_eq!(parse("requests>=2.31").as_deref(), Ok("requests>=2.31"));
+        assert_eq!(parse("fastapi[standard]>=0.115,<1").as_deref(), Ok("fastapi[standard]>=0.115,<1"));
+        // What reaches argv is what was checked.
+        assert_eq!(parse("  serde@1.0 ").as_deref(), Ok("serde@1.0"));
+        assert!(parse(" --index-url=x").is_err());
+        assert!(parse("a b").is_err());
+        assert!(parse("x;rm").is_err());
+        assert!(parse("$(x)").is_err());
+        assert!(parse("   ").is_err());
+
+        let message: RuntimeClientMessage =
+            serde_json::from_str(r#"{"type":"deps.remove","sessionId":"s","name":"  clap "}"#).expect("parses");
+        let RuntimeClientMessage::DepsRemove { name, .. } = message else { panic!("deps.remove") };
+        assert_eq!(name.as_str(), "clap");
+        assert!(serde_json::from_str::<RuntimeClientMessage>(r#"{"type":"deps.add","sessionId":"s","name":"-x"}"#).is_err());
+    }
+}

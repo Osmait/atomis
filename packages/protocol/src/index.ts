@@ -298,12 +298,17 @@ export interface Dependency {
 
 export type DepsState = "idle" | "installing" | "removing" | "failed";
 
-/** Package names reach a command line: keep them boring. */
+/**
+ * Package names reach a command line (as one argv entry, never through a
+ * shell): no leading `-`, nothing a shell would read. Version specifiers
+ * are part of a name — `requests>=2.31`, `fastapi[standard]>=0.115`.
+ * Mirrors protocol.rs `DependencyName`, control characters included.
+ */
 const dependencyName = z
 	.string()
 	.min(1)
 	.max(214)
-	.regex(/^[^-\s"'`$;&|<>()][^\s"'`$;&|<>()]*$/);
+	.regex(/^[^-\s"'`$;&|()\p{Cc}][^\s"'`$;&|()\p{Cc}]*$/u);
 
 /** Whether the server would take `name` for an add (protocol.rs). */
 export const isDependencyName = (name: string): boolean =>
@@ -417,7 +422,11 @@ export type RuntimeClientMessage = z.infer<typeof runtimeClientMessageSchema>;
 
 export type RuntimeServerEvent =
 	| { type: "document.saved"; documentVersion: number }
-	| { type: "document.refused"; documentVersion: number }
+	/**
+	 * An edit or file operation was not applied. A refused create, rename or
+	 * delete carries the files the server holds, to undo it by.
+	 */
+	| { type: "document.refused"; documentVersion: number; files?: ProjectFile[] }
 	| { type: "project.changed"; files: ProjectFile[]; revision: number }
 	| {
 			type: "deps.catalog";

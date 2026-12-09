@@ -172,6 +172,48 @@ describe("useProjectFiles", () => {
 		expect(sent).toHaveLength(0);
 	});
 
+	it("refuses a folder, a path through a file and a case variant, before the optimistic apply", () => {
+		const { rendered, filesRef, sent, statuses } = mount([
+			file("main.zig"),
+			file("lib/a.zig"),
+			file("util.zig"),
+		]);
+		const attempts: [string, boolean][] = [];
+		act(() => {
+			// Each of these the server refuses (EISDIR, ENOTDIR, or on macOS
+			// a silent replace of main.zig); applied first, the phantom stayed
+			// active and every keystroke errored.
+			for (const path of ["lib", "main.zig/x.zig", "Main.zig", "LIB/A.zig"])
+				attempts.push([path, rendered.result.current.createFileNamed(path)]);
+		});
+		expect(attempts.every(([, created]) => !created)).toBe(true);
+		expect(statuses).toEqual([
+			"lib is a folder",
+			"main.zig is a file, not a folder",
+			"File main.zig already exists",
+			"File lib/a.zig already exists",
+		]);
+		expect(filesRef.current).toHaveLength(3);
+		expect(sent).toHaveLength(0);
+		expect(rendered.result.current.activePath).toBe("main.zig");
+	});
+
+	it("refuses a rename onto a case variant of another file, and allows one of its own name", () => {
+		const { rendered, filesRef, sent, statuses } = mount([
+			file("main.zig"),
+			file("util.zig"),
+		]);
+		const { result } = rendered;
+		act(() => result.current.renameFile("util.zig"));
+		act(() => result.current.commitTreeDraft("Main.zig"));
+		expect(result.current.treeDraftInvalid).toBe(true);
+		expect(statuses.at(-1)).toBe("File main.zig already exists");
+		expect(sent).toHaveLength(0);
+		act(() => result.current.commitTreeDraft("Util.zig"));
+		expect(filesRef.current.map((each) => each.path)).toEqual(["main.zig", "Util.zig"]);
+		expect(sent.map((message) => message.type)).toEqual(["file.rename"]);
+	});
+
 	it("switches the active language without changing the default template", () => {
 		const store = new Map([["atomis.language.v1", "rust"]]);
 		vi.stubGlobal("localStorage", {

@@ -1135,8 +1135,10 @@ export function App(): React.JSX.Element {
 	const visibleSource =
 		activeFile?.source ?? session.initialSource ?? loadEntrySource() ?? "";
 	const editorLanguage = monacoLanguageFor(activePath);
+	// Per language, plus what is true of the whole workspace (a src/ bigger
+	// than the editor can hold).
 	const degradedMessages = Object.entries(session.degraded)
-		.filter(([key]) => key.startsWith(activeLanguage))
+		.filter(([key]) => key.startsWith(activeLanguage) || key === "workspace")
 		.map(([, message]) => message ?? "");
 	const sandboxAvailable = session.sandboxSupport !== "unsupported";
 	const sandboxHint = !sandboxAvailable
