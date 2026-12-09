@@ -277,7 +277,10 @@ async fn serve_runtime(
     // whatever the person had chosen, on every open, reload and reattach.
     // A demo with packages to install runs after them instead.
     let can_run = session.support.get(&session.language).is_some_and(|s| s.run);
-    let mut initial_run = pending_dependencies.is_empty() && can_run;
+    let mut first_settings = FirstSettings {
+        run: pending_dependencies.is_empty() && can_run,
+        arrived: tokio_util::sync::CancellationToken::new(),
+    };
     if pending_dependencies.is_empty() && !can_run {
         let message = if session.language == Language::Rust {
             "Rust 1.75+ is unavailable; Run is disabled. Run pnpm run doctor."
@@ -299,7 +302,7 @@ async fn serve_runtime(
         cancel: tokio_util::sync::CancellationToken::new(),
     };
     if !pending_dependencies.is_empty() {
-        install_then_run(&session, &scheduler, &outbox_tx, &deps, pending_dependencies);
+        install_then_run(&session, &scheduler, &outbox_tx, &deps, &first_settings.arrived, pending_dependencies);
     }
 
     use futures_util::StreamExt;
@@ -349,7 +352,7 @@ async fn serve_runtime(
             break false;
         }
         let mutation_version = message.mutation_version();
-        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut initial_run, message).await {
+        if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, &mut first_settings, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
                 message: error,
@@ -363,6 +366,8 @@ async fn serve_runtime(
 
     scheduler.close().await;
     deps.cancel.cancel();
+    // Likewise an install: the gate is free once its processes are gone.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), deps.gate.lock()).await;
     if let Some(workspace) = workspace.as_deref() {
         state.collab.leave(workspace, &session.id).await;
     }
@@ -412,6 +417,15 @@ async fn serve_runtime(
         drop(session_for_destroy);
         state_for_destroy.lsp_registry.close_session(&session_id).await;
     });
+}
+
+/// What a connection's first settings.update decides.
+struct FirstSettings {
+    /// Whether they start the connection's first run.
+    run: bool,
+    /// Cancelled once they are applied: a demo's run after its installs
+    /// waits for this, not for whatever the session held before.
+    arrived: tokio_util::sync::CancellationToken,
 }
 
 /// One dependency operation at a time, cancelled when its socket goes.
@@ -465,6 +479,7 @@ fn install_then_run(
     scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     deps: &DepsControl,
+    settings_arrived: &tokio_util::sync::CancellationToken,
     names: Vec<String>,
 ) {
     let Ok(guard) = Arc::clone(&deps.gate).try_lock_owned() else {
@@ -474,6 +489,7 @@ fn install_then_run(
     let scheduler = Arc::clone(scheduler);
     let outbox = outbox.clone();
     let cancel = deps.cancel.child_token();
+    let settings_arrived = settings_arrived.clone();
     tokio::spawn(async move {
         let _guard = guard;
         for name in names {
@@ -493,7 +509,12 @@ fn install_then_run(
         if cancel.is_cancelled() {
             return;
         }
-        // The client's settings arrived long before an install finished.
+        // Usually long since arrived — but an install that fails at once
+        // (no package manager) must not read a fresh session's defaults.
+        tokio::select! {
+            () = settings_arrived.cancelled() => {}
+            () = cancel.cancelled() => return,
+        }
         let auto_run = session.settings.lock().await.auto_run;
         if auto_run && session.support.get(&session.language).is_some_and(|support| support.run) {
             let version = session.current().await.version;
@@ -715,7 +736,7 @@ async fn handle_message(
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     collab: &crate::domain::collab::Collab,
     deps: &DepsControl,
-    initial_run: &mut bool,
+    first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     let mutation = match &message {
@@ -747,7 +768,7 @@ async fn handle_message(
         }
         if lock.is_some() { session.refresh_files().await?; }
     }
-    handle_message_inner(session, scheduler, outbox, deps, initial_run, message).await?;
+    handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
     if let Some((version, path, source, base)) = mutation {
         if let Some(workspace) = session.workspace_id.as_deref() {
             let revision = match source {
@@ -764,7 +785,7 @@ async fn handle_message(
 async fn handle_message_inner(
     session: &Arc<Session>, scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>, deps: &DepsControl,
-    initial_run: &mut bool,
+    first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
     match message {
@@ -895,7 +916,8 @@ async fn handle_message_inner(
                 };
                 switched
             };
-            if std::mem::take(initial_run) {
+            first_settings.arrived.cancel();
+            if std::mem::take(&mut first_settings.run) {
                 // The connection's first settings start its first run, with
                 // them — or, with Auto Run off, no run at all.
                 let version = session.current().await.version;
@@ -1119,6 +1141,73 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!(runs.lock().unwrap().len(), 1, "Auto Run off runs nothing on reattach");
+    }
+
+    /// The replaced connection's run must have ended before the new one is
+    /// served: a server slow to take its SIGTERM still holds the port.
+    #[tokio::test]
+    async fn the_replaced_connections_run_ends_before_the_new_one_is_served() {
+        let (state, session) = registered_session().await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let seen = Arc::clone(&log);
+        let runner: Runner = Arc::new(move |_, _, _, _, cancel: tokio_util::sync::CancellationToken, _| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push("run started");
+                cancel.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                seen.lock().unwrap().push("run ended");
+                None
+            }) as RunnerFuture
+        });
+        let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+        let mut old = connect(&url).await;
+        old.send(settings(true, 2_000)).await.unwrap();
+        until("the run starts", || log.lock().unwrap().len() == 1).await;
+
+        let mut new = connect(&url).await;
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new socket must be served, got {other:?}"),
+            }
+        }
+        log.lock().unwrap().push("new served");
+        assert_eq!(*log.lock().unwrap(), ["run started", "run ended", "new served"]);
+        drop(old);
+    }
+
+    /// A demo's run after its installs obeys the client's settings even
+    /// when the install fails at once — here C, which has no package
+    /// manager — before those settings have arrived.
+    #[tokio::test]
+    async fn the_run_after_a_demos_installs_waits_for_the_clients_settings() {
+        for auto_run in [false, true] {
+            let state = Arc::new(AppState::new(None));
+            let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+            let session = crate::domain::scheduler::tests::test_session_for(Language::C, SessionSettings::default(), root);
+            *session.pending_dependencies.lock().unwrap() = vec!["left-pad".to_string()];
+            state.sessions.register(Arc::clone(&session)).await;
+            let (runner, runs) = recording_runner();
+            let url = serve(state, Arc::clone(&session), Heartbeat::default(), runner).await;
+
+            let mut client = connect(&url).await;
+            loop {
+                match next_frame(&mut client).await {
+                    Some(Frame::Text(text)) if text.contains("no package manager") => break,
+                    Some(Frame::Text(_)) => continue,
+                    other => panic!("expected the failed install, got {other:?}"),
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(runs.lock().unwrap().is_empty(), "nothing runs before the settings");
+            client.send(settings(auto_run, 10_000)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let expected: &[u64] = if auto_run { &[10_000] } else { &[] };
+            assert_eq!(*runs.lock().unwrap(), expected, "auto_run {auto_run}");
+        }
     }
 
     /// A peer that stops answering pings is gone, whatever TCP thinks; one

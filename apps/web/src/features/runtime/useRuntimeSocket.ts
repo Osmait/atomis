@@ -175,6 +175,12 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	/** Closed for idleness; reopens at the first sign of someone. */
 	const [paused, setPaused] = useState(false);
 	const pausedRef = useRef(false);
+	/** A newer connection took this session over: nothing reconnects —
+	 * not a retry, not an idle wake, not an effect re-run — until the
+	 * session changes. Reconnecting would take it back, and the two would
+	 * trade it forever. */
+	const [replaced, setReplaced] = useState(false);
+	const replacedRef = useRef(false);
 	/** Between an idle tab waking and its socket opening. */
 	const wakingRef = useRef(false);
 	/** What an idle tab is asked for while it wakes — the latest Input,
@@ -299,7 +305,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	);
 
 	useEffect(() => {
-		if (!session || paused) return;
+		if (!session || paused || replaced) return;
 		const socket = new WebSocket(websocketUrl("/ws/runtime", session));
 		let disposed = false;
 		runtimeRef.current = socket;
@@ -474,6 +480,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// A newer connection to this session took it over. Reconnecting
 			// would take it back, and the two would trade it forever.
 			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
+				replacedRef.current = true;
+				setReplaced(true);
 				setStatus("Runtime taken over by another connection to this session — reload to reconnect");
 				return;
 			}
@@ -532,6 +540,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		reconnect,
 		onSessionExpired,
 		paused,
+		replaced,
 		revisionRef,
 		sendRuntime,
 		session,
@@ -550,7 +559,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		let hiddenSince = document.visibilityState === "hidden" ? Date.now() : undefined;
 		let lastInput = Date.now();
 		const resume = (): void => {
-			if (!pausedRef.current) return;
+			if (!pausedRef.current || replacedRef.current) return;
 			pausedRef.current = false;
 			wakingRef.current = true;
 			// Counted as a reattach: the open handler pushes what is on screen.
@@ -588,7 +597,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			present();
 		};
 		const check = (): void => {
-			if (pausedRef.current) return;
+			if (pausedRef.current || replacedRef.current) return;
 			if (shouldPauseForIdle({ now: Date.now(), hiddenSince, lastInput, busy: busyRef?.current ?? false }))
 				pause();
 		};
@@ -614,6 +623,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		const inherits = carry !== undefined && carry.workspace === session?.workspace?.id;
 		replayRef.current = inherits && carry.workspace !== undefined ? carry.ops : [];
 		pausedRef.current = false;
+		replacedRef.current = false;
+		setReplaced(false);
 		if (!inherits) {
 			wakingRef.current = false;
 			afterOpenRef.current = {};

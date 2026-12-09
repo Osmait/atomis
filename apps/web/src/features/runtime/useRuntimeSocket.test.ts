@@ -332,6 +332,28 @@ describe("useRuntimeSocket", () => {
 		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("reload"));
 	});
 
+	test("a replaced socket stays down through an idle pause and the wake after it", async () => {
+		vi.useFakeTimers();
+		const { rendered, options, socket } = mount();
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(RUNTIME_REPLACED_CLOSE_CODE));
+		hide(true);
+		await act(() => vi.advanceTimersByTimeAsync(HIDDEN_PAUSE_MS + 30_000));
+		act(() => hide(false));
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		// Nor does a re-render that re-runs the connection effect.
+		act(() => rendered.rerender());
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		// A different session is a fresh start.
+		act(() => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32),
+			} as never as CreateSessionResponse;
+			rendered.rerender();
+		});
+		expect(FakeWebSocket.instances).toHaveLength(2);
+	});
+
 	test("messages sent while connecting queue and flush on open, in order", () => {
 		const { rendered, socket } = mount();
 		act(() => {
