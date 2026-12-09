@@ -562,6 +562,18 @@ pub enum RunReason {
 }
 
 impl RuntimeClientMessage {
+    /// The document version an edit or file operation was sent at.
+    pub fn mutation_version(&self) -> Option<u64> {
+        match self {
+            RuntimeClientMessage::DocumentUpdate { version, .. }
+            | RuntimeClientMessage::FileCreate { version, .. }
+            | RuntimeClientMessage::FileRename { version, .. }
+            | RuntimeClientMessage::FileDelete { version, .. }
+            | RuntimeClientMessage::WorkspaceReset { version, .. } => Some(*version),
+            _ => None,
+        }
+    }
+
     pub fn session_id(&self) -> &str {
         match self {
             RuntimeClientMessage::DocumentUpdate { session_id, .. }
@@ -754,6 +766,15 @@ pub enum ServerEvent {
         source: String,
         #[cfg_attr(test, ts(type = "number"))]
         revision: u64,
+    },
+    /// The edit or file operation sent at `document_version` was not applied
+    /// (a conflict, or an error reported beside this). The client stops
+    /// holding it as unsaved work: it will never be acknowledged, and
+    /// keeping it made every later recovery treat the session as dirty.
+    #[serde(rename = "document.refused", rename_all = "camelCase")]
+    DocumentRefused {
+        #[cfg_attr(test, ts(type = "number"))]
+        document_version: u64,
     },
     /// A write was refused because the workspace moved on underneath it.
     #[serde(rename = "document.conflict", rename_all = "camelCase")]

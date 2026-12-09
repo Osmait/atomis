@@ -407,6 +407,7 @@ export type RuntimeClientMessage = z.infer<typeof runtimeClientMessageSchema>;
 
 export type RuntimeServerEvent =
 	| { type: "document.saved"; documentVersion: number }
+	| { type: "document.refused"; documentVersion: number }
 	| { type: "project.changed"; files: ProjectFile[]; revision: number }
 	| {
 			type: "deps.catalog";

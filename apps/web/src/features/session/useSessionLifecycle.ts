@@ -94,6 +94,27 @@ export function recoveryDependencies(language: Language, dependencies: Dependenc
  * the models and the file list. That is why it takes so many collaborators
  * — the orchestration is the thing being named here, not hidden.
  */
+/** The reopened workspace as the server has it, except the files the old
+ * session never confirmed: those stay as they are on screen (or stay gone,
+ * for a delete or the old name of a rename) until the replay reaches the
+ * server. */
+export function withLocalFiles(
+	created: CreateSessionResponse,
+	local: readonly ProjectFile[],
+	dirty: readonly string[],
+): CreateSessionResponse {
+	const touched = new Set(dirty);
+	const entry = WEB_LANGUAGE_PACKS[created.language].entryFile;
+	const root = created.documentUri.endsWith(entry) ? created.documentUri.slice(0, -entry.length) : undefined;
+	const served = new Map((created.files ?? []).map(file => [file.path, file]));
+	const kept = local.flatMap(({ path, source }) => {
+		if (!touched.has(path)) return [];
+		const uri = served.get(path)?.uri ?? (root === undefined ? undefined : root + path);
+		return uri === undefined ? [] : [{ path, source, uri }];
+	});
+	return { ...created, files: [...(created.files ?? []).filter(file => !touched.has(file.path)), ...kept] };
+}
+
 export function useSessionLifecycle(options: SessionLifecycleOptions) {
 	const {
 		sessionRef,
@@ -208,9 +229,13 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 	);
 
 	/** Recover only after the API confirms expiry; failed attempts leave the
-	 * complete local mirror intact. A dirty persistent session gets a copy,
-	 * never an unconditional overwrite of another device's work. */
-	const recoverSession = useCallback((unsaved: boolean): Promise<void> => {
+	 * complete local mirror intact. A persistent session reopens its own
+	 * workspace: the files in `dirty` (local work the server never
+	 * confirmed) keep what is on screen, and the socket replays the edits
+	 * behind them against the revisions they were made on — another
+	 * device's newer work surfaces as a conflict, never as a silent
+	 * overwrite, and an idle return no longer forks the workspace. */
+	const recoverSession = useCallback((dirty: readonly string[]): Promise<void> => {
 		if (recoveryRef.current) return recoveryRef.current;
 		const previous = sessionRef.current;
 		if (!previous) return Promise.resolve();
@@ -220,15 +245,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 			setStatus("Restoring session…");
 			const files = filesRef.current.map(({ path, source }) => ({ path, source }));
 			try {
-				let workspace = previous.workspace?.id;
-				if (workspace && unsaved) {
-					const response = await apiFetch("/api/workspaces", {
-						method: "POST", headers: { "content-type": "application/json" },
-						body: JSON.stringify({ name: `${previous.workspace?.name ?? "Workspace"} (recovered)`, language: previous.language, files }),
-					});
-					if (!response.ok) throw new Error(`Could not preserve recovery workspace (${response.status})`);
-					workspace = ((await response.json()) as { workspace: { id: string } }).workspace.id;
-				}
+				const workspace = previous.workspace?.id;
 				// A workspace keeps its own Input and manifest; a scratch
 				// session's go with it, so they travel in the request.
 				const scratch = workspace ? undefined : scratchStateRef?.current;
@@ -246,7 +263,8 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 					}),
 				});
 				if (!response.ok) throw new Error(`Session recovery failed (${response.status})`);
-				const created = (await response.json()) as CreateSessionResponse;
+				let created = (await response.json()) as CreateSessionResponse;
+				if (workspace && dirty.length > 0) created = withLocalFiles(created, filesRef.current, dirty);
 				// A user switching workspace during the request owns the newer session.
 				if (sessionRef.current !== previous || operation !== operationRef.current) return;
 				for (const client of Object.values(lspClientsRef.current)) client?.dispose();
@@ -257,7 +275,7 @@ export function useSessionLifecycle(options: SessionLifecycleOptions) {
 				setPeek(null);
 				saveActiveWorkspace(created.workspace?.id);
 				adoptSession(created);
-				setStatus(previous.workspace && unsaved ? "Local edits preserved in a recovery workspace" : "Session restored");
+				setStatus(previous.workspace && dirty.length > 0 ? "Session restored — unsaved edits sent again" : "Session restored");
 			} finally { if (operation === operationRef.current) setSwitching(false); }
 		};
 		recoveryRef.current = attempt().finally(() => { recoveryRef.current = undefined; });

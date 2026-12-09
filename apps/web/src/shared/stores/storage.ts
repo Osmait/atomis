@@ -268,6 +268,30 @@ export function applyRemotePreferences(
 	for (const listener of listeners) listener(changed);
 }
 
+/**
+ * Re-reads the server's copy: changes made elsewhere while this tab was
+ * asleep or disconnected never arrived as events, and each synced key is a
+ * whole object, so the next local change would write the stale rest back
+ * to every device. A key with a local change not yet sent keeps it.
+ */
+export async function refreshPreferences(): Promise<void> {
+	if (remote === null) return;
+	try {
+		const response = await apiFetch(ENDPOINT);
+		if (!response.ok) return;
+		const body = (await response.json()) as { preferences?: Record<string, string> };
+		const served = body.preferences ?? {};
+		const incoming: Record<string, string> = {};
+		for (const key of SYNCED_KEYS) {
+			const value = served[key];
+			if (value !== undefined && !pending.has(key)) incoming[key] = value;
+		}
+		applyRemotePreferences(incoming);
+	} catch {
+		// Offline again: the next reopen tries again.
+	}
+}
+
 /** Test seam: forget the server's copy, queued writes and subscribers. */
 export function resetPreferencesForTest(): void {
 	remote = null;

@@ -64,15 +64,17 @@ interface MountExtras {
 	onIdlePause?: (languages: Language[]) => void;
 	lspClientsRef?: { current: Record<string, { dispose: () => void }> };
 	handleRuntimeEvent?: (event: RuntimeServerEvent) => void;
+	workspace?: string;
 }
 
-function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: MountExtras = {}) {
+function mount(onSessionExpired?: (dirty: readonly string[]) => Promise<void>, extras: MountExtras = {}) {
 	vi.stubGlobal("WebSocket", FakeWebSocket as never);
 	FakeWebSocket.instances = [];
 	const session = {
 		sessionId: "s".repeat(32),
 		authToken: "t",
 		initialSource: "initial",
+		...(extras.workspace ? { workspace: { id: extras.workspace, name: "W" } } : {}),
 	} as never as CreateSessionResponse;
 	const files = [{ path: "main.zig", uri: "u", source: "edited" }];
 	const revisionRef = { current: undefined as number | undefined };
@@ -91,7 +93,7 @@ function mount(onSessionExpired?: (unsaved: boolean) => Promise<void>, extras: M
 			...(extras.onIdlePause ? { onIdlePause: extras.onIdlePause } : {}),
 	};
 	const rendered = renderHook(() => useRuntimeSocket(options));
-	return { rendered, revisionRef, socket: () => FakeWebSocket.instances.at(-1) };
+	return { rendered, options, revisionRef, socket: () => FakeWebSocket.instances.at(-1) };
 }
 
 const parsed = (socket: FakeWebSocket | undefined) =>
@@ -131,7 +133,47 @@ describe("useRuntimeSocket", () => {
 		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "keep me"}));
 		act(() => socket()?.disconnects());
 		await act(() => vi.advanceTimersByTimeAsync(1000));
-		expect(recover).toHaveBeenCalledWith(true);
+		// The open handler's push of the entry (version 2) was never saved either.
+		expect(recover).toHaveBeenCalledWith(["main.zig", "helper.zig"]);
+	});
+
+	test("a refused edit is not unsaved work", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		const recover = vi.fn().mockResolvedValue(undefined);
+		const { rendered, socket } = mount(recover);
+		act(() => socket()?.opens());
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "stale"}));
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		act(() => socket()?.receives({type: "document.refused", documentVersion: 9}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith([]);
+	});
+
+	test("a workspace session that expired replays its unsaved edits into the one that reopens it", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 404}));
+		const reopening = { run: (): void => {} };
+		const recover = vi.fn(() => { reopening.run(); return Promise.resolve(); });
+		const { rendered, options, socket } = mount(recover, { workspace: "w1" });
+		reopening.run = () => {
+			(options as { session: CreateSessionResponse }).session = {
+				...options.session, sessionId: "n".repeat(32), workspace: { id: "w1", name: "W" },
+			} as never as CreateSessionResponse;
+			options.versionRef.current = 1;
+			rendered.rerender();
+		};
+		act(() => socket()?.opens());
+		act(() => rendered.result.current.sendRuntime({type: "document.update", version: 9, path: "helper.zig", source: "keep me", baseRevision: 4}));
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		expect(recover).toHaveBeenCalledWith(["helper.zig"]);
+		act(() => socket()?.opens());
+		const replayed = parsed(socket()).filter(m => m.type === "document.update");
+		expect(replayed).toEqual([expect.objectContaining({
+			sessionId: "n".repeat(32), version: 2, path: "helper.zig", source: "keep me", baseRevision: 4,
+		})]);
 	});
 
 	test("acknowledged edits do not require a recovery copy", async () => {
@@ -143,7 +185,22 @@ describe("useRuntimeSocket", () => {
 		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
 		act(() => socket()?.disconnects());
 		await act(() => vi.advanceTimersByTimeAsync(1000));
-		expect(recover).toHaveBeenCalledWith(false);
+		expect(recover).toHaveBeenCalledWith([]);
+	});
+
+	test("every open asks for the dependency catalog, and installs wait out a reconnect", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 200}));
+		const { rendered, socket } = mount(vi.fn().mockResolvedValue(undefined));
+		act(() => socket()?.opens());
+		expect(parsed(socket()).map(m => m.type)).toContain("deps.list");
+		act(() => socket()?.disconnects());
+		act(() => rendered.result.current.sendRuntime({type: "deps.add", name: "requests"}));
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		act(() => socket()?.opens());
+		const types = parsed(socket()).map(m => m.type);
+		expect(types).toContain("deps.list");
+		expect(types).toContain("deps.add");
 	});
 
 	test("a network failure retries instead of treating the session as expired", async () => {

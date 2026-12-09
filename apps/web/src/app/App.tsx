@@ -182,10 +182,11 @@ export function App(): React.JSX.Element {
 	// validates a stored value is the same code either way. Only the keys
 	// that actually moved are reported, so this never re-renders on our own
 	// change — which matters because `settings` gates the auto-run effect.
+	const applyRemoteSettingsRef = useRef<(remote: Settings) => void>(() => {});
 	useEffect(
 		() =>
 			subscribeToPreferences((changed) => {
-				if (changed.has(SETTINGS_KEY)) setSettings(loadSettings());
+				if (changed.has(SETTINGS_KEY)) applyRemoteSettingsRef.current(loadSettings());
 				if (changed.has(VALUE_FMT_KEY)) setValueFmt(loadValueFmt());
 				if (changed.has(DEFAULT_TEMPLATE_KEY))
 					setDefaultTemplate(loadDefaultTemplate());
@@ -299,7 +300,7 @@ export function App(): React.JSX.Element {
 		[runtime.diagnostics],
 	);
 
-	const recoverSessionRef = useRef<(unsaved: boolean) => Promise<void>>(async () => {});
+	const recoverSessionRef = useRef<(dirty: readonly string[]) => Promise<void>>(async () => {});
 	// Read by the idle watch at its own pace, so a ref rather than a dep.
 	// Installing counts: closing the socket cancels the install, and a
 	// session's seeded installs would not resume after it.
@@ -319,7 +320,7 @@ export function App(): React.JSX.Element {
 		revisionRef,
 		lspClientsRef,
 		setStatus,
-		onSessionExpired: useCallback((unsaved: boolean) => recoverSessionRef.current(unsaved), []),
+		onSessionExpired: useCallback((dirty: readonly string[]) => recoverSessionRef.current(dirty), []),
 		busyRef: runBusyRef,
 		// The language servers an idle tab let go of come back with the
 		// next edit, the same way as those the server stopped for idleness.
@@ -706,6 +707,17 @@ export function App(): React.JSX.Element {
 	runRef.current = run;
 	const sendSettingsRef = useRef(sendSettings);
 	sendSettingsRef.current = sendSettings;
+	// Settings another device saved. The ref and the session follow them
+	// (the server enforces sandbox, network and timeout, and everything
+	// that later saves starts from the ref), nothing is saved back, and the
+	// probes picked in this tab stay picked.
+	applyRemoteSettingsRef.current = (remote: Settings): void => {
+		const next = { ...remote, manualProbeIds: settingsRef.current.manualProbeIds };
+		settingsRef.current = next;
+		setSettings(next);
+		if (session)
+			sendRuntime({ type: "settings.update", sessionId: session.sessionId, ...next, serve: serveRef.current });
+	};
 
 	// Probe/test state holds the LAST run's language only: entering a file of
 	// a different language would show nothing until an edit re-ran it. Kick
@@ -1008,16 +1020,6 @@ export function App(): React.JSX.Element {
 	}, [refreshWorkspaces]);
 
 
-	// The manifest belongs to the session's language, so the catalog is
-	// refreshed whenever either changes.
-	useEffect(() => {
-		if (!session) return;
-		const timer = setTimeout(
-			() => sendRuntime({ type: "deps.list", sessionId: session.sessionId }),
-			200,
-		);
-		return () => clearTimeout(timer);
-	}, [sendRuntime, session]);
 
 
 

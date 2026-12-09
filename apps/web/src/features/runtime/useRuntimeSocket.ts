@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { refreshPreferences } from "../../shared/stores/storage.js";
 import {
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
@@ -90,7 +91,9 @@ interface RuntimeSocketOptions {
 	revisionRef: React.RefObject<number | undefined>;
 	lspClientsRef: React.RefObject<Partial<Record<Language, LspClient>>>;
 	setStatus: (status: string) => void;
-	onSessionExpired?: (unsaved: boolean) => Promise<void>;
+	/** Called with the paths of local work the expired session never
+	 * confirmed; that work is replayed once the replacement opens. */
+	onSessionExpired?: (dirty: readonly string[]) => Promise<void>;
 	/** True while a run is in flight: an idle tab does not let go then. */
 	busyRef?: React.RefObject<boolean>;
 	/** Told which language clients the idle pause closed, so the next edit
@@ -141,6 +144,12 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	 * installs and removals, then the run or cancel of the click that woke
 	 * it — sent once open. */
 	const afterOpenRef = useRef<{ input?: QueuedMessage; deps?: QueuedMessage[]; run?: QueuedMessage }>({});
+	/** Across an expired session's recovery: the workspace it had and the
+	 * edits and file operations it never confirmed, oldest first. */
+	const carryRef = useRef<{ workspace: string | undefined; ops: QueuedMessage[] } | undefined>(undefined);
+	/** Those operations, once the replacement is the same workspace: sent
+	 * when its socket opens. */
+	const replayRef = useRef<QueuedMessage[]>([]);
 
 	// A new session starts from nothing: pending traffic and backoff state
 	// belong to the one being left behind.
@@ -179,17 +188,18 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				socket.send(JSON.stringify(typed));
 				return;
 			}
+			// The panel already cleared the name it was typed into: an
+			// install or removal waits for any reopen, not only a wake-up.
+			if (typed.type === "deps.add" || typed.type === "deps.remove") {
+				(afterOpenRef.current.deps ??= []).push(typed);
+				return;
+			}
 			// Only while an idle tab wakes, which is seconds: a run asked for
 			// during a real outage is a moment that has passed.
 			if (pausedRef.current || wakingRef.current) {
 				// Input is state, not a moment: the run after it must read it.
 				if (typed.type === "input.update") {
 					afterOpenRef.current.input = typed;
-					return;
-				}
-				// The panel already cleared the name it was typed into.
-				if (typed.type === "deps.add" || typed.type === "deps.remove") {
-					(afterOpenRef.current.deps ??= []).push(typed);
 					return;
 				}
 				if (typed.type === "run.request" || typed.type === "run.cancel") {
@@ -240,11 +250,26 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				...settingsRef.current,
 				serve: serveRef?.current ?? false,
 			});
+			// The server sends the dependency catalog only when asked, and
+			// a request sent before the socket opened was dropped.
+			sendRuntime({ type: "deps.list", sessionId: session.sessionId });
+			// Preferences changed elsewhere while this tab was away.
+			if (reattached) void refreshPreferences();
 			// Everything that happened while the socket was away, in order:
 			// creates before the edits that need them, versions ascending.
 			const pending = pendingRef.current;
 			pendingRef.current = [];
 			for (const queued of pending) socket.send(JSON.stringify(queued));
+			// What the expired session never confirmed, renumbered for this
+			// one; each keeps the revision it was made on, so a file another
+			// device has since changed comes back as a conflict.
+			const replay = replayRef.current;
+			replayRef.current = [];
+			for (const operation of replay) {
+				const version = Math.max(versionRef.current + 1, 2);
+				versionRef.current = version;
+				sendRuntime({ ...operation, sessionId: session.sessionId, version });
+			}
 			const afterOpen = afterOpenRef.current;
 			afterOpenRef.current = {};
 			wakingRef.current = false;
@@ -277,12 +302,15 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 						: { baseRevision: revisionRef.current }),
 				});
 			}
-			if (afterOpen.input) socket.send(JSON.stringify(afterOpen.input));
-			for (const action of afterOpen.deps ?? []) socket.send(JSON.stringify(action));
+			// Asked of the session a recovery replaced, perhaps: they go to
+			// this one.
+			const here = (queued: QueuedMessage): string => JSON.stringify({ ...queued, sessionId: session.sessionId });
+			if (afterOpen.input) socket.send(here(afterOpen.input));
+			for (const action of afterOpen.deps ?? []) socket.send(here(action));
 			// The push above may have moved the version past the one the run
 			// was asked at, and the server refuses a run of a stale version.
 			if (afterOpen.run)
-				socket.send(JSON.stringify(afterOpen.run.type === "run.request"
+				socket.send(here(afterOpen.run.type === "run.request"
 					? { ...afterOpen.run, version: versionRef.current }
 					: afterOpen.run));
 		});
@@ -297,6 +325,13 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 							accepted?.type === "document.update" && pending.type === "document.update" && pending.path === accepted.path))
 							unacknowledgedRef.current.delete(version);
 					}
+					return;
+				}
+				// Refused (a conflict, or an error reported beside this): it
+				// will never be saved, and held here it would make every
+				// later recovery treat the session as dirty.
+				if (event.type === "document.refused") {
+					unacknowledgedRef.current.delete(event.documentVersion);
 					return;
 				}
 				if (event.type === "project.changed" && unacknowledgedRef.current.size > 0) {
@@ -341,7 +376,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 							if (disposed) return;
 							if (response.status === 404 && !recoveringRef.current) {
 								recoveringRef.current = true;
-								try { await onSessionExpired(unacknowledgedRef.current.size > 0); return; }
+								const ops = [...unacknowledgedRef.current.entries()]
+									.toSorted(([a], [b]) => a - b)
+									.map(([, operation]) => operation);
+								const dirty = [...new Set(ops.flatMap(operation =>
+									[operation.path, operation.newPath].filter((path): path is string => path !== undefined)))];
+								carryRef.current = { workspace: session.workspace?.id, ops };
+								try { await onSessionExpired(dirty); return; }
+								catch (error) { carryRef.current = undefined; throw error; }
 								finally { recoveringRef.current = false; }
 							}
 						} catch (error) {
@@ -441,11 +483,20 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		};
 	}, [busyRef, lspClientsRef, onIdlePause, session, setStatus]);
 
-	// A different session starts awake.
+	// A different session starts awake. One that replaces an expired
+	// session of the same workspace (or scratch for scratch) inherits what
+	// the old one left unconfirmed, and the requests of the click that woke
+	// the tab: the session ending under a sleeping tab is the usual case.
 	useEffect(() => {
+		const carry = carryRef.current;
+		carryRef.current = undefined;
+		const inherits = carry !== undefined && carry.workspace === session?.workspace?.id;
+		replayRef.current = inherits && carry.workspace !== undefined ? carry.ops : [];
 		pausedRef.current = false;
-		wakingRef.current = false;
-		afterOpenRef.current = {};
+		if (!inherits) {
+			wakingRef.current = false;
+			afterOpenRef.current = {};
+		}
 		setPaused(false);
 	}, [session]);
 
