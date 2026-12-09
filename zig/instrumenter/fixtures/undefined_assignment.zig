@@ -6,6 +6,7 @@ pub fn main() !void {
     var name: []const u8 = "ana";
     std.debug.print("{s}\n", .{name});
     name = undefined;
+    name = (undefined);
     const gpa = std.heap.page_allocator;
     var keys: [][]const u8 = undefined;
     keys = try gpa.alloc([]const u8, 4);

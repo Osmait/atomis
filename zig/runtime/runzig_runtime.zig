@@ -141,6 +141,14 @@ fn comptimeOnly(comptime T: type) bool {
     };
 }
 
+/// The runtime integer a comptime integer is shown as, or null when no
+/// 128-bit integer holds it (`1 << 200`): such a value is simply not shown.
+fn IntCarrier(comptime value: comptime_int) ?type {
+    if (std.math.minInt(i128) <= value and value <= std.math.maxInt(i128)) return i128;
+    if (0 <= value and value <= std.math.maxInt(u128)) return u128;
+    return null;
+}
+
 // The `pub inline` entry points below stay inline only for what needs the
 // call site: `@inComptime()` and materialising comptime numbers. The
 // formatting lives in ordinary functions, so their buffers (~70 KB) take
@@ -149,10 +157,13 @@ fn comptimeOnly(comptime T: type) bool {
 pub inline fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
-        .comptime_int => {
-            const materialized: i128 = value;
+        // `const limit = 1 << 200;` named by a loop condition is valid
+        // Zig, and forcing it into `i128` was a compile error: past what a
+        // 128-bit integer holds the marker carries no value.
+        .comptime_int => if (comptime IntCarrier(value)) |Carrier| {
+            const materialized: Carrier = value;
             emitLogSourceLoop(meta, &materialized);
-        },
+        } else logSource(.{ .file_id = meta.file_id, .line = meta.line, .column = meta.column }),
         .comptime_float => {
             const materialized: f128 = value;
             emitLogSourceLoop(meta, &materialized);
@@ -194,8 +205,8 @@ fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void {
 pub inline fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
-        .comptime_int => {
-            const materialized: i128 = value;
+        .comptime_int => if (comptime IntCarrier(value)) |Carrier| {
+            const materialized: Carrier = value;
             emit(probe_id, &materialized, meta);
         },
         .comptime_float => {
@@ -391,4 +402,16 @@ test "probes of comptime-only values compile and observe nothing" {
     var emit_marker = false;
     _ = &emit_marker;
     if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "std" }, std);
+}
+
+test "comptime integers past 128 bits compile and observe nothing" {
+    try std.testing.expectEqual(i128, IntCarrier(-1).?);
+    try std.testing.expectEqual(u128, IntCarrier(std.math.maxInt(u128)).?);
+    try std.testing.expect(IntCarrier(1 << 200) == null);
+    try std.testing.expect(IntCarrier(std.math.minInt(i128) - 1) == null);
+    const big = 1 << 200;
+    probe("0123456789abcdef0123456789abcdef", big, .{ .line = 1, .column = 1, .name = "big" });
+    var emit_marker = false;
+    _ = &emit_marker;
+    if (emit_marker) logSourceLoop(.{ .file_id = 0, .line = 1, .column = 1, .loop_line = 1, .loop_column = 1, .loop_name = "big" }, big);
 }

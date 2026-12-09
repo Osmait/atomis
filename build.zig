@@ -45,9 +45,19 @@ pub fn build(b: *std.Build) void {
 
     // Programs that broke only once instrumented: each is instrumented,
     // built against the real runtime in Debug as a session is, and must
-    // compile and exit cleanly.
-    inline for (.{ "undefined_assignment", "deep_recursion", "comptime_only" }) |name| {
+    // compile and exit cleanly. With auto-inspect, and without where only
+    // the log markers broke.
+    inline for (.{
+        .{ "undefined_assignment", true },
+        .{ "deep_recursion", true },
+        .{ "comptime_only", true },
+        .{ "big_comptime_loop", true },
+        .{ "big_comptime_loop", false },
+        .{ "titlecase_paths", true },
+    }) |fixture| {
+        const name, const auto_inspect = fixture;
         const instrument = b.addRunArtifact(instrumenter);
+        if (!auto_inspect) instrument.addArg("--no-auto-inspect");
         instrument.addArg("--input");
         instrument.addFileArg(b.path("zig/instrumenter/fixtures/" ++ name ++ ".zig"));
         instrument.addArg("--output");
@@ -59,7 +69,7 @@ pub fn build(b: *std.Build) void {
         const session = b.addWriteFiles();
         _ = session.addCopyFile(b.path("zig/runtime/runzig_runtime.zig"), "runzig_runtime.zig");
         const program = b.addExecutable(.{
-            .name = name,
+            .name = if (auto_inspect) name else name ++ "_no_auto_inspect",
             .root_module = b.createModule(.{
                 .root_source_file = session.addCopyFile(generated, "main.zig"),
                 .target = target,
