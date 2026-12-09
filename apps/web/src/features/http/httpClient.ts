@@ -51,7 +51,14 @@ export function normalizePath(path: string): string {
  */
 export function hasDotSegment(path: string): boolean {
 	const pathname = path.split(/[?#]/, 1)[0] ?? "";
-	return pathname.split("/").some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+	// A browser reads `\` as `/` in an http URL's path.
+	return pathname.split(/[\\/]/).some((segment) => /^(?:\.|%2e){1,2}$/i.test(segment));
+}
+
+/** Whether `url`, resolved the way the browser will, is still under `prefix`. */
+export function staysUnder(url: string, prefix: string): boolean {
+	const { pathname } = new URL(url, "http://atomis.invalid");
+	return pathname === prefix || pathname.startsWith(`${prefix}/`);
 }
 
 /** "Name: value" lines; anything else is skipped rather than guessed at. */
@@ -99,7 +106,8 @@ export async function sendHttp(
 	if (hasBody && !headers.has("content-type"))
 		headers.set("content-type", /^\s*[[{]/.test(draft.body) ? "application/json" : "text/plain");
 	const request = { ...draft, path: normalizePath(draft.path) };
-	if (hasDotSegment(request.path)) {
+	const prefix = `/api/sessions/${session.sessionId}/http`;
+	if (hasDotSegment(request.path) || !staysUnder(`${prefix}${request.path}`, prefix)) {
 		return {
 			id,
 			request,
@@ -112,7 +120,7 @@ export async function sendHttp(
 		};
 	}
 	try {
-		const response = await fetcher(`/api/sessions/${session.sessionId}/http${request.path}`, {
+		const response = await fetcher(`${prefix}${request.path}`, {
 			method: draft.method,
 			headers,
 			...(hasBody ? { body: draft.body } : {}),

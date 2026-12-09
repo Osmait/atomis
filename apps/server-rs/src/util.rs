@@ -168,6 +168,11 @@ pub fn take_access_token() -> Option<String> {
 fn take_env_secret(name: &str) -> Option<String> {
     let value = std::env::var(name).ok();
     std::env::remove_var(name);
+    clean_secret(value)
+}
+
+/// Surrounding whitespace is a copy-paste accident; an empty value is unset.
+fn clean_secret(value: Option<String>) -> Option<String> {
     value
         .map(|token| token.trim().to_string())
         .filter(|token| !token.is_empty())
@@ -553,13 +558,14 @@ mod tests {
         assert!(!token_ok(expected, None, Some("wrong")));
     }
 
+    // `take_env_secret` itself mutates the process environment, which is
+    // only sound before other threads exist — never inside the parallel
+    // test harness. Its removal is one `remove_var`; the cleaning is here.
     #[test]
-    fn a_secret_is_read_once_and_gone_from_the_environment() {
-        const NAME: &str = "ATOMIS_TEST_TAKE_SECRET_7f3a";
-        std::env::set_var(NAME, "  s3cret \n");
-        assert_eq!(take_env_secret(NAME).as_deref(), Some("s3cret"));
-        assert!(std::env::var_os(NAME).is_none(), "children would inherit it");
-        assert_eq!(take_env_secret(NAME), None);
+    fn a_secret_is_trimmed_and_an_empty_one_is_unset() {
+        assert_eq!(clean_secret(Some("  s3cret \n".into())).as_deref(), Some("s3cret"));
+        assert_eq!(clean_secret(Some(" \t".into())), None);
+        assert_eq!(clean_secret(None), None);
     }
 
     #[test]
