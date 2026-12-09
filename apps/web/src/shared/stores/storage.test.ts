@@ -392,6 +392,62 @@ describe("the echo of our own earlier save", () => {
 	});
 });
 
+describe("echo history after batching and reconnects", () => {
+	const VIM = "atomis.vim-mode.v1";
+	const SETTINGS = "atomis.settings.v1";
+
+	it("forgets values a burst replaced before they were sent", async () => {
+		let puts = 0;
+		stubFetch((_url, init) => {
+			if (init?.method === "PUT") puts += 1;
+			return json({ preferences: { [VIM]: "true" } });
+		});
+		await hydratePreferences();
+		const seen: string[] = [];
+		subscribeToPreferences((changed) => seen.push(...changed));
+		// Off, on, off inside one debounce: only the last "false" is sent.
+		writeStoredItem(VIM, "false");
+		writeStoredItem(VIM, "true");
+		writeStoredItem(VIM, "false");
+		await vi.advanceTimersByTimeAsync(400);
+		expect(puts).toBe(1);
+		applyRemotePreferences({ [VIM]: "false" });
+		expect(seen).toEqual([]);
+		// Another device turns it on: a real change, not an echo of ours.
+		applyRemotePreferences({ [VIM]: "true" });
+		expect(readStoredItem(VIM)).toBe("true");
+		expect(seen).toEqual([VIM]);
+	});
+
+	it("takes the server's snapshot on reconnect over echoes that never came", async () => {
+		const confined = '{"sandbox":true,"network":false}';
+		const open = '{"sandbox":false,"network":true}';
+		let served: Record<string, string> = { [SETTINGS]: confined };
+		stubFetch((_url, init) => (init?.method === "PUT" ? json({}) : json({ preferences: served })));
+		await hydratePreferences();
+		// Two saves whose echoes went to a socket that then dropped.
+		writeStoredItem(SETTINGS, open);
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(SETTINGS, confined);
+		await vi.advanceTimersByTimeAsync(400);
+		writeStoredItem(SETTINGS, open);
+		await vi.advanceTimersByTimeAsync(400);
+		// Meanwhile another device confined runs again.
+		served = { [SETTINGS]: confined };
+		const seen: string[] = [];
+		subscribeToPreferences((changed) => seen.push(...changed));
+
+		await refreshPreferences();
+
+		expect(readStoredItem(SETTINGS)).toBe(confined);
+		expect(seen).toEqual([SETTINGS]);
+		// And the stale history is gone: a later broadcast of a value we once
+		// sent is another device's change, not an echo of ours.
+		applyRemotePreferences({ [SETTINGS]: open });
+		expect(readStoredItem(SETTINGS)).toBe(open);
+	});
+});
+
 describe("a retry racing a newer value from another device", () => {
 	it("drops the stale retry once the other device's value is acked", async () => {
 		let failPuts = true;

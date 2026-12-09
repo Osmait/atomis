@@ -74,7 +74,9 @@ for (const event of ["push", "pull_request"]) {
 			"zig/runtime.zig", "rust/runtime/lib.rs", "rust/session-template/Cargo.toml", "go/runtime/runtime.go",
 			"python/instrumenter/instrument.py", "ts/instrumenter/instrument.mjs", "cfamily/runtime/atomis_runtime.hpp",
 			"package.json", "pnpm-lock.yaml", "build.zig", "build.zig.zon", "scripts/rust-build.mjs",
-			"rust/instrumenter/vendor/syn/README.md", "rust/instrumenter/.cargo/config.toml", "new-language/runtime/source.ext",
+			"rust/instrumenter/vendor/syn/README.md", "rust/instrumenter/.cargo/config.toml",
+			// Imported into the web bundle by features/demos/catalog.ts.
+			"demos/repl/main.zig", "new-language/runtime/source.ext",
 		]) {
 			assert.equal(dockerRuns(path), true, path);
 		}
@@ -83,7 +85,7 @@ for (const event of ["push", "pull_request"]) {
 	test(`${event}: Docker skips what the image never sees`, () => {
 		for (const path of [
 			"README.md", "SECURITY.md", "LICENSE", "docs/protocols.md", "tests/e2e/atomis.spec.ts",
-			"bench/baseline.json", "demos/README.md", "apps/desktop/src-tauri/src/lib.rs", ".github/workflows/ci.yml",
+			"bench/baseline.json", "apps/desktop/src-tauri/src/lib.rs", ".github/workflows/ci.yml",
 		]) {
 			assert.equal(dockerRuns(path), false, path);
 		}

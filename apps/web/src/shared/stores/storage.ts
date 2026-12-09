@@ -56,38 +56,53 @@ let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let consecutiveFailures = 0;
 
 /**
- * Per key, the values this tab wrote whose echo has not come back yet,
- * oldest first. The server fans every saved change out to every socket,
- * the writer's own included, and echoes arrive in the order the saves
- * did. An echo of one of ours that a newer write of ours has already
- * replaced is stale: applying it as if another device had sent it put the
- * older value back — two settings flipped a moment apart, and the echo of
- * the first save turned the second one back off.
+ * Per key, the values this tab sent whose echo has not come back yet,
+ * oldest first — one entry per PUT that carried the key, never a value a
+ * later write replaced before the debounce sent it, nor one `flush`
+ * discarded. The server fans every saved change out to every socket, the
+ * writer's own included, and a socket gets them in the order the saves
+ * landed. An echo of ours with a newer write of ours behind it — sent and
+ * still to echo, or queued — is stale: applying it as another device's
+ * change put the older value back (two settings flipped a moment apart,
+ * and the first save's echo turned the second one back off).
  */
-const ownWrites = new Map<string, string[]>();
+const awaitingEcho = new Map<string, string[]>();
 /** Bounds the history of a key whose echoes never arrive (no socket). */
-const MAX_OWN_WRITES = 32;
+const MAX_AWAITING = 32;
 
-function rememberOwnWrite(key: string, value: string): void {
-	const values = ownWrites.get(key) ?? [];
-	values.push(value);
-	if (values.length > MAX_OWN_WRITES) values.shift();
-	ownWrites.set(key, values);
+function sent(values: ReadonlyMap<string, string>): void {
+	for (const [key, value] of values) {
+		const awaiting = awaitingEcho.get(key) ?? [];
+		awaiting.push(value);
+		if (awaiting.length > MAX_AWAITING) awaiting.shift();
+		awaitingEcho.set(key, awaiting);
+	}
+}
+
+/** A PUT that failed saved nothing, so nothing will echo it. */
+function unsent(values: ReadonlyMap<string, string>): void {
+	for (const [key, value] of values) {
+		const awaiting = awaitingEcho.get(key);
+		const index = awaiting?.lastIndexOf(value) ?? -1;
+		if (awaiting === undefined || index < 0) continue;
+		awaiting.splice(index, 1);
+		if (awaiting.length === 0) awaitingEcho.delete(key);
+	}
 }
 
 /**
- * Whether `value` is the echo of a write of ours that a later write of ours
- * replaced. Consumes the history up to it either way: echoes come in order,
- * so nothing older will come back.
+ * Whether a broadcast `value` is the echo of a send of ours that a newer
+ * write of ours already replaced. Consumes the history up to it either
+ * way: echoes come in order, so nothing older will come back.
  */
 function isStaleOwnEcho(key: string, value: string): boolean {
-	const values = ownWrites.get(key);
-	const index = values?.indexOf(value) ?? -1;
-	if (values === undefined || index < 0) return false;
-	values.splice(0, index + 1);
-	if (values.length > 0) return true;
-	ownWrites.delete(key);
-	return false;
+	const awaiting = awaitingEcho.get(key);
+	const index = awaiting?.indexOf(value) ?? -1;
+	if (awaiting === undefined || index < 0) return false;
+	awaiting.splice(0, index + 1);
+	if (awaiting.length === 0) awaitingEcho.delete(key);
+	const queued = pending.get(key);
+	return awaiting.length > 0 || (queued !== undefined && queued !== value);
 }
 
 function scheduleFlush(delay: number): void {
@@ -129,7 +144,6 @@ export function writeStoredItem(key: string, value: string): void {
 	if (remote === null || !SYNCED_KEYS.has(key)) return;
 	remote.set(key, value);
 	pending.set(key, value);
-	rememberOwnWrite(key, value);
 	touch(key);
 	scheduleFlush(FLUSH_DELAY_MS);
 }
@@ -145,6 +159,7 @@ async function flush(): Promise<void> {
 	const sending = pending;
 	pending = new Map();
 	for (const key of sending.keys()) sendingKeys.add(key);
+	sent(sending);
 	try {
 		const response = await apiFetch(ENDPOINT, {
 			method: "PUT",
@@ -154,6 +169,7 @@ async function flush(): Promise<void> {
 		if (!response.ok) throw new Error(String(response.status));
 		consecutiveFailures = 0;
 	} catch {
+		unsent(sending);
 		// Put back only what nothing newer has replaced — locally by a later
 		// write, or remotely by another device's value.
 		for (const [key, value] of sending)
@@ -197,6 +213,7 @@ export function flushPreferencesNow(): void {
 	const sending = new Map(pending);
 	if (flushTimer !== undefined) clearTimeout(flushTimer);
 	flushTimer = undefined;
+	sent(sending);
 	try {
 		Promise.resolve(
 			apiFetch(ENDPOINT, {
@@ -209,6 +226,7 @@ export function flushPreferencesNow(): void {
 		).then(
 			(response) => {
 				if (!response.ok) {
+					unsent(sending);
 					retryFlushLater();
 					return;
 				}
@@ -222,7 +240,10 @@ export function flushPreferencesNow(): void {
 			// shown again): everything is still queued, so retry on our own.
 			// Handling the rejection here is also what keeps a genuinely
 			// dying page from logging an unhandled rejection on the way out.
-			retryFlushLater,
+			() => {
+				unsent(sending);
+				retryFlushLater();
+			},
 		);
 	} catch {
 		// Leaving anyway; the value stays in localStorage for this device.
@@ -294,17 +315,29 @@ export function subscribeToPreferences(listener: PreferencesListener): () => voi
  * sending it back would bounce between devices forever. Keys whose value we
  * already hold are dropped, which is also what silently absorbs the echo of
  * our own write — so a device never re-renders because of its own change.
- * The echo of an own write that a newer one already replaced is dropped too
- * (see `ownWrites`), rather than taken for another device's change.
+ * The echo of an own send that a newer write already replaced is dropped
+ * too (see `awaitingEcho`), rather than taken for another device's change.
  */
 export function applyRemotePreferences(
 	incoming: Readonly<Record<string, string | null>>,
+): void {
+	applyServerValues(incoming, true);
+}
+
+/**
+ * `echoes`: the values are broadcasts, some possibly our own coming back.
+ * A snapshot read from the server is not: it is the server's word, and
+ * only `refreshPreferences`' own in-flight check may hold a key back.
+ */
+function applyServerValues(
+	incoming: Readonly<Record<string, string | null>>,
+	echoes: boolean,
 ): void {
 	if (remote === null) return;
 	const changed = new Set<string>();
 	for (const [key, value] of Object.entries(incoming)) {
 		if (!SYNCED_KEYS.has(key)) continue;
-		if (value !== null && isStaleOwnEcho(key, value)) continue;
+		if (echoes && value !== null && isStaleOwnEcho(key, value)) continue;
 		if ((remote.get(key) ?? null) === value) continue;
 		if (value === null) {
 			remote.delete(key);
@@ -327,9 +360,19 @@ export function applyRemotePreferences(
  * to every device. A key that changed here, or had a write queued or on
  * its way, at any point during the request keeps what it has: the answer
  * may predate it.
+ *
+ * Runs when the socket comes back, and echoes sent to the socket that went
+ * away never arrive: their history goes, so it cannot outlive the sends.
+ * A key whose PUT is still on its way keeps its newest send, which may yet
+ * echo on the new socket.
  */
 export async function refreshPreferences(): Promise<void> {
 	if (remote === null) return;
+	for (const [key, awaiting] of awaitingEcho) {
+		const newest = awaiting.at(-1);
+		if (sendingKeys.has(key) && newest !== undefined) awaitingEcho.set(key, [newest]);
+		else awaitingEcho.delete(key);
+	}
 	const busy = new Set([...pending.keys(), ...sendingKeys]);
 	const before = new Map(keyChanges);
 	try {
@@ -344,7 +387,7 @@ export async function refreshPreferences(): Promise<void> {
 				|| keyChanges.get(key) !== before.get(key);
 			if (value !== undefined && !raced) incoming[key] = value;
 		}
-		applyRemotePreferences(incoming);
+		applyServerValues(incoming, false);
 	} catch {
 		// Offline again: the next reopen tries again.
 	}
@@ -360,5 +403,5 @@ export function resetPreferencesForTest(): void {
 	listeners.clear();
 	sendingKeys.clear();
 	keyChanges.clear();
-	ownWrites.clear();
+	awaitingEcho.clear();
 }

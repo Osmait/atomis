@@ -12,14 +12,14 @@ on:
       # `COPY . .` puts the whole repository into the build, and the image
       # is what Railway deploys from main: server, web app, runtimes,
       # instrumenters, templates, deploy/ and railway.json all reach it.
-      # Everything runs it except what the image never sees.
+      # Everything runs it except what the image never sees. demos/ is
+      # not excluded: the web bundle imports the demo programs.
       - "**"
       - "!*.md"
       - "!LICENSE"
       - "!docs/**"
       - "!tests/**"
       - "!bench/**"
-      - "!demos/**"
       - "!apps/desktop/src-tauri/**"
       - "!.github/**"
       - .github/workflows/docker.yml
@@ -36,7 +36,6 @@ on:
       - "!docs/**"
       - "!tests/**"
       - "!bench/**"
-      - "!demos/**"
       - "!apps/desktop/src-tauri/**"
       - "!.github/**"
       - .github/workflows/docker.yml
