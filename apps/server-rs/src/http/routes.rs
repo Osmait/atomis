@@ -305,6 +305,13 @@ pub(crate) async fn delete_workspace(
     if !allowed(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Its sessions go first: what they run writes into the directory, and
+    // a removal racing those writes fails with "Directory not empty".
+    if crate::domain::workspace::workspace_dir(&id).is_some() {
+        for session_id in state.sessions.destroy_workspace(&id).await {
+            state.lsp_registry.close_session(&session_id).await;
+        }
+    }
     match crate::domain::workspace::delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response(),
