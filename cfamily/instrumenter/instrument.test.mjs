@@ -7,9 +7,9 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { instrument, scalarArrayType } from "./clive-instrument.mjs";
 
-function run(source, lang) {
+function run(source, lang, name = lang === "cpp" ? "main.cpp" : "main.c") {
 	const dir = mkdtempSync(join(tmpdir(), "clive-test-"));
-	const inputPath = join(dir, lang === "cpp" ? "main.cpp" : "main.c");
+	const inputPath = join(dir, name);
 	writeFileSync(inputPath, source);
 	try {
 		return instrument(source, {
@@ -303,4 +303,198 @@ test("the per-session worker answers exactly what the CLI writes", async () => {
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+const RUNTIME = {
+	c: fileURLToPath(new URL("../runtime/atomis_runtime.h", import.meta.url)),
+	cpp: fileURLToPath(new URL("../runtime/atomis_runtime.hpp", import.meta.url)),
+};
+
+/** Instruments every file, compiles them into one program the way the
+ * server does (one clang call, runtime `-include`d), and runs it. */
+function buildAndRun(t, files, lang) {
+	const compiler = lang === "cpp" ? "clang++" : "clang";
+	if (spawnSync(compiler, ["--version"]).status !== 0) {
+		t.skip(`${compiler} is not installed`);
+		return undefined;
+	}
+	const dir = mkdtempSync(join(tmpdir(), "clive-build-"));
+	try {
+		const results = {};
+		const paths = [];
+		for (const [name, source] of Object.entries(files)) {
+			results[name] = run(source, lang, name);
+			assert.equal(
+				(source.match(/\n/g) ?? []).length,
+				(results[name].generated.match(/\n/g) ?? []).length,
+			);
+			const path = join(dir, name);
+			writeFileSync(path, results[name].generated);
+			paths.push(path);
+		}
+		const binary = join(dir, "main");
+		const compiled = spawnSync(compiler, [
+			lang === "cpp" ? "-std=c++20" : "-std=c17", "-Wall", "-Wextra", "-Werror",
+			"-Wno-unused-function", "-include", RUNTIME[lang], ...paths, "-o", binary,
+		], { encoding: "utf8" });
+		const generated = Object.values(results).map((result) => result.generated).join("\n");
+		assert.equal(compiled.status, 0, `${compiled.stderr}\n${generated}`);
+		const ran = spawnSync(binary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"] });
+		assert.equal(ran.status, 0, ran.stderr);
+		const probes = String(ran.output[3]).trim().split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line));
+		return { results, stdout: ran.stdout, probes };
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const marker = (body) => `\u001EATOMIS_LOG:${body}\u001F`;
+
+test("C++: a range-for marker names the loop variable, not clang's __range1", (t) => {
+	const source = `#include <cstdio>
+int main() {
+	int arr[] = {1, 2};
+	for (int x : arr) {
+		printf("%d\\n", x);
+	}
+	for (int base = 10; int y : arr) {
+		printf("%d\\n", base + y);
+	}
+	struct Pair { int a, b; } pairs[1] = {{7, 8}};
+	for (auto [a, b] : pairs) {
+		printf("%d\\n", a + b);
+	}
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.doesNotMatch(built.results["main.cpp"].generated, /__range|__begin|__end/);
+	assert.equal(
+		built.stdout,
+		`1\n${marker("1:5:3:4:2:x:1")}2\n${marker("1:5:3:4:2:x:2")}` +
+			`11\n${marker("1:8:3:7:2:y:1")}12\n${marker("1:8:3:7:2:y:2")}` +
+			`15\n${marker("1:12:3:11:2:a:7")}`,
+	);
+});
+
+test("C: output inside a macro is never spliced into the #define", (t) => {
+	const source = `#include <stdio.h>
+#define SHOW(x) printf("%d\\n", (x))
+#define WRAP(x) x
+#define DECL(n) int n = 5;
+int main(void) {
+	SHOW(1);
+	SHOW(2);
+	int written = SHOW(3);
+	WRAP(printf("%d\\n", written));
+	DECL(k)
+	printf("%d\\n", k);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c");
+	if (!built) return;
+	const generated = built.results["main.c"].generated;
+	for (const line of source.split("\n").filter((text) => text.startsWith("#define")))
+		assert.ok(generated.includes(`${line}\n`), `${line} was rewritten:\n${generated}`);
+	assert.match(generated, /WRAP\(printf\("%d\\n", written\)\);\n/);
+	// Expansions are left alone; the ordinary call keeps its marker.
+	assert.equal(built.stdout, `1\n2\n3\n2\n5\n${marker("1:11:2")}`);
+	assert.deepEqual(built.probes.map((probe) => probe.name), ["written"]);
+});
+
+test("C++: a cout line continuing a #define is part of the macro", () => {
+	const source = `#include <iostream>
+#define SHOW(x) \\
+	std::cout << (x);
+int main() {
+	SHOW(1)
+	std::cout << 2;
+	return 0;
+}
+`;
+	const generated = run(source, "cpp").generated;
+	assert.ok(generated.includes("\tstd::cout << (x);\n"), generated);
+	assert.match(generated, /std::cout << 2, __atomis_log\(1, 1, 6, 2\);/);
+});
+
+test("C++: constexpr and consteval functions stay constant expressions", (t) => {
+	const source = `#include <cstdio>
+constexpr int square(int x) {
+	int y = x * x;
+	return y;
+}
+consteval int cube(int x) {
+	int y = x * x * x;
+	return y;
+}
+struct Box {
+	constexpr explicit Box(int v) : value(v) { int doubled = v * 2; value = doubled / 2; }
+	int value;
+};
+static_assert(square(3) == 9);
+static_assert(Box(4).value == 4);
+int main() {
+	constexpr auto triple = [](int x) constexpr { int t = x * 3; return t; };
+	static_assert(triple(2) == 6);
+	int z = square(4) + cube(2);
+	printf("%d\\n", z);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const byName = Object.fromEntries(
+		built.results["main.cpp"].probes.map((probe) => [probe.name, probe]),
+	);
+	for (const name of ["y", "doubled", "t"]) {
+		assert.equal(byName[name]?.supported, false, name);
+		assert.equal(byName[name]?.reason, "const context", name);
+	}
+	assert.equal(byName.z.supported, true);
+	assert.equal(built.stdout, `24\n${marker("1:20:2")}`);
+	assert.deepEqual(built.probes.map((probe) => probe.name), ["triple", "z"]);
+});
+
+test("C++: markers keep their place after sync_with_stdio(false)", (t) => {
+	const source = `#include <iostream>
+#include <cstdio>
+int main() {
+	std::ios::sync_with_stdio(false);
+	std::cout << "a\\n";
+	printf("b\\n");
+	std::cout << "c\\n";
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.equal(
+		built.stdout,
+		`a\n${marker("1:5:2")}b\n${marker("1:6:2")}c\n${marker("1:7:2")}`,
+	);
+});
+
+test("C: probe sequence numbers are shared by every file of the program", (t) => {
+	const built = buildAndRun(t, {
+		"main.c": `int helper(int seed);
+int main(void) {
+	int first = 1;
+	int second = helper(first);
+	return second == 3 ? 0 : 1;
+}
+`,
+		"helper.c": `int helper(int seed) {
+	int inner = seed + 2;
+	return inner;
+}
+`,
+	}, "c");
+	if (!built) return;
+	assert.deepEqual(
+		built.probes.map((probe) => [probe.name, probe.sequence]),
+		[["first", 0], ["inner", 1], ["second", 2]],
+	);
 });

@@ -124,6 +124,10 @@ export function instrument(source, options) {
 	const markedLines = new Set();
 	const skipDeclStmts = new Set();
 	const state = { file: "", line: 0 };
+	// Inside a constexpr/consteval function (or a lambda declared so): the
+	// runtime does I/O, and a call to it there turns a valid constant
+	// expression into a compile error.
+	let constDepth = 0;
 
 	const track = (location) => {
 		if (!location || typeof location !== "object") return undefined;
@@ -193,6 +197,13 @@ export function instrument(source, options) {
 			beginLine,
 			beginCol: typeof begin.col === "number" ? begin.col : 1,
 			end: end.offset + (end.tokLen ?? 0),
+			// Either end written by a macro: the spelling offsets point into
+			// the `#define` (or into a macro argument), and a splice there
+			// rewrites every expansion, or the argument list, instead of
+			// this one statement.
+			macro: Boolean(
+				node.range?.begin?.expansionLoc || node.range?.end?.expansionLoc,
+			),
 		};
 	};
 
@@ -231,8 +242,32 @@ export function instrument(source, options) {
 			// never captured ("cannot be implicitly captured").
 			const depth = loops.length;
 			loops.push({ line: 0, column: 0, variable: "" });
+			// clang flags every lambda's operator() constexpr when it could
+			// be, so only an explicit `constexpr`/`consteval` between the
+			// introducer and the body makes it a const context.
+			const body = node.kind === "LambdaExpr" ? node.inner?.at(-1) : undefined;
+			const bodyBegin = body?.range?.begin?.offset;
+			const constLambda =
+				range &&
+				typeof bodyBegin === "number" &&
+				/\bconst(?:expr|eval)\b/.test(byteSlice(range.begin, bodyBegin));
+			if (constLambda) constDepth += 1;
 			for (const child of node.inner ?? []) visit(child, node);
+			if (constLambda) constDepth -= 1;
 			loops.length = depth;
+			return;
+		}
+
+		if (
+			node.constexpr === true &&
+			!parent?.definitionData?.isLambda &&
+			/^(?:Function|CXXMethod|CXXConstructor|CXXDestructor|CXXConversion)Decl$/.test(
+				node.kind,
+			)
+		) {
+			constDepth += 1;
+			for (const child of node.inner ?? []) visit(child, node);
+			constDepth -= 1;
 			return;
 		}
 
@@ -242,17 +277,30 @@ export function instrument(source, options) {
 			node.kind === "DoStmt" ||
 			node.kind === "CXXForRangeStmt"
 		) {
-			let variable = "";
+			const names = [];
 			for (const child of node.inner ?? []) {
-				if (child?.kind === "DeclStmt") {
-					skipDeclStmts.add(child);
-					const varDecl = (child.inner ?? []).find(
-						(inner) => inner?.kind === "VarDecl" && inner.name,
-					);
-					if (varDecl && !variable) variable = varDecl.name;
-				}
+				if (child?.kind !== "DeclStmt") continue;
+				skipDeclStmts.add(child);
+				// clang's implicit __range1/__begin1/__end1 are not names the
+				// user can write: referencing one does not compile.
+				const decl = (child.inner ?? []).find(
+					(inner) =>
+						(inner?.kind === "VarDecl" && inner.name && !inner.isImplicit) ||
+						inner?.kind === "DecompositionDecl",
+				);
+				const name =
+					decl?.kind === "DecompositionDecl"
+						? decl.inner?.find((binding) => binding?.kind === "BindingDecl")
+								?.name
+						: decl?.name;
+				if (name) names.push(name);
 			}
-			if (!variable) variable = firstDeclRefName(node.inner?.[0]);
+			// A range-for's own variable is declared after any init-statement
+			// (`for (int i = 0; auto x : v)`); it is the one each pass changes.
+			let variable =
+				(node.kind === "CXXForRangeStmt" ? names.at(-1) : names[0]) ?? "";
+			if (!variable && node.kind !== "CXXForRangeStmt")
+				variable = firstDeclRefName(node.inner?.[0]);
 			const meta = {
 				line: range?.beginLine ?? sourceLineOf(),
 				column: range?.beginCol ?? 1,
@@ -274,6 +322,7 @@ export function instrument(source, options) {
 			node.kind === "DeclStmt" &&
 			inMain &&
 			range &&
+			!range.macro &&
 			!skipDeclStmts.has(node)
 		) {
 			const varDecls = (node.inner ?? []).filter(
@@ -291,7 +340,9 @@ export function instrument(source, options) {
 				);
 				const initialized =
 					varDecls[0].init !== undefined || /[={(]/.test(afterName);
-				if (initialized) recordProbe(varDecls[0], range.end, undefined);
+				if (constDepth > 0)
+					recordProbe(varDecls[0], range.end, "const context");
+				else if (initialized) recordProbe(varDecls[0], range.end, undefined);
 				else
 					recordProbe(
 						varDecls[0],
@@ -308,7 +359,9 @@ export function instrument(source, options) {
 			// statement (e.g. a try/catch containing cout/cerr further inside).
 			(node.kind.endsWith("Expr") || node.kind.endsWith("Operator")) &&
 			inMain &&
-			range
+			range &&
+			!range.macro &&
+			constDepth === 0
 		) {
 			const text = byteSlice(range.begin, range.end);
 			let fd = 0;
@@ -384,22 +437,31 @@ export function instrument(source, options) {
 }
 
 // Which lines BEGIN inside a raw string, a regular string that a line
-// continuation carried over, or a block comment. The textual cout pass must
-// not touch those: `std::cout << x;` inside R"( … )" is content.
+// continuation carried over, a block comment, or a `#define` continued from
+// the line before. The textual cout pass must not touch those: `std::cout <<
+// x;` inside R"( … )" is content, and inside a macro body it would be
+// spliced into every expansion.
 function linesInsideStringsOrComments(source) {
 	const unsafe = new Set();
 	let line = 1;
 	let mode = "code"; // code | block_comment | line_comment | string | char | raw
 	let rawDelimiter = "";
+	let lineStart = true;
+	let directive = false;
 	for (let index = 0; index < source.length; index++) {
 		const char = source[index];
 		if (char === "\n") {
 			line += 1;
+			const continued = /\\\r?$/.test(source.slice(Math.max(0, index - 2), index));
 			if (mode === "line_comment") mode = "code";
 			else if (mode === "string" || mode === "char") mode = "code"; // unterminated: clang would reject anyway
-			if (mode !== "code") unsafe.add(line);
+			directive &&= continued;
+			if (mode !== "code" || directive) unsafe.add(line);
+			lineStart = true;
 			continue;
 		}
+		if (lineStart && mode === "code" && char === "#") directive = true;
+		if (char !== " " && char !== "\t") lineStart = false;
 		switch (mode) {
 			case "code": {
 				const pair = source.slice(index, index + 2);
