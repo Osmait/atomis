@@ -85,7 +85,7 @@ async fn lsp_initializes(language: crate::protocol::Language, command: &str) -> 
             .await
             .map_err(|error| error.to_string())?;
         let mut stdout = child.stdout.take().ok_or("no stdout")?;
-        let mut seen = Vec::new();
+        let mut framer = crate::ws::lsp::LspFramer::new();
         let mut buffer = [0u8; 8192];
         let answered = tokio::time::timeout(PROBE_TIMEOUT, async {
             loop {
@@ -93,15 +93,20 @@ async fn lsp_initializes(language: crate::protocol::Language, command: &str) -> 
                 if n == 0 {
                     return Err("exited before answering initialize".to_string());
                 }
-                seen.extend_from_slice(&buffer[..n]);
-                let text = String::from_utf8_lossy(&seen);
-                // Servers log through notifications first; the answer is
-                // the message that carries our id.
-                if text.contains("\"id\":1") || text.contains("\"id\": 1") {
-                    return if text.contains("\"error\"") && !text.contains("\"result\"") {
-                        Err("initialize failed".to_string())
-                    } else {
-                        Ok(())
+                // Whole frames only: a read can end anywhere, mid-message
+                // included. Servers log through notifications first; the
+                // answer is the message that carries our id.
+                for message in framer.push(&buffer[..n])? {
+                    if message.get("id") != Some(&serde_json::json!(1)) {
+                        continue;
+                    }
+                    return match (message.get("result"), message.get("error")) {
+                        (Some(_), None) => Ok(()),
+                        (_, Some(error)) => Err(format!(
+                            "initialize failed: {}",
+                            error.get("message").and_then(serde_json::Value::as_str).unwrap_or("no message")
+                        )),
+                        (None, None) => Err("initialize answered with neither result nor error".to_string()),
                     };
                 }
             }

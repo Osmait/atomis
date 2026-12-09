@@ -1172,7 +1172,7 @@ test("multi-file imports run in every language", async ({ page }) => {
 			expect: "42 : int",
 		},
 		{
-			gate: "C/C++ clang",
+			gate: "C clang",
 			entry: "main.c",
 			helper: ["chelper.c", "int doubled(int x) {\n\treturn x * 2;\n}\n"],
 			main: '#include <stdio.h>\n\nint doubled(int x);\n\nint main(void) {\n\tint result = doubled(21);\n\tprintf("%d\\n", result);\n\treturn 0;\n}\n',
@@ -1750,7 +1750,7 @@ async function openCFamily(
 		};
 		return body.checks.some(
 			(check) =>
-				check.name === "C/C++ clang" && !check.detected.includes("degraded"),
+				check.name === "C clang" && !check.detected.includes("degraded"),
 		);
 	});
 	if (!available) return false;

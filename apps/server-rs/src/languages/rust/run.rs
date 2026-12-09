@@ -29,6 +29,52 @@ fn cargo_env(root: &std::path::Path) -> Vec<(String, String)> {
     cargo_env_in(root, "target")
 }
 
+/// Whether a workspace's lock file names crates that come from a registry
+/// or a git repository: ones the cargo cache must hold for an offline build.
+fn locks_downloaded_crates(lock: &str) -> bool {
+    lock.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("source = \"registry+") || line.starts_with("source = \"git+")
+    })
+}
+
+/// Fills the workspace's own cargo cache once, for a workspace that has
+/// dependencies but no cache yet: one whose crates were fetched into the
+/// global cargo home before each workspace kept its own. Builds run
+/// offline, and only adding a dependency fetches, so without this such a
+/// workspace would never build again. A failure is left to the build,
+/// which reports the missing crate.
+async fn restore_cargo_cache(session: &Session, settings: &SessionSettings, cancel: &CancellationToken) {
+    let cache = session.root.join(".cargo-home");
+    if cache.exists() {
+        return;
+    }
+    let Ok(lock) = crate::exec::beneath::read(&session.root, &session.root.join("Cargo.lock")).await else {
+        return;
+    };
+    if !locks_downloaded_crates(&String::from_utf8_lossy(&lock)) {
+        return;
+    }
+    let mut env = crate::languages::packs::toolchain_env(crate::protocol::Language::Rust, &session.root);
+    env.push(("CARGO_NET_OFFLINE".into(), "false".into()));
+    let _ = supervisor::run(
+        "cargo",
+        &["fetch".into()],
+        RunOptions {
+            cwd: session.root.clone(),
+            limits: ProcessLimits::new(180_000, 512 * 1024, 512 * 1024),
+            cancel: cancel.clone(),
+            probe_fd: false,
+            env,
+            sandbox: session
+                .sandbox(settings)
+                .map(|policy| std::sync::Arc::new(crate::exec::sandbox::with_fetch_network(&policy))),
+            callbacks: StreamCallbacks::default(),
+        },
+    )
+    .await;
+}
+
 /// Cargo locks its target directory for the whole build, so two builds
 /// meant to overlap need one each.
 fn cargo_env_in(root: &std::path::Path, target: &str) -> Vec<(String, String)> {
@@ -607,6 +653,9 @@ pub async fn run(
         }
         None => None,
     };
+    if direct.is_none() {
+        restore_cargo_cache(session, settings, &cancel).await;
+    }
     let compile = match direct {
         Some(compile) => compile,
         None => supervisor::run(
@@ -911,6 +960,18 @@ async fn run_tests(
         leaked: 0,
         duration_ms: execution.duration_ms,
     });
+}
+
+#[cfg(test)]
+mod cargo_cache_tests {
+    #[test]
+    fn only_registry_or_git_crates_need_the_cache() {
+        let local = "[[package]]\nname = \"atomis-session\"\nversion = \"0.1.0\"\n";
+        assert!(!super::locks_downloaded_crates(local));
+        let registry = "[[package]]\nname = \"rand\"\nversion = \"0.8.5\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+        assert!(super::locks_downloaded_crates(registry));
+        assert!(super::locks_downloaded_crates("source = \"git+https://example.com/x#abc\""));
+    }
 }
 
 #[cfg(test)]

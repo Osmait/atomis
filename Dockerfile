@@ -98,12 +98,15 @@ RUN corepack prepare --activate && pnpm install --frozen-lockfile && pnpm build
 # package, a pnpm *sibling* of `typescript` rather than something inside
 # it; and the sessions' tsconfig asks for the Node types by path. Without
 # either, tsc failed before checking anything and every TS run read as
-# "no type errors". Both are staged beside it.
+# "no type errors". Both are staged beside it, with the one package the
+# Node types import (undici-types: fetch, WebSocket, BroadcastChannel…),
+# which without it read as `any` and checked nothing.
 RUN cp -rL /src/node_modules/typescript /opt/typescript \
     && cp -rL /src/node_modules/typescript-ast /opt/typescript-ast \
     && mkdir -p /opt/ts-support/@types \
     && cp -rL "$(readlink -f /src/node_modules/typescript)/../@typescript" /opt/ts-support/@typescript \
-    && cp -rL /src/node_modules/@types/node /opt/ts-support/@types/node
+    && cp -rL /src/node_modules/@types/node /opt/ts-support/@types/node \
+    && cp -rL "$(readlink -f /src/node_modules/@types/node)/../../undici-types" /opt/ts-support/undici-types
 
 # Every Rust build is done. The registry and git checkouts are the server's
 # own dependencies — sessions keep theirs in their workspace — and were the
