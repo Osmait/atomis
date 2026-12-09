@@ -210,6 +210,9 @@ export function App(): React.JSX.Element {
 	 * every keystroke.
 	 */
 	const lspPausedRef = useRef(new Set<Language>());
+	/** Per language, the documents its servers have published diagnostics
+	 * for: outlives the clients, whose markers a kept dispose leaves. */
+	const lspDiagnosedRef = useRef<Partial<Record<Language, Set<string>>>>({});
 	const sessionRef = useRef<CreateSessionResponse | undefined>(undefined);
 	const activeLanguageRef = useRef<Language>("zig");
 	const decorationsRef = useRef<
@@ -383,6 +386,7 @@ export function App(): React.JSX.Element {
 				setStatus,
 				monacoIdsServedBy(language),
 				serverName,
+				(lspDiagnosedRef.current[language] ??= new Set()),
 			);
 			lspClientsRef.current[language] = client;
 			// A client whose socket has closed answers nothing, but it used

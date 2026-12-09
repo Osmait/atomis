@@ -86,8 +86,6 @@ export class LspClient {
 	private readonly disposables: Monaco.IDisposable[] = [];
 	private readonly openedModels = new Map<string, Monaco.editor.ITextModel>();
 	private readonly pendingOpens = new Map<string, Monaco.editor.ITextModel>();
-	/** Documents this server has published diagnostics for. */
-	private readonly diagnosed = new Set<string>();
 	private initialized = false;
 	private closed = false;
 	private lastVersion = 0;
@@ -126,6 +124,13 @@ export class LspClient {
 		private readonly onStatus: (status: string) => void,
 		languageIds: string | readonly string[] = "zig",
 		private readonly serverName: string = "zls",
+		/**
+		 * Documents this language's servers have published diagnostics for.
+		 * Owned by the caller and handed to each replacement: a client let
+		 * go with `keepDiagnostics` leaves its markers in place, and
+		 * whichever client next clears them has to know where they are.
+		 */
+		private readonly diagnosed: Set<string> = new Set(),
 	) {
 		this.languageIds =
 			typeof languageIds === "string" ? [languageIds] : [...languageIds];

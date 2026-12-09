@@ -144,6 +144,7 @@ const sentMessages = (
 function connectClient(
 	languageIds: string | readonly string[] = "zig",
 	model = fakeModel("file:///ws/src/main.zig", "const x = 1;"),
+	diagnosed?: Set<string>,
 ) {
 	const statuses: string[] = [];
 	/** Every publish the owner heard, in order. */
@@ -157,6 +158,7 @@ function connectClient(
 		(status) => statuses.push(status),
 		languageIds,
 		"zls",
+		diagnosed,
 	);
 	client.connect("ws://fake/lsp", 1);
 	const socket = FakeWebSocket.instances.at(-1)!;
@@ -443,5 +445,53 @@ describe("LspClient", () => {
 		kept.client.dispose({ keepDiagnostics: true });
 		expect(registry.markers).toHaveLength(markersBefore);
 		expect(kept.published).toHaveLength(1);
+	});
+
+	it("a replacement clears what a kept client left, when its own start fails", async () => {
+		const ledger = new Set<string>();
+		const model = fakeModel("file:///ws/src/main.zig", "const x = 1;");
+		registry.models.set("file:///ws/src/main.zig", model);
+		const first = connectClient("zig", model, ledger);
+		first.socket.opens();
+		await first.completeHandshake();
+		first.socket.receives({
+			jsonrpc: "2.0",
+			method: "textDocument/publishDiagnostics",
+			params: {
+				uri: "file:///ws/src/main.zig",
+				diagnostics: [
+					{
+						range: {
+							start: { line: 0, character: 0 },
+							end: { line: 0, character: 1 },
+						},
+						message: "unused",
+					},
+				],
+			},
+		});
+		// A dropped runtime socket: the markers stay, for now.
+		first.client.dispose({ keepDiagnostics: true });
+		expect(registry.markers.at(-1)?.count).toBe(1);
+
+		// Its replacement is refused: nothing will publish over them.
+		const second = connectClient("zig", model, ledger);
+		second.socket.opens();
+		const initialize = sentMessages(second.socket).find(
+			(message) => message.method === "initialize",
+		);
+		second.socket.receives({
+			jsonrpc: "2.0",
+			id: initialize?.id,
+			error: { code: -32600, message: "refused" },
+		});
+		await settle();
+		expect(registry.markers.at(-1)).toEqual({
+			uri: "file:///ws/src/main.zig",
+			owner: "zls",
+			count: 0,
+		});
+		expect(second.published.at(-1)).toEqual({ uri: "file:///ws/src/main.zig", count: 0 });
+		expect(ledger.size).toBe(0);
 	});
 });
