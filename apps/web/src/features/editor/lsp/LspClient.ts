@@ -94,6 +94,13 @@ export class LspClient {
 	private capabilities: Record<string, JsonValue> = {};
 
 	/**
+	 * The Monaco languages this server answers for, providers included: the
+	 * TypeScript server serves `.js` models too, which Monaco edits as
+	 * "javascript".
+	 */
+	private readonly languageIds: string[];
+
+	/**
 	 * Fires once, when the socket closes for good. The owner caches clients
 	 * by language; a dead one handed out of that cache answers nothing, so
 	 * this is where the owner drops it and lets the next ensure build anew.
@@ -115,9 +122,19 @@ export class LspClient {
 			diagnostics: LspDiagnostic[],
 		) => void,
 		private readonly onStatus: (status: string) => void,
-		private readonly languageId: string = "zig",
+		languageIds: string | readonly string[] = "zig",
 		private readonly serverName: string = "zls",
-	) {}
+		/**
+		 * Documents this language's servers have published diagnostics for.
+		 * Owned by the caller and handed to each replacement: a client let
+		 * go with `keepDiagnostics` leaves its markers in place, and
+		 * whichever client next clears them has to know where they are.
+		 */
+		private readonly diagnosed: Set<string> = new Set(),
+	) {
+		this.languageIds =
+			typeof languageIds === "string" ? [languageIds] : [...languageIds];
+	}
 
 	public connect(url: string, documentVersion: number): void {
 		this.socket = new WebSocket(url);
@@ -128,6 +145,9 @@ export class LspClient {
 			this.receive(String(event.data)),
 		);
 		this.socket.addEventListener("close", (event) => {
+			// Closed from this side — disposed, or its initialize refused —
+			// it has already been dealt with, and said why.
+			if (this.closed) return;
 			this.pausedForIdle = event.code === LSP_IDLE_CLOSE_CODE;
 			this.onStatus(
 				this.pausedForIdle
@@ -188,6 +208,11 @@ export class LspClient {
 			this.onStatus(
 				`Language server initialize failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
+			// Left as it is, the owner keeps handing out a client that queues
+			// every document and answers nothing. Closed, it is dropped, and
+			// the next file opened tries afresh.
+			this.markClosed();
+			this.socket?.close();
 			return;
 		}
 		if (!result) return;
@@ -220,7 +245,9 @@ export class LspClient {
 		this.notify("textDocument/didOpen", {
 			textDocument: {
 				uri,
-				languageId: this.languageId,
+				// The model's own: a `.js` file sent as "typescript" is
+				// checked as TypeScript (strict, implicit any and all).
+				languageId: model.getLanguageId(),
 				version,
 				text: model.getValue(),
 			},
@@ -258,7 +285,7 @@ export class LspClient {
 		const capabilities = this.capabilities;
 		if (capabilities.completionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerCompletionItemProvider(this.languageId, {
+				this.monaco.languages.registerCompletionItemProvider(this.languageIds, {
 					...((
 						capabilities.completionProvider as { triggerCharacters?: string[] }
 					).triggerCharacters
@@ -329,7 +356,7 @@ export class LspClient {
 
 		if (capabilities.hoverProvider)
 			this.disposables.push(
-				this.monaco.languages.registerHoverProvider(this.languageId, {
+				this.monaco.languages.registerHoverProvider(this.languageIds, {
 					provideHover: async (model, at) => {
 						const hover = await this.request<{
 							contents?: JsonValue;
@@ -347,7 +374,7 @@ export class LspClient {
 
 		if (capabilities.definitionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerDefinitionProvider(this.languageId, {
+				this.monaco.languages.registerDefinitionProvider(this.languageIds, {
 					provideDefinition: async (model, at) => {
 						const response = await this.request<LspLocation | LspLocation[] | null>(
 							"textDocument/definition",
@@ -366,7 +393,7 @@ export class LspClient {
 
 		if (capabilities.referencesProvider)
 			this.disposables.push(
-				this.monaco.languages.registerReferenceProvider(this.languageId, {
+				this.monaco.languages.registerReferenceProvider(this.languageIds, {
 					provideReferences: async (model, at) => {
 						const response = await this.request<LspLocation[] | null>(
 							"textDocument/references",
@@ -385,7 +412,7 @@ export class LspClient {
 
 		if (capabilities.documentFormattingProvider)
 			this.disposables.push(
-				this.monaco.languages.registerDocumentFormattingEditProvider(this.languageId, {
+				this.monaco.languages.registerDocumentFormattingEditProvider(this.languageIds, {
 					provideDocumentFormattingEdits: async (model) =>
 						this.textEdits(
 							await this.request<LspTextEdit[] | null>(
@@ -408,7 +435,7 @@ export class LspClient {
 		>(capabilities.semanticTokensProvider);
 		if (semantic?.legend && semantic.full)
 			this.disposables.push(
-				this.monaco.languages.registerDocumentSemanticTokensProvider(this.languageId, {
+				this.monaco.languages.registerDocumentSemanticTokensProvider(this.languageIds, {
 					getLegend: () => ({
 						tokenTypes: semantic.legend?.tokenTypes ?? [],
 						tokenModifiers: semantic.legend?.tokenModifiers ?? [],
@@ -432,7 +459,7 @@ export class LspClient {
 
 		if (capabilities.inlayHintProvider)
 			this.disposables.push(
-				this.monaco.languages.registerInlayHintsProvider(this.languageId, {
+				this.monaco.languages.registerInlayHintsProvider(this.languageIds, {
 					provideInlayHints: async (model, requestedRange) => {
 						const hints = await this.request<
 							| {
@@ -468,7 +495,7 @@ export class LspClient {
 
 		if (capabilities.codeActionProvider)
 			this.disposables.push(
-				this.monaco.languages.registerCodeActionProvider(this.languageId, {
+				this.monaco.languages.registerCodeActionProvider(this.languageIds, {
 					provideCodeActions: async (model, selectedRange, context) => {
 						const actions = await this.request<
 							| {
@@ -593,6 +620,7 @@ export class LspClient {
 			);
 			if (!model) return;
 			const diagnostics = params.diagnostics ?? [];
+			this.diagnosed.add(params.uri);
 			this.monaco.editor.setModelMarkers(
 				model,
 				this.serverName,
@@ -690,15 +718,42 @@ export class LspClient {
 		if (this.closed) return;
 		this.closed = true;
 		this.failPending();
+		// Monaco's registry is global: left there, these answered nothing,
+		// and every replacement client stacked its own on top of them.
+		this.disposeProviders();
+		// A server that went says nothing true about the text from here on.
+		// One paused for idleness still does — nothing has been edited since
+		// it stopped — and its replacement publishes over it.
+		if (!this.pausedForIdle) this.clearDiagnostics();
 		this.onClose?.();
 	}
 
-	public dispose(): void {
+	private disposeProviders(): void {
+		for (const disposable of this.disposables.splice(0)) disposable.dispose();
+	}
+
+	private clearDiagnostics(): void {
+		for (const uri of this.diagnosed) {
+			const model = this.monaco.editor.getModel(this.monaco.Uri.parse(uri));
+			if (model) this.monaco.editor.setModelMarkers(model, this.serverName, []);
+			this.onDiagnostics(uri, []);
+		}
+		this.diagnosed.clear();
+	}
+
+	/**
+	 * Closes the client for good. Its diagnostics go with it — the session
+	 * they describe is being left — unless `keepDiagnostics`: a client let go
+	 * while its server lives on (a dropped runtime socket, an idle tab) has
+	 * nothing wrong to show, and its replacement publishes over it.
+	 */
+	public dispose({ keepDiagnostics = false }: { keepDiagnostics?: boolean } = {}): void {
 		for (const uri of this.openedModels.keys())
 			this.notify("textDocument/didClose", { textDocument: { uri } });
 		this.openedModels.clear();
 		this.pendingOpens.clear();
-		for (const disposable of this.disposables) disposable.dispose();
+		this.disposeProviders();
+		if (!keepDiagnostics) this.clearDiagnostics();
 		// Closed by the owner, who is already dropping this client from its
 		// cache — flip the flag first so the socket's own close event cannot
 		// re-enter through onClose while the owner iterates that cache.
