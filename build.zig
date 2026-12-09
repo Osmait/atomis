@@ -42,4 +42,34 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Zig instrumenter and runtime tests");
     test_step.dependOn(&b.addRunArtifact(instrumenter_tests).step);
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+
+    // Programs that broke only once instrumented: each is instrumented,
+    // built against the real runtime in Debug as a session is, and must
+    // compile and exit cleanly.
+    inline for (.{ "undefined_assignment", "deep_recursion", "comptime_only" }) |name| {
+        const instrument = b.addRunArtifact(instrumenter);
+        instrument.addArg("--input");
+        instrument.addFileArg(b.path("zig/instrumenter/fixtures/" ++ name ++ ".zig"));
+        instrument.addArg("--output");
+        const generated = instrument.addOutputFileArg("main.zig");
+        instrument.addArg("--source-map");
+        _ = instrument.addOutputFileArg("map.json");
+        _ = instrument.captureStdOut(.{});
+        // The generated file imports the runtime by a sibling path.
+        const session = b.addWriteFiles();
+        _ = session.addCopyFile(b.path("zig/runtime/runzig_runtime.zig"), "runzig_runtime.zig");
+        const program = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = session.addCopyFile(generated, "main.zig"),
+                .target = target,
+                .optimize = .Debug,
+            }),
+        });
+        const run = b.addRunArtifact(program);
+        run.expectExitCode(0);
+        // Its prints and log markers are not the point; a crash still fails.
+        _ = run.captureStdErr(.{});
+        test_step.dependOn(&run.step);
+    }
 }
