@@ -397,8 +397,18 @@ pub(crate) async fn ws_runtime_route(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    upgrade.on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket))
+    // Refused at the frame's header, not after buffering it whole.
+    upgrade
+        .max_message_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
+        .max_frame_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
+        .on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket))
 }
+
+/// The language server socket's cap, as `ws::lsp` enforces it on each
+/// message. Set on the upgrade too, so a larger message is refused at its
+/// header instead of being buffered whole (up to tungstenite's 64 MiB
+/// default) only to be refused then.
+const MAX_LSP_SOCKET_MESSAGE: usize = 8 * 1024 * 1024;
 
 pub(crate) async fn ws_lsp_route(
     State(state): State<Arc<AppState>>,
@@ -446,6 +456,9 @@ pub(crate) async fn ws_lsp_route(
                 .await;
         });
     }
+    let upgrade = upgrade
+        .max_message_size(MAX_LSP_SOCKET_MESSAGE)
+        .max_frame_size(MAX_LSP_SOCKET_MESSAGE);
     upgrade.on_upgrade(move |mut socket| async move {
         // Counted before the check, against the reaper of unattached
         // sessions, which reads the count under the lock it removes under.
