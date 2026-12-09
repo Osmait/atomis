@@ -766,9 +766,30 @@ fn align_inserted(generated: &[char], source: &[char]) -> Option<Vec<usize>> {
 /// Mapping a whole long middle to where it starts instead put `nope` after
 /// a probe before a long string and a print around the call at column 10
 /// rather than 1229.
+///
+/// The text both lines start and end with is lined up first, in linear
+/// time: on a line too long even to look for unique text in, the middle
+/// alone falls back, and an error after it keeps its column.
 fn align_line(generated: &[char], source: &[char]) -> Vec<usize> {
-    let mut map = vec![source.len(); generated.len() + 1];
-    align_span(generated, source, 0, 0, &mut map, 0);
+    if let Some(map) = align_inserted(generated, source) {
+        return map;
+    }
+    let (g_len, s_len) = (generated.len(), source.len());
+    let prefix = generated.iter().zip(source).take_while(|(g, s)| g == s).count();
+    let suffix = generated[prefix..]
+        .iter()
+        .rev()
+        .zip(source[prefix..].iter().rev())
+        .take_while(|(g, s)| g == s)
+        .count();
+    let mut map = vec![s_len; g_len + 1];
+    for (g, column) in map.iter_mut().enumerate().take(prefix) {
+        *column = g;
+    }
+    for (g, column) in map.iter_mut().enumerate().take(g_len).skip(g_len - suffix) {
+        *column = s_len - (g_len - g);
+    }
+    align_span(&generated[prefix..g_len - suffix], &source[prefix..s_len - suffix], prefix, prefix, &mut map, 0);
     map
 }
 
@@ -1576,6 +1597,21 @@ mod editor_column_tests {
         editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
         let columns: Vec<u32> = diagnostics.iter().map(|diagnostic| diagnostic.column).collect();
         assert_eq!(columns, [1229, at(&source, "fmt."), at(&source, "\"a")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_line_too_long_to_search_still_maps_what_follows_its_insertions() {
+        // Verbatim golive-instrument output: a line past what is searched
+        // for unique text (2^18 characters), still under the source limit.
+        let padding = "a".repeat(262_144);
+        let source = format!("package main\n\nfunc main() {{ x := \"{padding}\"; _ = nope }}\n");
+        let generated = format!("package main\n\nfunc main() {{ defer __atomis_flush(); x := \"{padding}\"; __atomis_probe(\"c6e8b4c886e76de31bae1d8bac8273ad\", 3, 15, \"x\", x); _ = nope }}\n");
+        let (root, files) = project(&source, Some(&generated));
+        let at = |text: &str, needle: &str| text.split('\n').nth(2).unwrap().find(needle).unwrap() as u32 + 1;
+        let mut diagnostics = vec![diagnostic(3, at(&generated, "nope"))];
+        editor_columns(&mut diagnostics, &root, &files, ColumnUnit::Bytes, true);
+        assert_eq!(diagnostics[0].column, at(&source, "nope"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -127,9 +127,10 @@ fn tap_escape(name: &str) -> String {
 /// reversible, so two tests can share a TAP name (`'a\nb'` and `'a\\nb'`
 /// both print `a\\nb`); taking the first entry for both showed a failing
 /// test as passed. A result with a location (node gives failures one) takes
-/// the entry at it; the others take, in order, the first entry of their
-/// name no result has taken yet — or, past those (a test declared in a
-/// loop), the first entry of their name.
+/// the entry at it, however many results that entry already has (a test
+/// declared in a loop fails once per pass); the others take, in order, the
+/// first entry of their name no result has taken yet — or, past those (a
+/// loop again), the first entry of their name.
 fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Option<&'c TestCase>> {
     let named = |entry: &TestCase, result: &TapResult| tap_escape(&entry.name) == result.name;
     let mut taken = vec![false; catalog.len()];
@@ -140,7 +141,7 @@ fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Op
             let index = catalog
                 .iter()
                 .enumerate()
-                .position(|(index, entry)| !taken[index] && named(entry, result) && declared_at(entry, location))?;
+                .position(|(_, entry)| named(entry, result) && declared_at(entry, location))?;
             taken[index] = true;
             Some(index)
         })
@@ -244,7 +245,10 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
             if let Some(kind) = kind_re.captures(inner) {
                 is_suite = kind.get(1).is_some_and(|m| m.as_str() == "suite");
             }
-            if let Some(found) = location_re.captures(inner) {
+            // The result's own key, two spaces in from its row: a deeper
+            // `location: '…'` is a line of the error message.
+            let location_line = inner_indent == row_indent + 2;
+            if let Some(found) = location_re.captures(inner).filter(|_| location_line) {
                 // A YAML single-quoted string: `''` is one quote.
                 location = found.get(1).map(|m| m.as_str().replace("''", "'"));
             }
@@ -987,6 +991,47 @@ not ok 2 - a\\nb
         // One declaration, run in a loop: every result is its.
         let looped = catalog("for (const i of [1, 2]) {\n  test('a\\nb', () => {});\n}\n");
         assert_eq!(lines(&looped), [Some(2), Some(2)]);
+    }
+
+    /// A test declared in a loop fails on both passes; its twin by TAP name,
+    /// declared after it, passes. Both failures are the loop's.
+    const LOOPED_TAP: &str = r#"TAP version 13
+not ok 1 - a\\nb
+  ---
+  duration_ms: 0.5
+  type: 'test'
+  location: '/ws/src/s.test.mjs:2:3'
+  failureType: 'testCodeFailure'
+  error: |-
+    The expression evaluated to a falsy value:
+    location: '/ws/src/s.test.mjs:4:1'
+  ...
+not ok 2 - a\\nb
+  ---
+  duration_ms: 0.5
+  type: 'test'
+  location: '/ws/src/s.test.mjs:2:3'
+  ...
+ok 3 - a\\nb
+  ---
+  duration_ms: 0.1
+  type: 'test'
+  ...
+1..3
+"#;
+
+    #[test]
+    fn every_failure_of_a_looped_test_stays_with_it() {
+        let catalog = discover_ts_tests(&[crate::protocol::ProjectFile {
+            path: "s.test.mjs".into(),
+            uri: String::new(),
+            source: "for (const i of [1, 2]) {\n  test('a\\nb', () => { assert.ok(false) });\n}\ntest('a\\\\nb', () => {});\n".into(),
+        }]);
+        let results = parse_tap_output(LOOPED_TAP);
+        // The error message's own `location:` line is not the test's.
+        assert_eq!(results[0].location.as_deref(), Some("/ws/src/s.test.mjs:2:3"));
+        let lines: Vec<Option<u32>> = catalog_entries(&catalog, &results).iter().map(|entry| entry.map(|entry| entry.line)).collect();
+        assert_eq!(lines, [Some(2), Some(2), Some(4)]);
     }
 }
 
