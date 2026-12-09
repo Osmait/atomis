@@ -18,6 +18,21 @@ function ignoredPaths(event) {
 	return JSON.parse(raw[1]);
 }
 
+function dockerPaths(event) {
+	const block = eventConfig(docker, event);
+	return [...block.matchAll(/^      - (.+)$/gm)].map((match) => match[1].replace(/^"(.*)"$/, "$1"));
+}
+
+// GitHub's `paths`: the last pattern that matches a file decides.
+function dockerBuilds(event, path) {
+	let included = false;
+	for (const pattern of dockerPaths(event)) {
+		const negated = pattern.startsWith("!");
+		if (matchesGlob(path, negated ? pattern.slice(1) : pattern)) included = !negated;
+	}
+	return included;
+}
+
 for (const event of ["push", "pull_request"]) {
 	const ignored = ignoredPaths(event);
 	const runs = (paths) => paths.some((path) => !ignored.some((glob) => matchesGlob(path, glob)));
@@ -49,18 +64,33 @@ for (const event of ["push", "pull_request"]) {
 		assert.equal(runs(["apps/web/src/old.ts", "docs/archived.md"]), true);
 	});
 
-	test(`${event}: Docker validates its configuration, its own workflow and its smoke test`, () => {
-		const block = eventConfig(docker, event);
-		const paths = [...block.matchAll(/^      - (.+)$/gm)].map((match) => match[1]);
-		assert.deepEqual(paths, [
-			"Dockerfile",
-			".dockerignore",
-			".github/workflows/docker.yml",
-			"scripts/image-smoke.mjs",
-		]);
+	const dockerRuns = (path) => dockerBuilds(event, path);
+
+	test(`${event}: Docker builds the image for everything the image is built from`, () => {
+		for (const path of [
+			"Dockerfile", ".dockerignore", ".github/workflows/docker.yml", "scripts/image-smoke.mjs",
+			"deploy/atomis-entrypoint.sh", "railway.json", "apps/server-rs/src/main.rs", "apps/server-rs/Cargo.toml",
+			"apps/web/src/app/App.tsx", "apps/desktop/package.json", "packages/protocol/src/index.ts",
+			"zig/runtime.zig", "rust/runtime/lib.rs", "rust/session-template/Cargo.toml", "go/runtime/runtime.go",
+			"python/instrumenter/instrument.py", "ts/instrumenter/instrument.mjs", "cfamily/runtime/atomis_runtime.hpp",
+			"package.json", "pnpm-lock.yaml", "build.zig", "build.zig.zon", "scripts/rust-build.mjs",
+			"rust/instrumenter/vendor/syn/README.md", "rust/instrumenter/.cargo/config.toml", "new-language/runtime/source.ext",
+		]) {
+			assert.equal(dockerRuns(path), true, path);
+		}
+	});
+
+	test(`${event}: Docker skips what the image never sees`, () => {
+		for (const path of [
+			"README.md", "SECURITY.md", "LICENSE", "docs/protocols.md", "tests/e2e/atomis.spec.ts",
+			"bench/baseline.json", "demos/README.md", "apps/desktop/src-tauri/src/lib.rs", ".github/workflows/ci.yml",
+		]) {
+			assert.equal(dockerRuns(path), false, path);
+		}
 	});
 }
 
 test("push and pull request filters stay consistent", () => {
 	assert.deepEqual(ignoredPaths("push"), ignoredPaths("pull_request"));
+	assert.deepEqual(dockerPaths("push"), dockerPaths("pull_request"));
 });
