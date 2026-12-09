@@ -4,6 +4,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Dependency, Language } from "@atomis/protocol";
 import { recoveryDependencies, useSessionLifecycle } from "./useSessionLifecycle.js";
 import type { Settings } from "../../shared/stores/settings.js";
+import { loadActiveWorkspace, saveActiveWorkspace } from "../../shared/stores/workspaces.js";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear(); });
 
@@ -103,4 +104,68 @@ test("a persistent workspace keeps its own Input and manifest", async()=>{
   vi.stubGlobal("fetch",fetch);
   await act(()=>rendered.result.current.recoverSession(false));
   expect(JSON.parse(fetch.mock.calls[0]?.[1].body)).toEqual({language:"py",workspace:"original-workspace"});
+});
+
+const unknownWorkspace = {ok:false,status:500,json:()=>Promise.resolve({error:"Unknown workspace"})};
+const serverDown = {ok:false,status:503,json:()=>Promise.reject(new SyntaxError("not JSON"))};
+
+test("a boot that fails for another reason keeps the stored workspace", async()=>{
+  const {rendered, options}=mount();
+  options.sessionRef.current = undefined;
+  saveActiveWorkspace("my-work");
+  const fetch=vi.fn().mockResolvedValue(serverDown);vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.boot();});
+  await vi.waitFor(()=>expect(options.setStartupError).toHaveBeenCalledWith("Session creation failed (503)"));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(loadActiveWorkspace()).toBe("my-work");
+  expect(options.setSession).not.toHaveBeenCalled();
+});
+
+test("a boot into a workspace that is gone forgets it and opens scratch", async()=>{
+  const {rendered, options}=mount();
+  options.sessionRef.current = undefined;
+  saveActiveWorkspace("deleted");
+  const created={sessionId:"new",language:"py",documentUri:"file:///new/main.py",initialSource:""};
+  const fetch=vi.fn().mockResolvedValueOnce(unknownWorkspace).mockResolvedValueOnce({ok:true,json:()=>Promise.resolve(created)});
+  vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.boot();});
+  await vi.waitFor(()=>expect(options.setSession).toHaveBeenCalledWith(created));
+  expect(JSON.parse(fetch.mock.calls[1]?.[1].body).workspace).toBeUndefined();
+  expect(loadActiveWorkspace()).toBeUndefined();
+});
+
+test("a failed switch reports it instead of opening scratch", async()=>{
+  const {rendered, options}=mount();
+  const fetch=vi.fn().mockResolvedValue(unknownWorkspace);vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.switchToWorkspace("deleted");});
+  await vi.waitFor(()=>expect(options.onSwitchFailed).toHaveBeenCalledWith("Session creation failed (500): Unknown workspace"));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(options.setSession).not.toHaveBeenCalled();
+  expect(loadActiveWorkspace()).toBeUndefined();
+});
+
+test("a switch that fails for another reason keeps the workspace to retry", async()=>{
+  const {rendered, options}=mount();
+  const fetch=vi.fn().mockResolvedValue(serverDown);vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.switchToWorkspace("my-work");});
+  await vi.waitFor(()=>expect(options.onSwitchFailed).toHaveBeenCalledWith("Session creation failed (503)"));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(loadActiveWorkspace()).toBe("my-work");
+});
+
+test("a stale failure never clears the workspace a newer switch opened", async()=>{
+  const {rendered, options}=mount();
+  let readBody: ((body: {error: string}) => void) | undefined;
+  const goneLater = {ok:false,status:404,json:()=>new Promise<{error: string}>((resolve)=>{readBody=resolve;})};
+  const created={sessionId:"new",language:"py",documentUri:"file:///new/main.py",initialSource:"",workspace:{id:"b",name:"B"}};
+  const fetch=vi.fn().mockResolvedValueOnce(goneLater).mockResolvedValueOnce({ok:true,json:()=>Promise.resolve(created)});
+  vi.stubGlobal("fetch",fetch);
+  act(()=>{rendered.result.current.switchToWorkspace("deleted");});
+  await vi.waitFor(()=>expect(fetch).toHaveBeenCalledTimes(1));
+  act(()=>{rendered.result.current.switchToWorkspace("b");});
+  await vi.waitFor(()=>expect(options.setSession).toHaveBeenCalledWith(created));
+  await act(async()=>{readBody?.({error:"Unknown workspace"}); await Promise.resolve();});
+  expect(loadActiveWorkspace()).toBe("b");
+  expect(options.onSwitchFailed).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(2);
 });

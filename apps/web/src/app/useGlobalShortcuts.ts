@@ -16,6 +16,35 @@ interface GlobalShortcutOptions {
 }
 
 /**
+ * Apple keyboards: there ⌘ is the app's modifier, and Ctrl+letter belongs to
+ * text editing (Ctrl+K kills to the end of the line, Ctrl+T transposes, …).
+ */
+function isApplePlatform(): boolean {
+	const platform =
+		(navigator as Navigator & { userAgentData?: { platform?: string } })
+			.userAgentData?.platform ?? navigator.platform;
+	return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+/**
+ * A text field of the page's own — an input, textarea or contenteditable —
+ * as opposed to Monaco, whose hidden textarea is where the chords are meant
+ * to work.
+ */
+function isPlainTextField(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	if (target.closest(".monaco-editor")) return false;
+	return (
+		target instanceof HTMLInputElement ||
+		target instanceof HTMLTextAreaElement ||
+		target.isContentEditable
+	);
+}
+
+/** Letter chords a text field may want for itself: left alone there. */
+const TEXT_FIELD_KEYS: ReadonlySet<string> = new Set(["b", "j", "k", "s", "t"]);
+
+/**
  * The Ctrl/Cmd chords: ⌘↵ run, ⌘. zen, ⌘B tree, ⌘J terminal, ⌘K palette,
  * ⌘S format, ⌘T tests drawer, ⌘, settings, ⌘1–5 inline-value format —
  * plus Escape closing the palette.
@@ -40,9 +69,13 @@ export function useGlobalShortcuts(options: GlobalShortcutOptions): void {
 				closePalette();
 				return;
 			}
-			const mod = event.metaKey || event.ctrlKey;
+			// The palette answers its own keys — ⌘↵ there opens the chosen
+			// file beside the current one, it does not run.
+			if (paletteOpenRef.current) return;
+			const mod = isApplePlatform() ? event.metaKey : event.ctrlKey;
 			if (!mod) return;
 			const key = event.key.toLowerCase();
+			if (TEXT_FIELD_KEYS.has(key) && isPlainTextField(event.target)) return;
 			const claim = (): void => {
 				event.preventDefault();
 				event.stopPropagation();

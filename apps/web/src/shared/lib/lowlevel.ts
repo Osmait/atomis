@@ -62,12 +62,14 @@ const C_WIDTHS: Record<string, number> = {
  * Infers the bit width of an integer type from its language-level name
  * (`u8`, `i32`, `uint16_t`, `long`, `int32`, …). Bare `int`/`uint` are
  * 64-bit in Go and 32-bit in the C family, so the caller passes the file's
- * language to disambiguate. Returns undefined for non-integer types.
+ * language to disambiguate. Returns undefined for non-integer types, and
+ * for Python, whose `int` has no width at all (see isUnboundedInt).
  */
 export function bitsForType(
 	typeName: string,
 	language?: string,
 ): number | undefined {
+	if (language === "py") return undefined;
 	const name = typeName.trim();
 	const zigRust = ZIG_RUST_INT.exec(name);
 	if (zigRust?.[1]) {
@@ -85,6 +87,15 @@ export function bitsForType(
 	return C_WIDTHS[name];
 }
 
+/**
+ * True for an integer type with no fixed width — Python's `int`. Its values
+ * still re-format in another base, but signed (`-0x1`), never as the two's
+ * complement of some width it does not have.
+ */
+export function isUnboundedInt(typeName: string, language?: string): boolean {
+	return language === "py" && typeName.trim() === "int";
+}
+
 /** Unsigned integer types whose names do not start with `u`. */
 const UNSIGNED_NAMES: ReadonlySet<string> = new Set([
 	"size_t",
@@ -100,8 +111,28 @@ export function typeIsSigned(typeName: string): boolean {
 	return !name.startsWith("u");
 }
 
+/** Groups digits from the right, as numbers are read: 0b10_1011. */
 const group = (text: string, size: number): string =>
-	text.replaceAll(new RegExp(`(.{${size}})(?=.)`, "g"), "$1_");
+	text.replaceAll(new RegExp(`\\B(?=(?:.{${size}})+$)`, "g"), "_");
+
+/** True when the value has a representation in `bits` bits, signed or not. */
+function fitsWidth(value: bigint, bits: number): boolean {
+	return value >= -(1n << BigInt(bits - 1)) && value < 1n << BigInt(bits);
+}
+
+/** A base other than decimal, written with its sign: -0x2A, never 0x-2A. */
+function formatSigned(value: bigint, fmt: ValueFmt): string {
+	const sign = value < 0n ? "-" : "";
+	const magnitude = value < 0n ? -value : value;
+	if (fmt === "hex") return `${sign}0x${magnitude.toString(16).toUpperCase()}`;
+	if (fmt === "bin") return `${sign}0b${group(magnitude.toString(2), 4)}`;
+	if (fmt === "oct") return `${sign}0o${magnitude.toString(8)}`;
+	if (fmt === "chr")
+		return value >= 32n && value < 127n
+			? `'${String.fromCodePoint(Number(value))}'`
+			: `${sign}\\x${magnitude.toString(16)}`;
+	return value.toString();
+}
 
 function unsignedValue(value: bigint, bits: number): bigint {
 	return value < 0n ? value + (1n << BigInt(bits)) : value;
@@ -110,14 +141,18 @@ function unsignedValue(value: bigint, bits: number): bigint {
 /**
  * Formats an integer in the selected base. Mirrors the design's `fmtVal`:
  * negatives render via two's complement in hex/bin/oct/chr, hex pads to the
- * type width, and bin groups nibbles with `_`.
+ * type width, and bin groups nibbles with `_`. With no width (Python's int),
+ * or a value the width cannot hold, there is no two's complement to show:
+ * the value renders signed instead.
  */
 export function formatInt(
 	value: bigint,
 	bits: number | undefined,
 	fmt: ValueFmt,
 ): string {
-	const width = bits ?? 32;
+	if (bits === undefined || !fitsWidth(value, bits))
+		return formatSigned(value, fmt);
+	const width = bits;
 	const unsigned = unsignedValue(value, width);
 	if (fmt === "hex")
 		return `0x${unsigned
@@ -255,6 +290,7 @@ export function displayPreview(
 	// Only reformat when the TYPE is a known integer: a pointer's 0x… address
 	// or an opaque numeric preview must never be rebased.
 	const width = value.bits ?? bitsForType(value.typeName, language);
-	if (width === undefined) return value.preview;
+	if (width === undefined && !isUnboundedInt(value.typeName, language))
+		return value.preview;
 	return formatInt(parsed, width, fmt);
 }

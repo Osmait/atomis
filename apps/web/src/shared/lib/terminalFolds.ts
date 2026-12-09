@@ -19,6 +19,12 @@ export interface TerminalEntry {
 	 * collapses mid-stream. The seq never changes.
 	 */
 	seq?: number;
+	/**
+	 * The seq of the first entry in the unbroken streak of lines from this
+	 * entry's statement — a loop trace's start. Stamped on arrival (see
+	 * appendOutput), so it outlives that first entry leaving the buffer.
+	 */
+	traceStart?: number;
 	sourceLocation?: TerminalSourceLocation;
 }
 
@@ -38,6 +44,33 @@ function sourceKey(entry: TerminalEntry): string | undefined {
 	const location = entry.sourceLocation;
 	if (!location) return undefined;
 	return `${location.path ?? "src/main.zig"}:${location.line}:${location.column}`;
+}
+
+/** How many entries the terminal keeps; older ones drop from the front. */
+export const OUTPUT_LIMIT = 500;
+
+/**
+ * Appends an entry to the output buffer, keeping the last OUTPUT_LIMIT.
+ * An entry from the same statement as the one before it carries that
+ * streak's traceStart: once a long trace's first line slides out of the
+ * window, its fold still knows where it began, and keeps its key (and so
+ * its open state).
+ */
+export function appendOutput(
+	buffer: readonly TerminalEntry[],
+	entry: TerminalEntry,
+): TerminalEntry[] {
+	const previous = buffer.at(-1);
+	const key = sourceKey(entry);
+	const continues =
+		key !== undefined && previous !== undefined && sourceKey(previous) === key;
+	const traceStart = continues
+		? (previous.traceStart ?? previous.seq)
+		: entry.seq;
+	return [
+		...buffer,
+		traceStart === undefined ? entry : { ...entry, traceStart },
+	].slice(-OUTPUT_LIMIT);
 }
 
 /**
@@ -78,10 +111,11 @@ export function groupOutput(
 				const start = index;
 				rows.push({
 					kind: "fold",
-					// Keyed by the first entry's seq, not its buffer index:
-					// the index shifts every time the 500-entry window slides,
-					// which re-mounted the fold and collapsed it mid-stream.
-					key: `loop:${key}:${entry.seq ?? start}`,
+					// Keyed by where the trace began, not its buffer index nor
+					// its first visible entry: both change as the 500-entry
+					// window slides, which re-mounted the fold and collapsed
+					// it mid-stream.
+					key: `loop:${key}:${entry.traceStart ?? entry.seq ?? start}`,
 					label: `trace · ${key}${loopSuffix}`,
 					entries: entries
 						.slice(start, end)

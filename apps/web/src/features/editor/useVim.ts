@@ -87,9 +87,11 @@ export function useVim(options: VimOptions) {
 			setEnabled(next);
 			saveVimMode(next);
 			attach();
-			editorRef.current?.focus();
+			// No editor.focus() here: the switch lives in Settings, which
+			// stays open — focus belongs in the dialog, and goes back to the
+			// editor when it closes.
 		},
-		[attach, editorRef],
+		[attach],
 	);
 
 	/**

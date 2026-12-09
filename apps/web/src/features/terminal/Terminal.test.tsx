@@ -121,6 +121,42 @@ describe("Terminal", () => {
 		expect(handlers.onTab).toHaveBeenCalledWith("runtime");
 	});
 
+	it("focuses the first menu item on open and walks items with arrows", () => {
+		renderTerminal();
+		fireEvent.click(screen.getByLabelText("Terminal options"));
+		const items = screen.getAllByRole("menuitem");
+		const first = items[0] as HTMLElement;
+		const last = items.at(-1) as HTMLElement;
+		expect(document.activeElement).toBe(first);
+
+		const menu = screen.getByRole("menu");
+		fireEvent.keyDown(menu, { key: "ArrowDown" });
+		expect(document.activeElement).toBe(items[1]);
+		fireEvent.keyDown(menu, { key: "ArrowUp" });
+		fireEvent.keyDown(menu, { key: "ArrowUp" });
+		expect(document.activeElement).toBe(last);
+		fireEvent.keyDown(menu, { key: "Home" });
+		expect(document.activeElement).toBe(first);
+	});
+
+	it("returns focus to the ⋮ button when Escape closes the menu", () => {
+		renderTerminal();
+		const trigger = screen.getByLabelText("Terminal options");
+		fireEvent.click(trigger);
+		expect(screen.getByRole("menu")).toBeTruthy();
+		fireEvent.keyDown(window, { key: "Escape" });
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(document.activeElement).toBe(trigger);
+	});
+
+	it("leaves focus alone when a click elsewhere closes the menu", () => {
+		renderTerminal();
+		fireEvent.click(screen.getByLabelText("Terminal options"));
+		fireEvent.pointerDown(document.body);
+		expect(screen.queryByRole("menu")).toBeNull();
+		expect(document.activeElement).not.toBe(screen.getByLabelText("Terminal options"));
+	});
+
 	it("offers the Input view in the menu and shows it", () => {
 		const handlers = renderTerminal();
 		fireEvent.click(screen.getByLabelText("Terminal options"));

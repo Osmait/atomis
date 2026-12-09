@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { groupOutput, type TerminalEntry } from "./terminalFolds.js";
+import {
+	appendOutput,
+	groupOutput,
+	OUTPUT_LIMIT,
+	type TerminalEntry,
+} from "./terminalFolds.js";
 
 function line(
 	chunk: string,
@@ -109,6 +114,35 @@ describe("groupOutput", () => {
 		const after = firstFoldKey(entries.slice(1));
 		expect(before).toBe("loop:src/main.zig:4:9:11");
 		expect(after).toBe(before);
+	});
+
+	it("keeps a loop fold's key once its first line leaves the buffer", () => {
+		// A trace longer than the buffer: its first entries are evicted
+		// while it is still streaming, and the fold must not snap shut.
+		let buffer: TerminalEntry[] = appendOutput([], line("inicio\n", { seq: 1 }));
+		for (let seq = 2; seq < 10; seq++)
+			buffer = appendOutput(buffer, loopLine(`iter ${seq}\n`, seq, seq));
+		const before = firstFoldKey(buffer);
+		expect(before).toBe("loop:src/main.zig:4:9:2");
+
+		for (let seq = 10; seq < OUTPUT_LIMIT + 50; seq++)
+			buffer = appendOutput(buffer, loopLine(`iter ${seq}\n`, seq, seq));
+		expect(buffer).toHaveLength(OUTPUT_LIMIT);
+		expect(buffer[0]?.seq).toBeGreaterThan(2);
+		expect(firstFoldKey(buffer)).toBe(before);
+	});
+
+	it("starts a new trace after a line from elsewhere", () => {
+		let buffer: TerminalEntry[] = [];
+		for (let seq = 1; seq <= 4; seq++)
+			buffer = appendOutput(buffer, loopLine("a\n", seq, seq));
+		buffer = appendOutput(buffer, line("between\n", { seq: 5 }));
+		for (let seq = 6; seq <= 9; seq++)
+			buffer = appendOutput(buffer, loopLine("b\n", seq, seq));
+		const keys = groupOutput(buffer).flatMap((row) =>
+			row.kind === "fold" ? [row.key] : [],
+		);
+		expect(keys).toEqual(["loop:src/main.zig:4:9:1", "loop:src/main.zig:4:9:6"]);
 	});
 
 	it("keeps panic fold keys stable while the buffer window slides", () => {

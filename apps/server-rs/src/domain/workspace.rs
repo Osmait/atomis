@@ -78,6 +78,24 @@ pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
     serde_json::from_str(&raw).ok()
 }
 
+/// The meta of a workspace a session is opening. "Unknown workspace" only
+/// when its directory is confirmed absent: the client forgets a workspace
+/// on that answer, so a meta that is merely unreadable for a moment (a
+/// permission hiccup, a disk error) must say something it can retry.
+pub async fn open_meta(dir: &Path) -> Result<WorkspaceMeta, String> {
+    if let Some(meta) = read_meta(dir).await {
+        return Ok(meta);
+    }
+    // No directory, or a directory with no metadata at all (a delete that
+    // stopped halfway): gone, and the client may forget it. A metadata file
+    // that is there but cannot be read or parsed right now is retryable —
+    // answering "gone" would make the client drop a workspace that exists.
+    match tokio::fs::try_exists(dir.join(META_FILE)).await {
+        Ok(false) => Err("Unknown workspace".into()),
+        _ => Err("Workspace metadata unreadable".into()),
+    }
+}
+
 pub async fn write_meta(dir: &Path, meta: &WorkspaceMeta) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
     // Write then rename, like preferences: a concurrent `list()` reads the
@@ -271,6 +289,31 @@ mod tests {
             assert!(read_meta(&dir).await.is_some(), "meta must always parse");
         }
         writer.await.unwrap();
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_workspace_is_an_unknown_workspace() {
+        let dir = std::env::temp_dir().join(format!("atomis-open-{}", crate::util::random_hex(8)));
+        assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
+
+        // A directory with no metadata at all is what a half-finished
+        // delete leaves: gone too.
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        assert_eq!(open_meta(&dir).await.unwrap_err(), "Unknown workspace");
+        // Metadata there but unreadable: retryable, never "gone".
+        tokio::fs::write(dir.join(META_FILE), b"{ torn").await.unwrap();
+        assert_eq!(open_meta(&dir).await.unwrap_err(), "Workspace metadata unreadable");
+
+        let meta = WorkspaceMeta {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            name: "ok".into(),
+            language: crate::protocol::Language::Zig,
+            created_at: 1,
+            updated_at: 1,
+        };
+        write_meta(&dir, &meta).await.unwrap();
+        assert_eq!(open_meta(&dir).await.unwrap().name, "ok");
         tokio::fs::remove_dir_all(&dir).await.unwrap();
     }
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	type CreateSessionResponse,
 	type Language,
@@ -76,6 +77,32 @@ interface QueuedMessage {
 	baseRevision?: number;
 }
 
+/**
+ * Why the server would refuse an edit, as a status line, or undefined if
+ * it would not: past its 1 MiB source limit, or past its frame limit
+ * (ws/runtime.rs), which it measures on the whole JSON frame in UTF-8 and
+ * answers by closing the socket. The frame is the one
+ * that bites unseen: JSON escaping makes up to six bytes of one character
+ * (`\u0001`), so a source well inside 1 MiB can still overflow it.
+ */
+export function runtimeLimitRefusal(
+	message: QueuedMessage,
+): string | undefined {
+	const source = message.source ?? "";
+	// No character costs more than six bytes in either measure: below this
+	// neither limit is in reach, and typing in an ordinary file skips the
+	// encoding (a copy of the whole file per keystroke).
+	if (source.length * 6 <= MAX_SOURCE_BYTES) return undefined;
+	const encoder = new TextEncoder();
+	if (encoder.encode(source).length > MAX_SOURCE_BYTES)
+		return "File exceeds 1 MiB — edits stay local until it shrinks";
+	// Under 1 MiB, yet too big once escaped: saying "exceeds 1 MiB" here
+	// would be false, and point at the wrong thing to change.
+	if (encoder.encode(JSON.stringify(message)).length > MAX_RUNTIME_MESSAGE_BYTES)
+		return "File too large to send (control characters escape to several bytes each) — edits stay local until it shrinks";
+	return undefined;
+}
+
 interface RuntimeSocketOptions {
 	session: CreateSessionResponse | undefined;
 	handleRuntimeEvent: (event: RuntimeServerEvent) => void;
@@ -128,6 +155,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
 	const unacknowledgedRef = useRef(new Map<number, QueuedMessage>());
+	/** Per path, the version of its last update refused here for size. */
+	const refusedRef = useRef(new Map<string, number>());
 	const recoveringRef = useRef(false);
 	const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
 		undefined,
@@ -148,6 +177,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		refusedRef.current.clear();
 	}, [session]);
 
 	const sendRuntime = useCallback(
@@ -159,20 +189,21 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// must preserve (or report as too large), never silently discard.
 			if (QUEUEABLE.has(typed.type ?? "") && typed.version !== undefined)
 				unacknowledgedRef.current.set(typed.version, typed);
-			if (typed.type === "document.update") {
-				const source = typed.source ?? "";
-				// The server closes the socket outright past its frame limit,
-				// and the reconnect would push the same oversized source
-				// again: a silent forever-loop. Refuse here, visibly.
-				if (
-					source.length > MAX_SOURCE_BYTES / 3 &&
-					new TextEncoder().encode(source).length > MAX_SOURCE_BYTES
-				) {
-					setStatus(
-						"File exceeds 1 MiB — edits stay local until it shrinks",
-					);
-					return;
-				}
+			// The server closes the socket outright past its frame limit,
+			// and the reconnect would push the same oversized source again:
+			// a silent forever-loop. Refuse here, visibly.
+			const refusal =
+				typed.type === "document.update" ? runtimeLimitRefusal(typed) : undefined;
+			if (refusal) {
+				// Only the latest refused snapshot of a file is unsaved work:
+				// the earlier ones were never sent, so nothing would ever
+				// acknowledge them, and each holds a whole copy of the file.
+				const path = typed.path ?? "";
+				const earlier = refusedRef.current.get(path);
+				if (earlier !== undefined && earlier !== typed.version) unacknowledgedRef.current.delete(earlier);
+				if (typed.version !== undefined) refusedRef.current.set(path, typed.version);
+				setStatus(refusal);
+				return;
 			}
 			const socket = runtimeRef.current;
 			if (socket?.readyState === WebSocket.OPEN) {
@@ -463,6 +494,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		retryRef.current = 0;
 		pendingRef.current = [];
 		unacknowledgedRef.current.clear();
+		refusedRef.current.clear();
 		if (retryTimerRef.current !== undefined) {
 			clearTimeout(retryTimerRef.current);
 			retryTimerRef.current = undefined;

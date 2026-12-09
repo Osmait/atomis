@@ -139,6 +139,7 @@ export function FileTree(props: FileTreeProps): React.JSX.Element {
 			>
 				<div className="tree-root">
 					<button
+						aria-expanded={!props.srcCollapsed}
 						className="tree-root-toggle"
 						onClick={props.onToggleSrc}
 						title={props.srcCollapsed ? "Expand src" : "Collapse src"}
@@ -279,6 +280,7 @@ export function FileTree(props: FileTreeProps): React.JSX.Element {
 										}}
 									>
 										<button
+											aria-expanded={!row.collapsed}
 											className="tree-folder"
 											onClick={() => props.onToggleFolder(row.path)}
 											title={row.path}

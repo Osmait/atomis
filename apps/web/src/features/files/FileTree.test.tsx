@@ -82,6 +82,30 @@ describe("FileTree", () => {
 		expect(handlers.onToggleFolder).toHaveBeenCalledWith("utils");
 	});
 
+	it("tells assistive tech whether each folder is open", () => {
+		renderTree({
+			rows: [
+				{ ...rows[0], collapsed: true } as TreeRow,
+				{
+					kind: "folder",
+					path: "lib",
+					name: "lib",
+					depth: 0,
+					collapsed: false,
+					fails: 0,
+					pending: false,
+				},
+			],
+		});
+		expect(screen.getByTitle("utils").getAttribute("aria-expanded")).toBe(
+			"false",
+		);
+		expect(screen.getByTitle("lib").getAttribute("aria-expanded")).toBe("true");
+		expect(
+			screen.getByTitle("Collapse src").getAttribute("aria-expanded"),
+		).toBe("true");
+	});
+
 	it("hides every row while src is collapsed", () => {
 		renderTree({ srcCollapsed: true });
 		expect(screen.queryByLabelText("main.zig")).toBeNull();
