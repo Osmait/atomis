@@ -295,6 +295,7 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
             break;
         }
         let mutation_version = message.mutation_version();
+        let file_operation = message.is_file_operation();
         if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, message).await {
             let _ = outbox_tx.send(ServerEvent::ServerError {
                 recoverable: true,
@@ -302,7 +303,10 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
                 details: None,
             });
             if let Some(document_version) = mutation_version {
-                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version });
+                // A workspace's store was refreshed under the edit lock
+                // before the operation was tried: current enough to undo by.
+                let files = if file_operation { Some(session.current().await.files) } else { None };
+                let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version, files });
             }
         }
     }
@@ -668,7 +672,12 @@ async fn handle_message(
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
                 let _ = outbox.send(ServerEvent::DocumentConflict { path: path.clone(), revision: conflict.current });
                 if let Some((version, ..)) = &mutation {
-                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: *version });
+                    let files = if message.is_file_operation() {
+                        session.refresh_files().await.ok().map(|snapshot| snapshot.files)
+                    } else {
+                        None
+                    };
+                    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: *version, files });
                 }
                 return Ok(());
             }

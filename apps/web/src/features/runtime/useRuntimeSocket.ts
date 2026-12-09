@@ -10,7 +10,7 @@ import {
 } from "@atomis/protocol";
 import type { LspClient } from "../editor/lsp/LspClient.js";
 import { apiFetch, websocketUrl } from "../../shared/api/client.js";
-import type { ProjectFilesReader } from "../../shared/types.js";
+import type { ProjectFile, ProjectFilesReader } from "../../shared/types.js";
 import type { Settings } from "../../shared/stores/settings.js";
 
 /** Longest gap between reconnection attempts. */
@@ -68,6 +68,8 @@ const QUEUEABLE = new Set([
 	"workspace.reset",
 ]);
 const QUEUE_LIMIT = 256;
+/** Applied locally before the server answers, and undone if it refuses. */
+const FILE_OPERATIONS = new Set(["file.create", "file.rename", "file.delete"]);
 
 interface QueuedMessage {
 	type?: string;
@@ -406,6 +408,18 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					? { ...afterOpen.run, version: versionRef.current }
 					: afterOpen.run));
 		});
+		/** A catalog with the local text the server does not have kept in
+		 * it: unconfirmed, too large to send, or refused. */
+		const keepLocalWork = (files: ProjectFile[]): ProjectFile[] => {
+			const dirty = new Set([
+				...unacknowledgedRef.current.values(),
+				...localOnlyRef.current.values(),
+				...conflictedRef.current.values(),
+			].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
+			if (dirty.size === 0) return files;
+			const local = filesRef.current.filter(file => dirty.has(file.path));
+			return [...files.filter(file => !dirty.has(file.path)), ...local];
+		};
 		socket.addEventListener("message", (message) => {
 			if (disposed || runtimeRef.current !== socket) return;
 			try {
@@ -432,22 +446,28 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 					unacknowledgedRef.current.delete(event.documentVersion);
 					if (refused?.type === "document.update" && refused.path !== undefined)
 						conflictedRef.current.set(refused.path, refused);
+					// A create, rename or delete applied ahead of the answer:
+					// the file it made is a phantom, the one it removed is
+					// still there. Nothing held under the phantom's name is
+					// unsaved work — every edit of it is refused in turn — so
+					// the catalog that came along undoes it.
+					if (refused === undefined || !FILE_OPERATIONS.has(refused.type ?? "")) return;
+					const phantom = refused.type === "file.rename" ? refused.newPath : refused.type === "file.create" ? refused.path : undefined;
+					if (phantom !== undefined) {
+						localOnlyRef.current.delete(phantom);
+						conflictedRef.current.delete(phantom);
+						for (const [version, pending] of unacknowledgedRef.current)
+							if (pending.type === "document.update" && pending.path === phantom)
+								unacknowledgedRef.current.delete(version);
+					}
+					if (event.files === undefined) return;
+					handleRuntimeEvent({ ...event, files: keepLocalWork(event.files) });
 					return;
 				}
 				// A catalog (a peer's change, or the one answering a replay)
-				// must not throw away local text the server does not have:
-				// unconfirmed, too large to send, or refused.
-				if (event.type === "project.changed" || event.type === "project.files") {
-					const dirty = new Set([
-						...unacknowledgedRef.current.values(),
-						...localOnlyRef.current.values(),
-						...conflictedRef.current.values(),
-					].flatMap(item => [item.path, item.newPath].filter((path): path is string => path !== undefined)));
-					if (dirty.size > 0) {
-						const local = filesRef.current.filter(file => dirty.has(file.path));
-						event.files = [...event.files.filter(file => !dirty.has(file.path)), ...local];
-					}
-				}
+				// must not throw away local text the server does not have.
+				if (event.type === "project.changed" || event.type === "project.files")
+					event.files = keepLocalWork(event.files);
 				handleRuntimeEvent(event);
 			} catch (error) {
 				setStatus(

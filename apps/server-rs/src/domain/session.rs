@@ -363,6 +363,31 @@ impl Session {
         Ok(snapshot.clone())
     }
 
+    /// Refuses a create or rename onto anything already on disk at `path`:
+    /// a file outside the catalog (binary, past the cap), a directory, or —
+    /// on a case-insensitive file system — another file spelled
+    /// differently, which the rename would silently replace. `moving` is a
+    /// rename's source: finding that very file is a case-only rename of it,
+    /// and allowed.
+    fn assert_vacant(&self, path: &str, moving: Option<&str>) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let target = self.source_root.join(path);
+        match std::fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("src/{path}: {error}")),
+            Ok(found) => {
+                let same = moving
+                    .and_then(|from| std::fs::symlink_metadata(self.source_root.join(from)).ok())
+                    .is_some_and(|source| source.dev() == found.dev() && source.ino() == found.ino());
+                if same {
+                    Ok(())
+                } else {
+                    Err(format!("Something already exists at src/{path}"))
+                }
+            }
+        }
+    }
+
     /// Through `beneath`: the program can swap any directory of its own
     /// workspace for a symlink, and the server must not follow it.
     async fn atomic_write(&self, path: &str, source: &str) -> Result<(), String> {
@@ -406,9 +431,10 @@ impl Session {
                 "A project can contain at most {MAX_PROJECT_FILES} files"
             ));
         }
-        if snapshot.files.iter().any(|f| f.path == path) {
-            return Err(format!("File already exists: {path}"));
+        if let Some(conflict) = path_conflict(&snapshot.files, path, None) {
+            return Err(conflict);
         }
+        self.assert_vacant(path, None)?;
         let mut files = snapshot.files.clone();
         files.push(self.project_file(path, source.to_string()));
         Self::assert_project_size(&files)?;
@@ -430,9 +456,10 @@ impl Session {
         let Some(current) = snapshot.files.iter().find(|f| f.path == path).cloned() else {
             return Err(format!("File does not exist: {path}"));
         };
-        if snapshot.files.iter().any(|f| f.path == new_path) {
-            return Err(format!("File already exists: {new_path}"));
+        if let Some(conflict) = path_conflict(&snapshot.files, new_path, Some(path)) {
+            return Err(conflict);
         }
+        self.assert_vacant(new_path, Some(path))?;
         beneath::rename(&self.root, &self.source_root.join(path), &self.source_root.join(new_path))
             .await
             .map_err(|e| e.to_string())?;
@@ -474,6 +501,35 @@ impl Session {
             .collect();
         self.commit(&mut snapshot, version, files)
     }
+}
+
+/// A path as a case-insensitive file system (macOS, Windows) compares it:
+/// `Main.py` and `main.py` are one file there, and a create or rename that
+/// only the case tells apart replaces the other.
+fn folded(path: &str) -> String {
+    path.to_lowercase()
+}
+
+/// Why no new or renamed file can take `path`, given the files the store
+/// holds: one of them already is it (in any case), lives under it as a
+/// folder, or is a file where `path` needs a folder. `renaming` is the file
+/// being renamed, which may take a case variant of its own name.
+fn path_conflict(files: &[ProjectFile], path: &str, renaming: Option<&str>) -> Option<String> {
+    let target = folded(path);
+    let as_folder = format!("{target}/");
+    for file in files {
+        let existing = folded(&file.path);
+        if existing == target && renaming != Some(file.path.as_str()) {
+            return Some(format!("File already exists: {}", file.path));
+        }
+        if existing.starts_with(&as_folder) {
+            return Some(format!("{path} is a folder"));
+        }
+        if target.starts_with(&format!("{existing}/")) {
+            return Some(format!("{} is a file, not a folder", file.path));
+        }
+    }
+    None
 }
 
 /// How many destroyed sessions are remembered per workspace for a
@@ -1326,6 +1382,60 @@ mod big_workspace_tests {
         assert!(snapshot.files.len() <= MAX_PROJECT_FILES);
         session.update(version + 1, "main.zig", "pub fn main() void {}\n").await.expect("save");
         assert!(src.join("main.zig").exists());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod file_conflict_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn creates_and_renames_never_land_on_another_file() {
+        let root = std::env::temp_dir().join(format!("atomis-conflict-{}", random_hex(8)));
+        let src = root.join("src");
+        tokio::fs::create_dir_all(src.join("lib")).await.unwrap();
+        for (path, source) in [("main.zig", "main"), ("lib/a.zig", "a"), ("util.zig", "util")] {
+            tokio::fs::write(src.join(path), source).await.unwrap();
+        }
+        // Not a source (binary), so never in the store: still a file.
+        tokio::fs::write(src.join("blob.bin"), [0xff, 0x00]).await.unwrap();
+        let session = super::big_workspace_tests::workspace_session(
+            &root,
+            &[("main.zig", "main"), ("lib/a.zig", "a"), ("util.zig", "util")],
+        );
+        let mut version = 1;
+        let mut next = || {
+            version += 1;
+            version
+        };
+
+        // A folder of the project, and a path through a file: pre-fix the
+        // write failed with EISDIR / ENOTDIR only after the client applied it.
+        let error = session.create_file(next(), "lib", "").await.unwrap_err();
+        assert!(error.contains("is a folder"), "{error}");
+        let error = session.create_file(next(), "main.zig/x.zig", "").await.unwrap_err();
+        assert!(error.contains("is a file"), "{error}");
+        // A case variant is the same file on macOS: refused everywhere, so a
+        // project behaves the same on every machine.
+        let error = session.create_file(next(), "MAIN.zig", "").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        let error = session.rename_file(next(), "util.zig", "Main.zig").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read_to_string(src.join("main.zig")).unwrap(), "main");
+        // Whatever is on disk outside the store is not overwritten either.
+        let error = session.create_file(next(), "blob.bin", "text").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        let error = session.rename_file(next(), "util.zig", "blob.bin").await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(src.join("blob.bin")).unwrap(), [0xff, 0x00]);
+
+        // A file may change the case of its own name.
+        let snapshot = session.rename_file(next(), "util.zig", "Util.zig").await.expect("case-only rename");
+        assert!(snapshot.files.iter().any(|file| file.path == "Util.zig"));
+        assert_eq!(std::fs::read_to_string(src.join("Util.zig")).unwrap(), "util");
+        // And an ordinary create still works.
+        session.create_file(next(), "lib/b.zig", "b").await.expect("create");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }

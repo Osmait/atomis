@@ -306,6 +306,34 @@ describe("useRuntimeSocket", () => {
 		});
 	});
 
+	test("a refused create is undone by the catalog it carries, edits of the phantom included", () => {
+		const events: RuntimeServerEvent[] = [];
+		const { rendered, options, socket } = mount(undefined, { handleRuntimeEvent: (event) => events.push(event) });
+		act(() => socket()?.opens());
+		act(() => socket()?.receives({type: "document.saved", documentVersion: 2}));
+		// Applied ahead of the answer, as useProjectFiles does, then typed in.
+		(options.filesRef.current as { path: string; source: string }[]).push({ path: "lib", source: "typed" });
+		act(() => {
+			rendered.result.current.sendRuntime({type: "file.create", version: 3, path: "lib", source: ""});
+			rendered.result.current.sendRuntime({type: "document.update", version: 4, path: "lib", source: "typed"});
+		});
+		const server = [{ path: "main.zig", uri: "u", source: "edited" }, { path: "lib/a.zig", uri: "u", source: "a" }];
+		act(() => {
+			socket()?.receives({type: "server.error", recoverable: true, message: "lib is a folder"});
+			socket()?.receives({type: "document.refused", documentVersion: 3, files: server});
+			// The edit of the phantom is refused in its turn, after.
+			socket()?.receives({type: "document.refused", documentVersion: 4});
+		});
+		const undo = events.find(event => event.type === "document.refused") as { files?: { path: string }[] } | undefined;
+		// Pre-fix the edit of "lib" still counted as unsaved local work and
+		// the phantom was kept in — or no catalog came at all.
+		expect(undo?.files?.map(file => file.path)).toEqual(["main.zig", "lib/a.zig"]);
+		// Nor is it held as conflicted text a later catalog must preserve.
+		act(() => socket()?.receives({type: "project.files", documentVersion: 4, files: server}));
+		const catalog = events.find(event => event.type === "project.files") as { files: { path: string }[] };
+		expect(catalog.files.map(file => file.path)).toEqual(["main.zig", "lib/a.zig"]);
+	});
+
 	test("a network failure retries instead of treating the session as expired", async () => {
 		vi.useFakeTimers();
 		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));

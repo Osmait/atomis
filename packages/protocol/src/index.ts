@@ -407,7 +407,11 @@ export type RuntimeClientMessage = z.infer<typeof runtimeClientMessageSchema>;
 
 export type RuntimeServerEvent =
 	| { type: "document.saved"; documentVersion: number }
-	| { type: "document.refused"; documentVersion: number }
+	/**
+	 * An edit or file operation was not applied. A refused create, rename or
+	 * delete carries the files the server holds, to undo it by.
+	 */
+	| { type: "document.refused"; documentVersion: number; files?: ProjectFile[] }
 	| { type: "project.changed"; files: ProjectFile[]; revision: number }
 	| {
 			type: "deps.catalog";

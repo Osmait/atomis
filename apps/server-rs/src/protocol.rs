@@ -588,6 +588,17 @@ impl RuntimeClientMessage {
         }
     }
 
+    /// Whether this creates, renames or deletes a file: what a client
+    /// applies ahead of the answer and must undo on a refusal.
+    pub fn is_file_operation(&self) -> bool {
+        matches!(
+            self,
+            RuntimeClientMessage::FileCreate { .. }
+                | RuntimeClientMessage::FileRename { .. }
+                | RuntimeClientMessage::FileDelete { .. }
+        )
+    }
+
     pub fn session_id(&self) -> &str {
         match self {
             RuntimeClientMessage::DocumentUpdate { session_id, .. }
@@ -785,10 +796,18 @@ pub enum ServerEvent {
     /// (a conflict, or an error reported beside this). The client stops
     /// holding it as unsaved work: it will never be acknowledged, and
     /// keeping it made every later recovery treat the session as dirty.
+    ///
+    /// A refused file operation (create, rename, delete) carries the files
+    /// the store holds, so the client can undo what it applied ahead of the
+    /// answer: a phantom file left active takes every keystroke into a
+    /// file the server does not have.
     #[serde(rename = "document.refused", rename_all = "camelCase")]
     DocumentRefused {
         #[cfg_attr(test, ts(type = "number"))]
         document_version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        files: Option<Vec<ProjectFile>>,
     },
     /// A write was refused because the workspace moved on underneath it.
     #[serde(rename = "document.conflict", rename_all = "camelCase")]
