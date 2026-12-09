@@ -331,14 +331,17 @@ struct ProxyState {
     /// its frames into the same stdin.
     socket_task: Option<tokio::task::JoinHandle<()>>,
     child: Option<tokio::process::Child>,
-    /// The child's pid, held for `close()`: the exit watcher owns the
-    /// `Child` itself (it is parked in `wait()`), so a shutdown that the
-    /// server ignores can only be enforced by signalling the pid directly.
-    /// Cleared by the watcher once the process is reaped, after which the
-    /// pid may belong to someone else and must not be signalled.
+    /// The child's pid, for the metrics: whether a server is running. Never
+    /// signalled — between the watcher reaping the child and clearing this,
+    /// the pid may already name another process. Signals go through
+    /// `signals` instead.
     child_pid: Option<i32>,
+    /// Signals for the running server, delivered by its exit watcher, which
+    /// owns the `Child` and so knows whether it has been reaped: a signal
+    /// can never reach a process that has taken over its pid.
+    signals: Option<tokio::sync::mpsc::UnboundedSender<libc::c_int>>,
     /// Counts the servers this proxy has adopted. A task bound to one
-    /// server — its stdout reader — checks it before acting on `child_pid`,
+    /// server — its stdout reader — checks it before acting on `signals`,
     /// which by then may be a restarted server's.
     generation: u64,
     /// The handshake as the running server saw it, for the next editor.
@@ -417,6 +420,7 @@ impl LspProxy {
                 socket_task: None,
                 child: None,
                 child_pid: None,
+                signals: None,
                 generation: 0,
                 handshake: Handshake::default(),
             }),
@@ -614,6 +618,7 @@ impl LspProxy {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let (signals, mut requested) = tokio::sync::mpsc::unbounded_channel();
         let generation = {
             let mut state = self.state.lock().await;
             if state.closing {
@@ -623,8 +628,9 @@ impl LspProxy {
                 return;
             }
             state.stdin = stdin.map(spawn_stdin_writer);
-            // Before the reader starts: a framing error kills by this pid.
             state.child_pid = child.id().map(|pid| pid as i32);
+            // Before the reader starts: a framing error kills through it.
+            state.signals = Some(signals);
             state.generation += 1;
             state.generation
         };
@@ -700,13 +706,27 @@ impl LspProxy {
                 state.child.take()
             };
             let Some(mut child) = child else { return };
-            let _ = child.wait().await;
+            loop {
+                tokio::select! {
+                    _ = child.wait() => break,
+                    Some(signal) = requested.recv() => {
+                        // `wait` is the only thing that reaps the child, and
+                        // it is not running: the pid, if any, is still ours.
+                        if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+                            // SAFETY: kill(2) touches no memory, and the pid
+                            // names this child, which is not yet reaped.
+                            unsafe {
+                                libc::kill(pid, signal);
+                            }
+                        }
+                    }
+                }
+            }
             let mut state = proxy.state.lock().await;
             state.stdin = None;
+            state.signals = None;
             // A restarted server has to be initialized again.
             state.handshake = Handshake::default();
-            // Reaped: from here the pid may be reused and must not be
-            // signalled by anyone.
             state.child_pid = None;
             if state.closing {
                 return;
@@ -749,13 +769,8 @@ impl LspProxy {
         if state.generation != generation {
             return;
         }
-        if let Some(pid) = state.child_pid {
-            // SAFETY: kill(2) touches no memory; the generation check above keeps
-            // a successor this proxy adopted out of reach (see the note in shutdown
-            // on the moment between reaping and clearing `child_pid`).
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
+        if let Some(signals) = &state.signals {
+            let _ = signals.send(libc::SIGKILL);
         }
     }
 
@@ -982,30 +997,21 @@ impl LspProxy {
         }
         let mut state = self.state.lock().await;
         // The exit watcher owns the `Child` (it is parked in wait()), so
-        // this take() is a dead letter on the ordinary path — the pid is
-        // what can still be enforced. A server that ignores `exit` gets
-        // SIGTERM, then SIGKILL, each checked against the watcher having
-        // reaped it.
+        // this take() is a dead letter on the ordinary path. A server that
+        // ignores `exit` gets SIGTERM, then SIGKILL, through the watcher:
+        // once it has reaped the server, nothing is signalled.
         if let Some(mut child) = state.child.take() {
+            // Before its watcher took it: the watcher has nothing to watch,
+            // and this is the stop.
             let _ = child.start_kill();
+            state.child_pid = None;
+            state.signals = None;
         }
-        if let Some(pid) = state.child_pid {
-            // SAFETY: kill(2) touches no memory. The watcher clears
-            // `child_pid` under this lock right after reaping, so the pid
-            // is ours but for the moment between its `wait` and that clear.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-            let proxy = Arc::clone(self);
+        if let Some(signals) = state.signals.clone() {
+            let _ = signals.send(libc::SIGTERM);
             tokio::spawn(async move {
                 tokio::time::sleep(STOP_GRACE).await;
-                let state = proxy.state.lock().await;
-                if state.child_pid == Some(pid) {
-                    // SAFETY: as above, checked again under the lock.
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
+                let _ = signals.send(libc::SIGKILL);
             });
         }
     }
@@ -1474,6 +1480,32 @@ mod proxy_tests {
         proxy.kill_server(first + 1).await;
         until("the second server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         proxy.close().await;
+    }
+
+    /// The stop signals went to the stored pid, which the exit watcher
+    /// clears only after reaping the server: in between, the pid may have
+    /// been given to another process, and a stop then killed that one.
+    #[tokio::test]
+    async fn a_pid_that_names_another_process_is_never_signalled() {
+        // Both ways a server is stopped: a framing error, and close().
+        for close in [false, true] {
+            let proxy = proxy();
+            proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+            until("the watcher to hold the server", async || proxy.state.lock().await.child.is_none()).await;
+            // No restart: the test is about the stop alone.
+            proxy.state.lock().await.restarts = 1;
+            // The server's pid, as the proxy holds it, now names another
+            // process — what a reap and a reuse leave behind.
+            let mut decoy = fake_server("exec sleep 30");
+            proxy.state.lock().await.child_pid = decoy.id().map(|pid| pid as i32);
+            if close {
+                proxy.close().await;
+            } else {
+                proxy.kill_server(generation_of(&proxy).await).await;
+            }
+            until("the server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
+            assert!(matches!(decoy.try_wait(), Ok(None)), "another process was signalled");
+        }
     }
 
     #[tokio::test]
