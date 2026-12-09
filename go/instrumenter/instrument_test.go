@@ -1,8 +1,11 @@
 package main
 
 import (
+	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"strings"
 	"testing"
 )
@@ -168,5 +171,69 @@ func TestEveryGeneratedSampleParses(t *testing.T) {
 			t.Fatalf("expected generated output: %+v", result.ParseDiagnostics)
 		}
 		mustParse(t, result.Generated)
+	}
+}
+
+// typeChecks compiles generated code (against stub markers) the way the
+// session build would see it: a guessed loop variable that is a builtin,
+// a type or a package does not compile.
+func typeChecks(t *testing.T, generated string) {
+	t.Helper()
+	stubs := "\nfunc __atomis_log(args ...any)      {}\nfunc __atomis_log_loop(args ...any) {}\nfunc __atomis_probe(args ...any)    {}\n"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", generated+stubs, 0)
+	if err != nil {
+		t.Fatalf("generated code does not parse: %v\n%s", err, generated)
+	}
+	config := types.Config{Importer: importer.ForCompiler(fset, "source", nil)}
+	if _, err := config.Check("main", fset, []*ast.File{file}, nil); err != nil {
+		t.Fatalf("generated code does not compile: %v\n%s", err, generated)
+	}
+}
+
+func TestLoopConditionsNeverPassABuiltinTypeOrPackage(t *testing.T) {
+	source := `package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	queue := []int{1, 2}
+	for len(queue) > 0 {
+		fmt.Println(queue[0])
+		queue = queue[1:]
+	}
+	start := time.Now()
+	for time.Since(start) < 0 {
+		fmt.Println("never")
+	}
+	x := 3.0
+	i := 0
+	for float64(i) < x {
+		fmt.Println(i)
+		i++
+	}
+	for max := 2; max > 0; max-- {
+		fmt.Println(max)
+	}
+	type node struct{ next *node }
+	n := &node{}
+	for n.next != nil {
+		fmt.Println("walk")
+	}
+}
+`
+	result := Instrument(source, "file:///main.go", true, nil, 1)
+	if !result.HasGenerated {
+		t.Fatalf("expected generated output: %+v", result.ParseDiagnostics)
+	}
+	typeChecks(t, result.Generated)
+	if !strings.Contains(result.Generated, `"max", max)`) {
+		t.Fatalf("a loop variable shadowing a builtin is still the loop's variable:\n%s", result.Generated)
+	}
+	if !strings.Contains(result.Generated, `"n", n)`) {
+		t.Fatalf("a selector condition should name its receiver:\n%s", result.Generated)
 	}
 }

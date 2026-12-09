@@ -438,7 +438,7 @@ impl LspProxy {
         let mut builder = tokio::process::Command::new(command);
         // A language server is a system tool too: an inherited bundle path
         // would break it the same way it breaks a compiler.
-        crate::exec::supervisor::scrub_bundle_env(&mut builder);
+        crate::exec::supervisor::scrub_child_env(&mut builder);
         if self.language == Language::Go {
             if let Some(limit) =
                 gopls_memory_limit(std::env::var("ATOMIS_GOPLS_MEMLIMIT").ok().as_deref())

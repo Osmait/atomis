@@ -119,3 +119,60 @@ test("tsx parses as tsx instead of erroring on JSX", () => {
 	assert.equal(result.parseDiagnostics.length, 0);
 	assert.match(result.generated ?? "", /__atomis_probe\(/);
 });
+
+// Instrumented programs must still run: these were valid programs the
+// instrumenter used to break (a syntax error, a ReferenceError).
+import vm from "node:vm";
+const runInstrumented = (source) => {
+	const result = instrument(source, "file:///main.ts", true, [], 1);
+	assert.ok(result.generated, JSON.stringify(result.parseDiagnostics));
+	const logs = [];
+	const loopValues = [];
+	const context = {
+		console: { log: (...args) => logs.push(args.join(" ")), error: () => {} },
+		__atomis_probe: () => {},
+		__atomis_log: () => {},
+		__atomis_log_loop: (...args) => loopValues.push(args[7]),
+	};
+	vm.runInNewContext(result.generated, context);
+	return { logs, loopValues, generated: result.generated };
+};
+
+test("a while condition on a member names its receiver, never the member", () => {
+	const run = runInstrumented(`
+const counter = { running: true, n: 0, tick() { while (this.running) { console.log("tick"); if (++this.n === 2) this.running = false; } } };
+counter.tick();
+const queue = [1, 2];
+while (queue.length > 0) { console.log(queue.shift()); }
+let done = false;
+while (!done) { console.log("once"); done = true; }
+`);
+	assert.deepEqual(run.logs, ["tick", "tick", "1", "2", "once"]);
+	assert.ok(!/"running", running/.test(run.generated));
+	assert.match(run.generated, /"queue"/);
+});
+
+test("a condition variable shadowed in the body cannot throw", () => {
+	const run = runInstrumented(`
+let x = 1;
+do { console.log("in"); const x = 0; } while (x-- > 0);
+`);
+	assert.deepEqual(run.logs, ["in", "in"]);
+	const shadowed = runInstrumented(`
+let x = 1;
+do { console.log("in"); const x = 0; const undefined = 0; } while (x-- > 0);
+`);
+	assert.deepEqual(shadowed.logs, ["in", "in"]);
+});
+
+test("markers after a brace-less if, else or loop body stay inside it", () => {
+	const run = runInstrumented(`
+const ok = false;
+if (ok) console.log("yes");
+else console.log("no");
+for (let i = 0; i < 2; i++) console.log(i);
+if (ok) console.log("never")
+if (!ok) var shown = 1; else var hidden = 2;
+`);
+	assert.deepEqual(run.logs, ["no", "0", "1"]);
+});
