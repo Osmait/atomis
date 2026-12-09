@@ -132,8 +132,9 @@ interface RuntimeSocketOptions {
 	onSessionExpired?: (dirty: readonly string[]) => Promise<void>;
 	/** True while a run is in flight: an idle tab does not let go then. */
 	busyRef?: React.RefObject<boolean>;
-	/** Told which language clients the idle pause closed, so the next edit
-	 * in each restarts its server, as after the server's own idle stop. */
+	/** Told which language clients the idle pause — or a dropped socket —
+	 * closed, so the next edit in each restarts its server, as after the
+	 * server's own idle stop. */
 	onIdlePause?: (languages: Language[]) => void;
 }
 
@@ -556,11 +557,14 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			if (runtimeRef.current !== socket) return;
 			runtimeRef.current = undefined;
 			// The language servers went down with the session's socket, so the
-			// cached clients are talking to nothing. Drop them; ensureLspClient
-			// builds new ones once we are back.
+			// cached clients are talking to nothing. Drop them, and say which:
+			// a disposed client never reports its own close, and only a
+			// language marked paused gets a new client from the next edit.
+			const languages = Object.keys(lspClientsRef.current) as Language[];
 			for (const client of Object.values(lspClientsRef.current))
-				client?.dispose();
+				client?.dispose({ keepDiagnostics: true });
 			lspClientsRef.current = {};
+			onIdlePause?.(languages);
 			// The server cancels an install or removal when its socket goes:
 			// left "installing", the idle pause would never let the tab sleep.
 			handleRuntimeEvent({ type: "deps.state", state: "idle" });
@@ -630,6 +634,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		handleRuntimeEvent,
 		lspClientsRef,
 		reconnect,
+		onIdlePause,
 		onSessionExpired,
 		paused,
 		replaced,
@@ -671,7 +676,8 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			}
 			socket?.close();
 			const languages = Object.keys(lspClientsRef.current) as Language[];
-			for (const client of Object.values(lspClientsRef.current)) client?.dispose();
+			for (const client of Object.values(lspClientsRef.current))
+				client?.dispose({ keepDiagnostics: true });
 			lspClientsRef.current = {};
 			onIdlePause?.(languages);
 			setStatus("Disconnected while idle — reconnects when you come back");

@@ -1,4 +1,8 @@
-import type { ProbeFieldLayout, ProbeValueEvent } from "@atomis/protocol";
+import type {
+	ProbeDescriptor,
+	ProbeFieldLayout,
+	ProbeValueEvent,
+} from "@atomis/protocol";
 
 export interface InlineValue {
 	probeId: string;
@@ -59,4 +63,23 @@ export function updateInlineValue(
 
 export function toggleProbe(ids: readonly string[], id: string): string[] {
 	return ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id];
+}
+
+/**
+ * The probe a click on `line` of the active file means. Probes of every
+ * file share one catalog and their lines collide across files; one without
+ * a path belongs to the entry file.
+ */
+export function probeOnLine(
+	catalog: readonly ProbeDescriptor[],
+	line: number,
+	activePath: string,
+	entryPath: string,
+): ProbeDescriptor | undefined {
+	return catalog.find(
+		(probe) =>
+			probe.supported &&
+			probe.originalRange.startLine === line &&
+			(probe.path ?? `src/${entryPath}`) === `src/${activePath}`,
+	);
 }
