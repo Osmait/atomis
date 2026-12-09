@@ -308,3 +308,68 @@ mod origin_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    fn file(path: &str, source: &str) -> ProjectFile {
+        ProjectFile { path: path.into(), uri: format!("file:///ws/src/{path}"), source: source.into() }
+    }
+
+    fn case(path: &str, name: &str) -> TestCase {
+        TestCase { test_id: format!("{path}:1"), path: format!("src/{path}"), name: name.into(), line: 1, column: 1 }
+    }
+
+    #[test]
+    fn string_and_declaration_tests_are_found_where_they_are() {
+        let files = [
+            file(
+                "main.zig",
+                "const std = @import(\"std\");\ntest \"adds \\\"two\\\" numbers\" {}\n    test decl_name {\n}\n// test \"commented\" {}\n",
+            ),
+            file("util/math.zig", "test \"mul\" {}\n"),
+            file("notes.txt", "test \"not zig\" {}\n"),
+        ];
+        let found = discover_tests(&files);
+        let summary: Vec<(&str, &str, u32, u32)> = found
+            .iter()
+            .map(|test| (test.test_id.as_str(), test.name.as_str(), test.line, test.column))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("main.zig:2", "adds \"two\" numbers", 2, 1),
+                ("main.zig:3", "decl_name", 3, 5),
+                ("util/math.zig:1", "mul", 1, 1),
+            ]
+        );
+        assert_eq!(found[2].path, "src/util/math.zig");
+    }
+
+    #[test]
+    fn escapes_in_a_title_keep_the_escaped_character() {
+        assert_eq!(unescape_title(r#"say \"hi\""#), r#"say "hi""#);
+        assert_eq!(unescape_title(r"back\\slash"), r"back\slash");
+        assert_eq!(unescape_title("plain"), "plain");
+        // A lone trailing backslash is dropped rather than kept.
+        assert_eq!(unescape_title("end\\"), "end");
+    }
+
+    #[test]
+    fn runner_names_map_back_to_their_own_file_first() {
+        let catalog = [case("main.zig", "adds"), case("util/math.zig", "adds"), case("main.zig", "a.test.b")];
+        // Qualified by module: the file decides between two equal titles.
+        let matched = match_runner_name(&catalog, "src.util.math.test.adds").expect("match");
+        assert_eq!(matched.path, "src/util/math.zig");
+        let matched = match_runner_name(&catalog, "src.main.test.adds").expect("match");
+        assert_eq!(matched.path, "src/main.zig");
+        // A title that itself contains ".test.".
+        assert_eq!(match_runner_name(&catalog, "src.main.test.a.test.b").expect("match").name, "a.test.b");
+        // An unknown module still finds the title; an unknown title nothing.
+        assert_eq!(match_runner_name(&catalog, "elsewhere.test.adds").expect("match").path, "src/main.zig");
+        assert!(match_runner_name(&catalog, "src.main.test.missing").is_none());
+        // No marker at all: the last segment is the title.
+        assert_eq!(match_runner_name(&catalog, "decltest.adds").expect("match").name, "adds");
+    }
+}
