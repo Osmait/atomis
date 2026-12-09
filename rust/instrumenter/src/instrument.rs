@@ -1055,7 +1055,7 @@ mod tests {
             SAMPLE,
             "file:///main.rs",
             false,
-            &[price.probe_id.clone()],
+            std::slice::from_ref(&price.probe_id),
             1,
             false,
         );

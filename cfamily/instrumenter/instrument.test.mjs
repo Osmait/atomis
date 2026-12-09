@@ -1290,3 +1290,26 @@ int main() {
 		.map((probe) => [probe.preview, probe.hits]);
 	assert.deepEqual(sent, [["second", 2]]);
 });
+
+test("C and C++: probes and markers after a builtin macro in a function survive", () => {
+	// `__ATOMIC_ACQUIRE` is spelled in <built-in>; the dump names the
+	// input again only on its expansion location, which once went unread.
+	const body = `	int x = 1;
+	int a = __atomic_load_n(&x, __ATOMIC_ACQUIRE);
+	int y = 2;
+	printf("%d\\n", y);
+	return a + y;
+}
+`;
+	for (const [lang, head] of [
+		["c", "#include <stdio.h>\nint main(void) {\n"],
+		["cpp", "#include <cstdio>\nint main() {\n"],
+	]) {
+		const result = run(head + body, lang);
+		const probes = result.probes.filter((probe) => probe.supported).map((probe) => `${probe.name}@${probe.originalRange.startLine}`);
+		assert.deepEqual(probes, ["x@3", "a@4", "y@5"], lang);
+		const lines = result.generated.split("\n");
+		assert.match(lines[4], /^\tint y = 2; __atomis_probe\("[0-9a-f]+", 5, 6, "y", y\);$/, lang);
+		assert.match(lines[5], /, __atomis_log(?:_held)?\(1, 1, 6, 2\);$/, lang);
+	}
+});

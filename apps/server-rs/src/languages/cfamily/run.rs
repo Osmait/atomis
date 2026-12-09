@@ -1235,17 +1235,58 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            // Which processes they are, while they still run.
+            let started: Vec<(i32, Option<u64>)> = pids(&object_dir).into_iter().map(|pid| (pid, start_time(pid))).collect();
             cancel.cancel();
+            started
         };
-        let (built, ()) = tokio::join!(compile_objects(build), stop);
+        let (built, started) = tokio::join!(compile_objects(build), stop);
         assert!(matches!(built, ObjectsBuilt::Cancelled));
-        let started = pids(&object_dir);
         assert_eq!(started.len(), 2, "both compiles ran side by side");
-        for pid in started {
-            // Reaped by the time the build returned: the pid is gone.
-            // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
-            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "compiler {pid} outlived the build");
+        for (pid, start) in started {
+            // Reaped by the time the build returned: that process is gone,
+            // though its pid may already be another test's.
+            assert!(!still_running(pid, start), "compiler {pid} outlived the build");
         }
+    }
+
+    /// When the process `pid` started, in clock ticks since boot (field 22
+    /// of `/proc/<pid>/stat`); `None` without a `/proc`.
+    fn start_time(pid: i32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After the command name, which may hold spaces and parentheses.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Whether the process that had `pid` and started at `start` still
+    /// exists (a zombie included). `kill(pid, 0)` alone failed the test
+    /// when, under load, the kernel had handed the pid to another test's
+    /// process.
+    fn still_running(pid: i32, start: Option<u64>) -> bool {
+        match start {
+            Some(start) => start_time(pid) == Some(start),
+            None => {
+                // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
+                unsafe { libc::kill(pid, 0) == 0 }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_is_not_the_process_that_had_it() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = start_time(pid);
+        assert!(start.is_some(), "no /proc/{pid}/stat");
+        assert!(still_running(pid, start));
+        // The same pid on a process that started at another time: another
+        // process, as after the kernel reused the pid.
+        let other = start.map(|start| start + 1);
+        assert!(!still_running(pid, other), "a reused pid read as the old process");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!still_running(pid, start));
     }
 
     #[tokio::test]
