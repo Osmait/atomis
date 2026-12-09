@@ -21,6 +21,15 @@ use crate::domain::session::Session;
 
 const MAX_LSP_MESSAGE: usize = 8 * 1024 * 1024;
 
+/// Frames queued for a language server's stdin before the editor's socket
+/// waits: a server that stops reading slows its own socket and nothing else.
+const STDIN_QUEUE: usize = 16;
+
+/// How long a stop waits on a language server or an editor socket that has
+/// stopped reading — the polite `shutdown`/`exit`, the idle close frame —
+/// before it goes ahead without them.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Close code for a language server stopped because nobody used it. The
 /// client reads it as "paused", not "broken", and starts a fresh one the
 /// next time the editor needs it.
@@ -218,9 +227,9 @@ impl LspRegistry {
                 .collect();
             keys.iter().filter_map(|key| proxies.remove(key)).collect()
         };
-        for proxy in &stale {
-            proxy.close_idle().await;
-        }
+        // Together: each stop waits a little on a server that ignores it,
+        // and the reaper has other work after this.
+        futures_util::future::join_all(stale.iter().map(|proxy| proxy.close_idle())).await;
         stale.len()
     }
 
@@ -283,7 +292,10 @@ impl LspRegistry {
 type WsSink = futures_util::stream::SplitSink<WebSocket, Message>;
 
 struct ProxyState {
-    child_stdin: Option<tokio::process::ChildStdin>,
+    /// Frames for the language server's stdin, written by a task of their
+    /// own: a server that stops reading blocks that task, never a holder
+    /// of this state — the metrics, the reaper and `close()` all need it.
+    stdin: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     socket: Option<Arc<Mutex<WsSink>>>,
     restarts: u32,
     closing: bool,
@@ -317,7 +329,7 @@ impl LspProxy {
             language,
             last_used: AtomicU64::new(crate::util::now_ms()),
             state: Mutex::new(ProxyState {
-                child_stdin: None,
+                stdin: None,
                 socket: None,
                 restarts: 0,
                 closing: false,
@@ -344,7 +356,7 @@ impl LspProxy {
         {
             let mut state = self.state.lock().await;
             state.socket = Some(Arc::clone(&sink));
-            let needs_start = state.child.is_none() && state.child_stdin.is_none();
+            let needs_start = state.child.is_none() && state.stdin.is_none();
             drop(state);
             if needs_start {
                 Arc::clone(self).start_boxed().await;
@@ -372,10 +384,7 @@ impl LspProxy {
                         }
                         proxy.last_used.store(crate::util::now_ms(), Ordering::Relaxed);
                         crate::page_cache::touch();
-                        let mut state = proxy.state.lock().await;
-                        if let Some(stdin) = state.child_stdin.as_mut() {
-                            let _ = stdin.write_all(&LspFramer::frame(&value)).await;
-                        }
+                        proxy.to_server(&value).await;
                     }
                     Message::Binary(_) => break,
                     Message::Close(_) => break,
@@ -486,7 +495,7 @@ impl LspProxy {
             }
         }
         let child = builder.spawn();
-        let mut child = match child {
+        let child = match child {
             Ok(child) => child,
             Err(error) => {
                 Self::send_socket(
@@ -502,12 +511,24 @@ impl LspProxy {
                 return;
             }
         };
+        self.adopt(child, command).await;
+    }
+
+    /// Wires a spawned language server to the proxy: its stdin, a reader
+    /// for its stdout and stderr, and the exit watcher that restarts it once.
+    async fn adopt(self: &Arc<Self>, mut child: tokio::process::Child, command: &str) {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         {
             let mut state = self.state.lock().await;
-            state.child_stdin = stdin;
+            if state.closing {
+                // Stopped while this one was starting (a restart racing the
+                // reaper): nobody would stop it later.
+                let _ = child.start_kill();
+                return;
+            }
+            state.stdin = stdin.map(spawn_stdin_writer);
         }
 
         if let Some(mut stderr) = stderr {
@@ -574,7 +595,7 @@ impl LspProxy {
             let Some(mut child) = child else { return };
             let _ = child.wait().await;
             let mut state = proxy.state.lock().await;
-            state.child_stdin = None;
+            state.stdin = None;
             // Reaped: from here the pid may be reused and must not be
             // signalled by anyone.
             state.child_pid = None;
@@ -609,6 +630,14 @@ impl LspProxy {
                 .await;
             }
         });
+    }
+
+    /// One message from the editor, on its way to the language server.
+    async fn to_server(&self, message: &Value) {
+        let stdin = self.state.lock().await.stdin.clone();
+        if let Some(stdin) = stdin {
+            let _ = stdin.send(LspFramer::frame(message)).await;
+        }
     }
 
     async fn forward(&self, mut message: Value) {
@@ -656,42 +685,58 @@ impl LspProxy {
     async fn close_idle(self: &Arc<Self>) {
         let socket = self.state.lock().await.socket.clone();
         if let Some(socket) = socket {
-            let _ = socket
-                .lock()
-                .await
-                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                    code: IDLE_CLOSE_CODE,
-                    reason: "idle".into(),
-                })))
-                .await;
+            // An editor that stopped reading does not hold up the stop.
+            let _ = tokio::time::timeout(STOP_GRACE, async {
+                socket
+                    .lock()
+                    .await
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: IDLE_CLOSE_CODE,
+                        reason: "idle".into(),
+                    })))
+                    .await
+            })
+            .await;
         }
         self.close().await;
     }
 
     async fn close(self: &Arc<Self>) {
+        let stdin = {
+            let mut state = self.state.lock().await;
+            state.closing = true;
+            if let Some(task) = state.reader_task.take() {
+                task.abort();
+            }
+            if let Some(task) = state.socket_task.take() {
+                task.abort();
+            }
+            state.socket = None;
+            state.stdin.take()
+        };
+        // Polite first, outside the lock and for a moment only: a server
+        // that stopped reading its stdin would otherwise keep the stop from
+        // ever reaching the signals below.
+        if let Some(stdin) = stdin {
+            let _ = tokio::time::timeout(STOP_GRACE, async {
+                let shutdown = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "atomis-shutdown",
+                    "method": "shutdown",
+                    "params": null,
+                });
+                stdin.send(LspFramer::frame(&shutdown)).await?;
+                let exit = serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
+                stdin.send(LspFramer::frame(&exit)).await
+            })
+            .await;
+        }
         let mut state = self.state.lock().await;
-        state.closing = true;
-        if let Some(stdin) = state.child_stdin.as_mut() {
-            let shutdown = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": "atomis-shutdown",
-                "method": "shutdown",
-                "params": null,
-            });
-            let _ = stdin.write_all(&LspFramer::frame(&shutdown)).await;
-            let exit = serde_json::json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
-            let _ = stdin.write_all(&LspFramer::frame(&exit)).await;
-        }
-        if let Some(task) = state.reader_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.socket_task.take() {
-            task.abort();
-        }
         // The exit watcher owns the `Child` (it is parked in wait()), so
         // this take() is a dead letter on the ordinary path — the pid is
-        // what can still be enforced. Polite first; a server that ignores
-        // `exit` gets SIGKILL, checked against the watcher having reaped.
+        // what can still be enforced. A server that ignores `exit` gets
+        // SIGTERM, then SIGKILL, each checked against the watcher having
+        // reaped it.
         if let Some(mut child) = state.child.take() {
             let _ = child.start_kill();
         }
@@ -701,7 +746,7 @@ impl LspProxy {
             }
             let proxy = Arc::clone(self);
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(STOP_GRACE).await;
                 let state = proxy.state.lock().await;
                 if state.child_pid == Some(pid) {
                     unsafe {
@@ -710,9 +755,21 @@ impl LspProxy {
                 }
             });
         }
-        state.child_stdin = None;
-        state.socket = None;
     }
+}
+
+/// Writes queued frames into a language server's stdin until the server
+/// goes or every sender is dropped.
+fn spawn_stdin_writer(mut stdin: tokio::process::ChildStdin) -> tokio::sync::mpsc::Sender<Vec<u8>> {
+    let (sender, mut frames) = tokio::sync::mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+    tokio::spawn(async move {
+        while let Some(frame) = frames.recv().await {
+            if stdin.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    sender
 }
 
 #[cfg(test)]
@@ -805,5 +862,79 @@ mod framer_tests {
         // No \r\n\r\n in sight and past the 8KB cap: refuse, do not buffer
         // forever.
         assert!(framer.push(&vec![b'a'; 9000]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+    use crate::domain::session::SessionSettings;
+    use std::time::Duration;
+
+    fn proxy() -> Arc<LspProxy> {
+        let root = std::env::temp_dir().join(format!(
+            "atomis-lsp-test-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(6)
+        ));
+        let _ = std::fs::create_dir_all(root.join("src"));
+        let session =
+            crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        Arc::new(LspProxy::new(session, Language::Zig))
+    }
+
+    /// A stand-in language server: the shell script runs with every pipe
+    /// connected, as the real one would be.
+    fn fake_server(script: &str) -> tokio::process::Child {
+        tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sh")
+    }
+
+    async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !check().await {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_language_server_that_stops_reading_stalls_nothing() {
+        let registry = LspRegistry::new();
+        let proxy = proxy();
+        registry
+            .proxies
+            .lock()
+            .await
+            .insert("test-session:zig".into(), Arc::clone(&proxy));
+        // Never reads its stdin: the pipe fills after ~64 KB.
+        proxy.adopt(fake_server("exec sleep 30"), "sleep").await;
+        let pid = proxy.state.lock().await.child_pid.expect("pid");
+        let editor = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                let change = serde_json::json!({ "method": "didChange", "text": "x".repeat(256 * 1024) });
+                for _ in 0..64 {
+                    proxy.to_server(&change).await;
+                }
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The metrics endpoint still answers...
+        let running = tokio::time::timeout(Duration::from_secs(1), registry.running()).await;
+        assert_eq!(running.expect("running() hung"), vec![("zig", 1)]);
+        // ...and the reaper still stops the server, polite messages or not.
+        tokio::time::timeout(Duration::from_secs(3), proxy.close())
+            .await
+            .expect("close() hung");
+        until("the server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the server is still alive");
+        editor.abort();
     }
 }
