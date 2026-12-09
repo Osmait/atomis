@@ -30,6 +30,12 @@ export const MAX_RUNTIME_MESSAGE_BYTES = MAX_SOURCE_BYTES + 64 * 1024;
 export const MAX_INPUT_BYTES = 512 * 1024;
 /** One message of interactive input (protocol.rs MAX_TYPED_INPUT_BYTES). */
 export const MAX_TYPED_INPUT_BYTES = 64 * 1024;
+/**
+ * The close code of a runtime socket a newer one for the same session
+ * replaced (protocol.rs RUNTIME_REPLACED_CLOSE_CODE): reconnecting would
+ * take the session back from it, and the two would trade it forever.
+ */
+export const RUNTIME_REPLACED_CLOSE_CODE = 4409;
 
 export const runStates = [
 	"idle",

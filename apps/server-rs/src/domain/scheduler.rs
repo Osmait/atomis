@@ -43,10 +43,10 @@ static RUN_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyL
 /// What actually executes a run. Injected so the scheduler's gating —
 /// supersession, cancellation, panic recovery — is testable without a
 /// toolchain on the machine.
-type RunnerFuture = std::pin::Pin<
+pub(crate) type RunnerFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = Option<runtime::RunnerOutcome>> + Send>,
 >;
-type Runner = Arc<
+pub(crate) type Runner = Arc<
     dyn Fn(
             Language,
             Arc<Session>,
@@ -129,7 +129,7 @@ impl RunScheduler {
         )
     }
 
-    fn with_runner(session: Arc<Session>, outbox: Outbox, runner: Runner) -> Arc<Self> {
+    pub(crate) fn with_runner(session: Arc<Session>, outbox: Outbox, runner: Runner) -> Arc<Self> {
         let language = session.language;
         Arc::new(RunScheduler {
             stops: std::sync::atomic::AtomicU64::new(0),
@@ -693,6 +693,7 @@ pub(crate) mod tests {
             probes: Mutex::new(Vec::new()),
             support,
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
+            runtime_seat: crate::domain::session::RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: 0,

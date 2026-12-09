@@ -10,6 +10,7 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
+    RUNTIME_REPLACED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
 use crate::domain::session::{Session, SessionSettings, Snapshot};
@@ -31,39 +32,67 @@ fn run_disabled_message(language: Language) -> String {
 /// blip can pick it back up instead of losing the workspace.
 const RECONNECT_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
-    if session
-        .runtime_connected
-        .swap(true, Ordering::SeqCst)
-    {
-        let mut socket = socket;
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: 1008,
-                reason: "A runtime connection already exists for this session".into(),
-            })))
-            .await;
-        return;
-    }
+/// How a dead peer is told from a quiet one. A browser answers a Ping
+/// without the page doing anything, so a socket that hears nothing for two
+/// pings' worth has lost its peer: a network that vanished under a sleeping
+/// tablet sends no FIN, and without this the read would wait for TCP to
+/// give up, many minutes later.
+#[derive(Clone, Copy)]
+pub struct Heartbeat {
+    pub ping_every: std::time::Duration,
+    pub silent_for: std::time::Duration,
+}
 
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Heartbeat {
+            ping_every: std::time::Duration::from_secs(30),
+            silent_for: std::time::Duration::from_secs(75),
+        }
+    }
+}
+
+pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
+    serve_runtime(state, session, socket, Heartbeat::default(), RunScheduler::new).await;
+}
+
+async fn close_with(socket: WebSocket, code: u16, reason: &str) {
+    let mut socket = socket;
+    let _ = socket
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+
+/// `new_scheduler` is the seam a test runs without a toolchain through.
+async fn serve_runtime(
+    state: Arc<AppState>,
+    session: Arc<Session>,
+    socket: WebSocket,
+    heartbeat: Heartbeat,
+    new_scheduler: impl FnOnce(Arc<Session>, crate::domain::scheduler::Outbox) -> Arc<RunScheduler>,
+) {
+    // Counted before waiting for the seat: a teardown scheduled by the
+    // connection being replaced must already find the session picked up.
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // The newest connection wins; the one it replaces tears down first.
+    let Some(lease) = session.runtime_seat.take().await else {
+        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        return;
+    };
     // Authenticated just before a teardown removed it: attaching to a
     // session that is no longer registered would run against a deleted
     // directory. Close so the client recreates it.
     if !state.sessions.is_registered(&session).await {
-        session.runtime_connected.store(false, Ordering::SeqCst);
-        let mut socket = socket;
-        let _ = socket
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: 4404,
-                reason: "Session expired".into(),
-            })))
-            .await;
+        close_with(socket, 4404, "Session expired").await;
         return;
     }
+    session.runtime_connected.store(true, Ordering::SeqCst);
 
     let (outbox_tx, mut outbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
-    let scheduler = RunScheduler::new(Arc::clone(&session), outbox_tx.clone());
+    let scheduler = new_scheduler(Arc::clone(&session), outbox_tx.clone());
     state
         .lsp_registry
         .register_session(&session.id)
@@ -73,9 +102,32 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         use futures_util::StreamExt;
         socket.split()
     };
-    let writer = tokio::spawn(async move {
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<axum::extract::ws::CloseFrame>();
+    let mut writer = tokio::spawn(async move {
         use futures_util::SinkExt;
-        while let Some(event) = outbox_rx.recv().await {
+        let mut ping = tokio::time::interval_at(
+            tokio::time::Instant::now() + heartbeat.ping_every,
+            heartbeat.ping_every,
+        );
+        loop {
+            let event = tokio::select! {
+                frame = &mut close_rx => {
+                    if let Ok(frame) = frame {
+                        let _ = sink.send(Message::Close(Some(frame))).await;
+                    }
+                    break;
+                }
+                _ = ping.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                event = outbox_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             // The last leg of a run in an ATOMIS_TRACE timeline: from the
             // result being ready to it being on the socket.
             let span = match &event {
@@ -254,16 +306,21 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
     }
 
     use futures_util::StreamExt;
-    while let Some(message) = stream.next().await {
-        let Ok(message) = message else { break };
+    let replaced = loop {
+        let next = tokio::select! {
+            () = lease.replaced.cancelled() => break true,
+            // Any frame counts, the Pong to our Ping included.
+            next = tokio::time::timeout(heartbeat.silent_for, stream.next()) => next,
+        };
+        let Ok(Some(Ok(message))) = next else { break false };
         let text = match message {
             Message::Text(text) => text.to_string(),
-            Message::Binary(_) => break,
-            Message::Close(_) => break,
+            Message::Binary(_) => break false,
+            Message::Close(_) => break false,
             _ => continue,
         };
         if text.len() > MAX_RUNTIME_MESSAGE_BYTES {
-            break;
+            break false;
         }
         crate::page_cache::touch();
         let parsed: Result<RuntimeClientMessage, _> = serde_json::from_str(&text);
@@ -292,7 +349,7 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
             continue;
         }
         if message.session_id() != session.id {
-            break;
+            break false;
         }
         let mutation_version = message.mutation_version();
         if let Err(error) = handle_message(&session, &scheduler, &outbox_tx, &state.collab, &deps, message).await {
@@ -305,7 +362,7 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
                 let _ = outbox_tx.send(ServerEvent::DocumentRefused { document_version });
             }
         }
-    }
+    };
 
     scheduler.close().await;
     deps.cancel.cancel();
@@ -316,8 +373,23 @@ pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket:
         forwarder.abort();
     }
     preferences.abort();
+    if replaced {
+        // Told, so it does not reconnect and take the session back. A peer
+        // that is really gone never reads it; the wait is bounded.
+        let _ = close_tx.send(axum::extract::ws::CloseFrame {
+            code: RUNTIME_REPLACED_CLOSE_CODE,
+            reason: "Replaced by a newer connection to this session".into(),
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
+    }
     writer.abort();
     session.runtime_connected.store(false, Ordering::SeqCst);
+    // The seat goes to the connection that replaced this one, which owns
+    // the session from here: no teardown to schedule.
+    drop(lease);
+    if replaced {
+        return;
+    }
 
     // A scratch session's directory is deleted with it, so a dropped
     // connection used to cost the user their files — and a tablet drops one
@@ -862,5 +934,139 @@ async fn after_store_change(
             run_id: None,
             state: RunState::Idle,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::scheduler::{Runner, RunnerFuture};
+    use crate::domain::session::SessionSettings;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn idle_runner() -> Runner {
+        Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture)
+    }
+
+    async fn registered_session() -> (Arc<AppState>, Arc<Session>) {
+        let state = Arc::new(AppState::new(None));
+        let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        state.sessions.register(Arc::clone(&session)).await;
+        (state, session)
+    }
+
+    /// A real server for one session, on a port of its own.
+    async fn serve(state: Arc<AppState>, session: Arc<Session>, heartbeat: Heartbeat, runner: Runner) -> String {
+        let app = axum::Router::new().route(
+            "/ws",
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+                let (state, session, runner) = (Arc::clone(&state), Arc::clone(&session), Arc::clone(&runner));
+                async move {
+                    upgrade.on_upgrade(move |socket| {
+                        serve_runtime(state, session, socket, heartbeat, move |session, outbox| {
+                            RunScheduler::with_runner(session, outbox, runner)
+                        })
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("ws://{address}/ws")
+    }
+
+    async fn connect(url: &str) -> Client {
+        tokio_tungstenite::connect_async(url).await.expect("runtime socket").0
+    }
+
+    /// The next frame that is not a ping, or `None` once the socket ends.
+    async fn next_frame(client: &mut Client) -> Option<Frame> {
+        loop {
+            match tokio::time::timeout(WAIT, client.next()).await.expect("a frame in time") {
+                Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
+                Some(Ok(frame)) => return Some(frame),
+                _ => return None,
+            }
+        }
+    }
+
+    async fn until(what: &str, condition: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while !condition() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting until {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A tablet that lost its network asleep left a socket the server
+    /// still believes in; the one it opens on waking must get the session,
+    /// not a refusal it retries forever.
+    #[tokio::test]
+    async fn a_new_connection_takes_the_session_from_the_one_it_replaces() {
+        let (state, session) = registered_session().await;
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), idle_runner()).await;
+        let mut old = connect(&url).await;
+        until("the first socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+
+        let mut new = connect(&url).await;
+        loop {
+            match next_frame(&mut old).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the replaced socket must be told why it closed, got {other:?}"),
+            }
+        }
+
+        // The new one is served...
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new socket must be served, got {other:?}"),
+            }
+        }
+        // ...and the old one's teardown left the session attached to it.
+        assert!(session.runtime_connected.load(Ordering::SeqCst));
+        assert!(!state.sessions.destroy_if_idle(&session.id, 1).await);
+        assert!(state.sessions.is_registered(&session).await);
+    }
+
+    /// A peer that stops answering pings is gone, whatever TCP thinks; one
+    /// that answers stays however quiet its page is.
+    #[tokio::test]
+    async fn a_peer_that_stops_answering_pings_is_let_go() {
+        let heartbeat = Heartbeat {
+            ping_every: std::time::Duration::from_millis(50),
+            silent_for: std::time::Duration::from_millis(250),
+        };
+        let (state, session) = registered_session().await;
+        let url = serve(state, Arc::clone(&session), heartbeat, idle_runner()).await;
+
+        // Read, so pings are answered, but never send anything.
+        let mut quiet = connect(&url).await;
+        let reader = tokio::spawn(async move { while let Some(Ok(_)) = quiet.next().await {} });
+        until("the socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(session.runtime_connected.load(Ordering::SeqCst), "a peer answering pings stays");
+        reader.abort();
+
+        // Never read: no pong ever comes back, as from a vanished network.
+        until("the aborted reader's socket is gone", || !session.runtime_connected.load(Ordering::SeqCst)).await;
+        let _vanished = connect(&url).await;
+        until("the silent socket holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        until("the silent socket is let go", || !session.runtime_connected.load(Ordering::SeqCst)).await;
     }
 }

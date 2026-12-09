@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { CreateSessionResponse, Language, RuntimeServerEvent } from "@atomis/protocol";
-import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES } from "@atomis/protocol";
+import { MAX_RUNTIME_MESSAGE_BYTES, MAX_SOURCE_BYTES, RUNTIME_REPLACED_CLOSE_CODE } from "@atomis/protocol";
 import {
 	runtimeLimitRefusal,
 	HIDDEN_PAUSE_MS,
@@ -50,9 +50,9 @@ class FakeWebSocket {
 		this.readyState = FakeWebSocket.OPEN;
 		for (const handler of this.listeners.get("open") ?? []) handler({});
 	}
-	disconnects(): void {
+	disconnects(code = 1006): void {
 		this.readyState = 3;
-		for (const handler of this.listeners.get("close") ?? []) handler({});
+		for (const handler of this.listeners.get("close") ?? []) handler({ code });
 	}
 	receives(event: object): void {
 		for (const handler of this.listeners.get("message") ?? []) handler({data: JSON.stringify(event)});
@@ -67,6 +67,7 @@ interface MountExtras {
 	lspClientsRef?: { current: Record<string, { dispose: () => void }> };
 	handleRuntimeEvent?: (event: RuntimeServerEvent) => void;
 	workspace?: string;
+	setStatus?: (status: string) => void;
 }
 
 function mount(onSessionExpired?: (dirty: readonly string[]) => Promise<void>, extras: MountExtras = {}) {
@@ -89,7 +90,7 @@ function mount(onSessionExpired?: (dirty: readonly string[]) => Promise<void>, e
 			versionRef: { current: 1 },
 			revisionRef,
 			lspClientsRef: (extras.lspClientsRef ?? { current: {} }) as never,
-			setStatus: () => {},
+			setStatus: extras.setStatus ?? (() => {}),
 			...(onSessionExpired ? { onSessionExpired } : {}),
 			...(extras.busyRef ? { busyRef: extras.busyRef } : {}),
 			...(extras.onIdlePause ? { onIdlePause: extras.onIdlePause } : {}),
@@ -317,6 +318,20 @@ describe("useRuntimeSocket", () => {
 		expect(recover).not.toHaveBeenCalled();
 		expect(FakeWebSocket.instances).toHaveLength(2);
 	});
+	test("a socket a newer connection replaced does not reconnect to take the session back", async () => {
+		vi.useFakeTimers();
+		const fetch = vi.fn();
+		vi.stubGlobal("fetch", fetch);
+		const setStatus = vi.fn();
+		const { socket } = mount(vi.fn().mockResolvedValue(undefined), { setStatus });
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects(RUNTIME_REPLACED_CLOSE_CODE));
+		await act(() => vi.advanceTimersByTimeAsync(60_000));
+		expect(FakeWebSocket.instances).toHaveLength(1);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(setStatus).toHaveBeenLastCalledWith(expect.stringContaining("reload"));
+	});
+
 	test("messages sent while connecting queue and flush on open, in order", () => {
 		const { rendered, socket } = mount();
 		act(() => {

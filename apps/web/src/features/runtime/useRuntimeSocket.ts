@@ -4,6 +4,7 @@ import {
 	isDependencyName,
 	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
+	RUNTIME_REPLACED_CLOSE_CODE,
 	type CreateSessionResponse,
 	type Language,
 	type RuntimeServerEvent,
@@ -455,7 +456,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				);
 			}
 		});
-		socket.addEventListener("close", () => {
+		socket.addEventListener("close", (event: CloseEvent) => {
 			// Only the socket this effect still owns may schedule a retry: one
 			// closed by the cleanup below belongs to a session we have left.
 			if (runtimeRef.current !== socket) return;
@@ -469,6 +470,13 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			// The server cancels an install or removal when its socket goes:
 			// left "installing", the idle pause would never let the tab sleep.
 			handleRuntimeEvent({ type: "deps.state", state: "idle" });
+
+			// A newer connection to this session took it over. Reconnecting
+			// would take it back, and the two would trade it forever.
+			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
+				setStatus("Runtime taken over by another connection to this session — reload to reconnect");
+				return;
+			}
 
 			const attempt = (retryRef.current += 1);
 			const delay = Math.min(1000 * 2 ** (attempt - 1), MAX_RETRY_MS);
