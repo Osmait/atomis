@@ -507,6 +507,51 @@ pub fn aborted_message(per_test: &str, whole_run: &str) -> Option<String> {
     Some(tail_chars(whole_run, 1200))
 }
 
+/// A file of the project, as a crash report or compiler names it: under
+/// the session root (absolute, possibly as a `file://` URL) or relative to
+/// it, in `generated/` (the instrumented copy) or `src/`. Anything else —
+/// the toolchain's own `…/go/src/runtime/sema.go`, rustc's
+/// `library/alloc/src/raw_vec/mod.rs`, a header in `/usr/include` — is not
+/// the project, however much of its path looks like it.
+pub fn project_file(path: &str, root: &std::path::Path, files: &[crate::protocol::ProjectFile]) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let normalized = normalized.strip_prefix("file://").unwrap_or(&normalized);
+    let relative = if normalized.starts_with('/') {
+        let roots = [Some(root.to_path_buf()), std::fs::canonicalize(root).ok()];
+        roots.iter().flatten().find_map(|root| {
+            let root = root.to_string_lossy();
+            normalized.strip_prefix(root.trim_end_matches('/'))?.strip_prefix('/').map(str::to_string)
+        })?
+    } else {
+        normalized.strip_prefix("./").unwrap_or(normalized).to_string()
+    };
+    let rest = relative
+        .strip_prefix("generated/")
+        .or_else(|| relative.strip_prefix("src/"))?;
+    files.iter().any(|file| file.path == rest).then(|| format!("src/{rest}"))
+}
+
+/// Where a crash report points into the project: the first `file:line[:col]`
+/// in `text` that is a file of the project (see [`project_file`]), with one
+/// of `extensions` (a regex alternation such as `"ts|js"`). The first match
+/// anywhere used to win, and a Go deadlock's first frame is in the runtime.
+pub fn crash_location(
+    text: &str,
+    root: &std::path::Path,
+    files: &[crate::protocol::ProjectFile],
+    extensions: &str,
+) -> Option<(String, u32, Option<u32>)> {
+    let pattern = format!(r#"([^\s()\[\]<>"'`]+\.(?:{extensions})):(\d+)(?::(\d+))?"#);
+    let re = regex::Regex::new(&pattern).ok()?;
+    let found = re.captures_iter(text).find_map(|capture| {
+        let path = project_file(capture.get(1)?.as_str(), root, files)?;
+        let line = capture.get(2)?.as_str().parse().ok()?;
+        let column = capture.get(3).and_then(|m| m.as_str().parse().ok());
+        Some((path, line, column))
+    });
+    found
+}
+
 pub fn dedupe_diagnostics(diagnostics: Vec<AppDiagnostic>) -> Vec<AppDiagnostic> {
     let mut seen = std::collections::HashSet::new();
     diagnostics
@@ -677,5 +722,69 @@ mod quiet_release_tests {
             finished.saturating_sub(shown) >= Duration::from_millis(500),
             "shown at {shown:?}, the program ended at {finished:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod crash_location_tests {
+    use super::*;
+    use crate::protocol::ProjectFile;
+    use std::path::Path;
+
+    fn files(paths: &[&str]) -> Vec<ProjectFile> {
+        paths
+            .iter()
+            .map(|path| ProjectFile { path: path.to_string(), uri: String::new(), source: String::new() })
+            .collect()
+    }
+
+    const ROOT: &str = "/data/sessions/abc";
+
+    #[test]
+    fn a_go_deadlock_points_at_the_user_frame_not_the_runtime() {
+        let stderr = "fatal error: all goroutines are asleep - deadlock!\n\n\
+            goroutine 1 [semacquire]:\nsync.runtime_Semacquire(0xc000012345?)\n\
+            \t/usr/lib/go/src/runtime/sema.go:114 +0x45\nsync.(*WaitGroup).Wait(0xc0000)\n\
+            \t/usr/lib/go/src/sync/waitgroup.go:118 +0x48\nmain.main()\n\
+            \t/data/sessions/abc/generated/main.go:12 +0x9d\nexit status 2\n";
+        assert_eq!(
+            crash_location(stderr, Path::new(ROOT), &files(&["main.go"]), "go"),
+            Some(("src/main.go".to_string(), 12, None))
+        );
+        let rand = "panic: invalid argument to Intn\n\ngoroutine 1 [running]:\nmath/rand.(*Rand).Intn(...)\n\
+            \t/usr/lib/go/src/math/rand/rand.go:180\nmain.main()\n\t/data/sessions/abc/generated/util/pick.go:7 +0x1d\n";
+        assert_eq!(
+            crash_location(rand, Path::new(ROOT), &files(&["main.go", "util/pick.go"]), "go"),
+            Some(("src/util/pick.go".to_string(), 7, None))
+        );
+    }
+
+    #[test]
+    fn a_std_panic_in_rust_is_not_a_project_file() {
+        let stderr = "thread 'main' panicked at library/alloc/src/raw_vec/mod.rs:28:5:\ncapacity overflow\n";
+        assert_eq!(crash_location(stderr, Path::new(ROOT), &files(&["main.rs"]), "rs"), None);
+        let own = "thread 'main' panicked at generated/main.rs:3:5:\nboom\n";
+        assert_eq!(
+            crash_location(own, Path::new(ROOT), &files(&["main.rs"]), "rs"),
+            Some(("src/main.rs".to_string(), 3, Some(5)))
+        );
+    }
+
+    #[test]
+    fn node_and_c_report_absolute_paths_under_the_root() {
+        let node = "file:///data/sessions/abc/generated/main.ts:4\n    throw new Error('x');\n\
+            Error: x\n    at f (file:///data/sessions/abc/generated/lib/a.ts:4:11)\n";
+        assert_eq!(
+            crash_location(node, Path::new(ROOT), &files(&["main.ts", "lib/a.ts"]), "ts|js|mjs|cjs"),
+            Some(("src/main.ts".to_string(), 4, None))
+        );
+        let c = "atomis-session: /data/sessions/abc/generated/main.c:5: main: Assertion `x' failed.\n";
+        assert_eq!(
+            crash_location(c, Path::new(ROOT), &files(&["main.c"]), "c|cpp|cc|h|hpp"),
+            Some(("src/main.c".to_string(), 5, None))
+        );
+        // Not the project: another tree that merely has a `src/`.
+        let other = "/usr/src/debug/glibc/assert.c:101: oops\n";
+        assert_eq!(crash_location(other, Path::new(ROOT), &files(&["assert.c"]), "c"), None);
     }
 }

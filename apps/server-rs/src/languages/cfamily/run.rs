@@ -18,7 +18,7 @@ use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::report_aborted_tests;
 use crate::languages::common::{
-    classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files,
+    crash_location, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -234,59 +234,135 @@ fn runtime_pch_stamp(compiler: &str, header: &std::path::Path) -> String {
     format!("{}\n{}", compiler_stamp(compiler), header.display())
 }
 
-fn clang_project_path(file: &str) -> Option<String> {
-    let normalized = file.replace('\\', "/");
-    if let Some(rest) = normalized.strip_prefix("generated/") {
-        return Some(format!("src/{rest}"));
-    }
-    if normalized.starts_with("src/") {
-        return Some(normalized);
-    }
-    if let Some(index) = normalized.rfind("/generated/") {
-        return Some(format!("src/{}", &normalized[index + "/generated/".len()..]));
-    }
-    if let Some(index) = normalized.rfind("/src/") {
-        return Some(normalized[index + 1..].to_string());
-    }
-    None
+/// What clang reported, read against the project.
+pub struct ClangDiagnostics {
+    pub diagnostics: Vec<AppDiagnostic>,
+    /// Some error or warning was reported in a file outside the project
+    /// (a system header, mostly): its list entry, if any, is a pointer into
+    /// the user's code, and the full report says the rest — the candidate
+    /// notes that explain a template error live only there.
+    pub outside_project: bool,
 }
 
-pub fn parse_clang_diagnostics(stderr: &str) -> Vec<AppDiagnostic> {
+impl ClangDiagnostics {
+    /// Whether the raw compiler output should be shown too.
+    pub fn show_raw(&self) -> bool {
+        self.diagnostics.is_empty() || self.outside_project
+    }
+}
+
+/// `a/b/../c` → `a/c`: clang names libstdc++ headers through the driver's
+/// directory (`/usr/bin/../lib64/gcc/…/../../../../include/c++/16/vector`).
+fn lexically_normal(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| !last.is_empty() && *last != "..") => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+/// Reads clang's diagnostics into the project's files.
+///
+/// An error inside a header (`std::sort` on a type without `<`: every error
+/// is in `stl_heap.h`) used to keep the header's line number and no path —
+/// which the UI reads as "the entry file", so it pointed at `main.cpp:237`.
+/// Such an error now lands where the user's code is involved: the
+/// `note: in instantiation of … requested here` in the project, else the
+/// project line whose `#include` led there, with the header's own location
+/// kept in the message. One with neither is left to the raw output.
+pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[ProjectFile]) -> ClangDiagnostics {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
-        Regex::new(r"^(.+?\.(?:c|h|cpp|cc|hpp)):(\d+):(\d+): (error|warning|fatal error): (.+)$")
-            .expect("static")
+        Regex::new(r"^(.+?):(\d+):(\d+): (error|warning|fatal error|note): (.+)$").expect("static")
     });
+    static INCLUDED: OnceLock<Regex> = OnceLock::new();
+    let included = INCLUDED.get_or_init(|| {
+        Regex::new(r"^(?:In file included from|\s+from) (.+?):(\d+)[:,]$").expect("static")
+    });
+    let lines: Vec<&str> = stderr.split('\n').map(|line| line.trim_end_matches('\r')).collect();
     let mut diagnostics = Vec::new();
-    for line in stderr.split('\n') {
+    let mut outside_project = false;
+    for (index, line) in lines.iter().enumerate() {
         let Some(capture) = re.captures(line.trim()) else {
             continue;
         };
-        let file = capture.get(1).map(|m| m.as_str()).unwrap_or("");
-        let severity_text = capture.get(4).map(|m| m.as_str()).unwrap_or("error");
+        let severity_text = capture.get(4).map_or("error", |m| m.as_str());
+        if severity_text == "note" {
+            continue;
+        }
+        let file = capture.get(1).map_or("", |m| m.as_str());
+        let line_number = capture.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+        let column = capture.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(1);
+        let message = capture.get(5).map_or("", |m| m.as_str());
+        let located = match crate::languages::common::project_file(file, root, files) {
+            Some(path) => Some((path, line_number, column, message.to_string())),
+            None => {
+                outside_project = true;
+                // The notes that follow, up to the next diagnostic: the
+                // instantiation the user's code requested, else any note
+                // in the project.
+                let mut notes = lines[index + 1..]
+                    .iter()
+                    .map_while(|next| match re.captures(next.trim()) {
+                        Some(note) if note.get(4).is_some_and(|m| m.as_str() != "note") => None,
+                        other => Some(other),
+                    })
+                    .flatten()
+                    .filter_map(|note| {
+                        let path = crate::languages::common::project_file(note.get(1)?.as_str(), root, files)?;
+                        let line = note.get(2)?.as_str().parse().ok()?;
+                        let column = note.get(3)?.as_str().parse().ok()?;
+                        Some((path, line, column, note.get(5)?.as_str().contains("requested here")))
+                    })
+                    .collect::<Vec<_>>();
+                notes.sort_by_key(|note| !note.3);
+                let from_note = notes.into_iter().next().map(|(path, line, column, _)| (path, line, column));
+                // Else the include chain printed just above it, nearest first.
+                let from_include = || {
+                    lines[..index]
+                        .iter()
+                        .rev()
+                        .map_while(|previous| included.captures(previous))
+                        .find_map(|include| {
+                            let path = crate::languages::common::project_file(include.get(1)?.as_str(), root, files)?;
+                            Some((path, include.get(2)?.as_str().parse().ok()?, 1))
+                        })
+                };
+                from_note.or_else(from_include).map(|(path, user_line, user_column)| {
+                    let header = lexically_normal(&file.replace('\\', "/"));
+                    (path, user_line, user_column, format!("{message} (in {header}:{line_number}:{column})"))
+                })
+            }
+        };
+        let Some((path, line, column, message)) = located else {
+            continue;
+        };
         diagnostics.push(AppDiagnostic {
-            message: capture.get(5).map(|m| m.as_str()).unwrap_or("").to_string(),
-            path: clang_project_path(file),
+            message,
+            path: Some(path),
             severity: if severity_text == "warning" {
                 Severity::Warning
             } else {
                 Severity::Error
             },
-            line: capture
-                .get(2)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(1),
-            column: capture
-                .get(3)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(1),
+            line,
+            column,
             end_line: None,
             end_column: None,
             code: None,
             source: Some("clang".to_string()),
         });
     }
-    dedupe_diagnostics(diagnostics)
+    ClangDiagnostics {
+        diagnostics: dedupe_diagnostics(diagnostics),
+        outside_project,
+    }
 }
 
 /// Generates the test main translation unit (byte parity with
@@ -501,13 +577,13 @@ pub async fn run(
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
-    let compile_diagnostics = parse_clang_diagnostics(&compile.stderr);
+    let compile_diagnostics = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
     emit(RunnerEvent::Diagnostic {
         owner: "compiler".to_string(),
-        diagnostics: compile_diagnostics.clone(),
+        diagnostics: compile_diagnostics.diagnostics.clone(),
     });
     if compile.exit_code != Some(0) || compile.limit.is_some() {
-        if compile_diagnostics.is_empty() {
+        if compile_diagnostics.show_raw() {
             emit(RunnerEvent::Output {
                 stream: Stream::Stderr,
                 chunk: compile.stderr.clone(),
@@ -548,26 +624,15 @@ pub async fn run(
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        static LOC: OnceLock<Regex> = OnceLock::new();
-        let re = LOC.get_or_init(|| {
-            Regex::new(r"(?:generated|src)[/\\]([\w./-]+\.(?:c|cpp|cc|h|hpp)):(\d+)")
-                .expect("static")
-        });
-        let location = re.captures(&result.stderr);
+        let location =
+            crash_location(&result.stderr, &session.root, &snapshot.files, "c|cpp|cc|h|hpp");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
                 message: "Program crashed or exited abnormally".to_string(),
-                path: location
-                    .as_ref()
-                    .and_then(|c| c.get(1))
-                    .map(|m| format!("src/{}", m.as_str())),
+                path: location.as_ref().map(|(path, _, _)| path.clone()),
                 severity: Severity::Error,
-                line: location
-                    .as_ref()
-                    .and_then(|c| c.get(2))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
+                line: location.as_ref().map_or(1, |(_, line, _)| *line),
                 column: 1,
                 end_line: None,
                 end_column: None,
@@ -670,18 +735,19 @@ async fn run_tests(
             return;
         }
         if compile.exit_code != Some(0) {
-            let diagnostics = parse_clang_diagnostics(&compile.stderr);
-            if diagnostics.is_empty() {
+            let parsed = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+            if parsed.show_raw() {
                 let _ = events.send(RunnerEvent::Output {
                     stream: Stream::Stderr,
                     chunk: compile.stderr.clone(),
                     category: OutputCategory::Error,
                     source_location: None,
                 });
-            } else {
+            }
+            if !parsed.diagnostics.is_empty() {
                 let _ = events.send(RunnerEvent::Diagnostic {
                     owner: "compiler".to_string(),
-                    diagnostics,
+                    diagnostics: parsed.diagnostics,
                 });
             }
             let _ = events.send(empty_summary(compile.duration_ms));
@@ -732,18 +798,19 @@ async fn run_tests(
         return;
     }
     if link.exit_code != Some(0) {
-        let diagnostics = parse_clang_diagnostics(&link.stderr);
-        if diagnostics.is_empty() {
+        let parsed = parse_clang_diagnostics(&link.stderr, &session.root, &snapshot.files);
+        if parsed.show_raw() {
             let _ = events.send(RunnerEvent::Output {
                 stream: Stream::Stderr,
                 chunk: link.stderr.clone(),
                 category: OutputCategory::Error,
                 source_location: None,
             });
-        } else {
+        }
+        if !parsed.diagnostics.is_empty() {
             let _ = events.send(RunnerEvent::Diagnostic {
                 owner: "compiler".to_string(),
-                diagnostics,
+                diagnostics: parsed.diagnostics,
             });
         }
         let _ = events.send(empty_summary(link.duration_ms));
@@ -885,6 +952,104 @@ async fn run_tests(
         leaked: 0,
         duration_ms: execution.duration_ms,
     });
+}
+
+#[cfg(test)]
+mod clang_diagnostic_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn files(paths: &[&str]) -> Vec<ProjectFile> {
+        paths
+            .iter()
+            .map(|path| ProjectFile { path: path.to_string(), uri: String::new(), source: String::new() })
+            .collect()
+    }
+
+    /// The first 40 lines of clang++ 22 on `struct P{int x;};
+    /// std::vector<P> v{{1},{2}}; std::sort(v.begin(), v.end());`, the
+    /// session root rewritten to `/ws`. Every error is in a libstdc++ header.
+    const SORT_WITHOUT_LESS: &str = r#"In file included from /ws/generated/main.cpp:2:
+In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/algorithm:63:
+In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:61:
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_heap.h:237:8: error: no matching function for call to object of type 'std::less<void>'
+  237 |           if (__comp(*(__first + __secondChild),
+      |               ^~~~~~
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_heap.h:357:9: note: in instantiation of function template specialization 'std::__adjust_heap<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, long, P, std::less<void>>' requested here
+  357 |           std::__adjust_heap(__first, __parent, __len, _GLIBCXX_MOVE(__value),
+      |                ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:1593:12: note: in instantiation of function template specialization 'std::__make_heap<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, std::less<void>>' requested here
+ 1593 |       std::__make_heap(__first, __middle, __comp);
+      |            ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:1876:12: note: in instantiation of function template specialization 'std::__heap_select<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, std::less<void>>' requested here
+ 1876 |       std::__heap_select(__first, __middle, __last, __comp);
+      |            ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:1892:13: note: in instantiation of function template specialization 'std::__partial_sort<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, std::less<void>>' requested here
+ 1892 |               std::__partial_sort(__first, __last, __last, __comp);
+      |                    ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:1913:9: note: in instantiation of function template specialization 'std::__introsort_loop<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, long, std::less<void>>' requested here
+ 1913 |           std::__introsort_loop(__first, __last,
+      |                ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:4817:12: note: in instantiation of function template specialization 'std::__sort<__gnu_cxx::__normal_iterator<P *, std::vector<P>>, std::less<void>>' requested here
+ 4817 |       std::__sort(__first, __last, __gnu_cxx::__ops::less());
+      |            ^
+/ws/generated/main.cpp:6:35: note: in instantiation of function template specialization 'std::sort<__gnu_cxx::__normal_iterator<P *, std::vector<P>>>' requested here
+    6 |   std::vector<P> v{{1},{2}}; std::sort(v.begin(), v.end());
+      |                                   ^
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_function.h:598:2: note: candidate template ignored: substitution failure [with _Tp = P &, _Up = P &]: invalid operands to binary expression ('P' and 'P')
+  598 |         operator()(_Tp&& __t, _Up&& __u) const
+      |         ^
+  599 |         noexcept(noexcept(std::forward<_Tp>(__t) < std::forward<_Up>(__u)))
+  600 |         -> decltype(std::forward<_Tp>(__t) < std::forward<_Up>(__u))
+      |                                            ~
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_function.h:615:2: note: candidate template ignored: could not match '_Tp *' against 'P'
+  615 |         operator()(_Tp* __t, _Up* __u) const noexcept
+      |         ^
+In file included from /ws/generated/main.cpp:2:
+In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/algorithm:63:
+In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_algo.h:61:
+/usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../include/c++/16/bits/stl_heap.h:147:15: error: no matching function for call to object of type 'std::less<void>'
+"#;
+
+    #[test]
+    fn a_header_error_lands_on_the_line_that_instantiated_it() {
+        let parsed = parse_clang_diagnostics(SORT_WITHOUT_LESS, Path::new("/ws"), &files(&["main.cpp"]));
+        assert!(parsed.outside_project);
+        assert!(parsed.show_raw(), "the full report carries the candidate notes");
+        let first = &parsed.diagnostics[0];
+        assert_eq!(first.path.as_deref(), Some("src/main.cpp"));
+        assert_eq!((first.line, first.column), (6, 35), "the std::sort call, not stl_heap.h:237");
+        assert!(
+            first.message.ends_with("(in /usr/include/c++/16/bits/stl_heap.h:237:8)"),
+            "{}",
+            first.message
+        );
+        assert!(parsed.diagnostics.iter().all(|d| d.path.as_deref() == Some("src/main.cpp")));
+    }
+
+    #[test]
+    fn without_a_note_the_include_line_stands_in_and_without_either_nothing_does() {
+        let included = "In file included from /ws/generated/main.c:3:\n\
+                        In file included from /ws/generated/util.h:1:\n\
+                        /usr/include/stdio.h:12:1: error: unknown type name 'oops'\n";
+        let parsed = parse_clang_diagnostics(included, Path::new("/ws"), &files(&["main.c", "util.h"]));
+        let only = &parsed.diagnostics[0];
+        assert_eq!((only.path.as_deref(), only.line), (Some("src/util.h"), 1), "the nearest project include");
+
+        // The runtime header is not the project, and the entry file is no
+        // stand-in: nothing in the list, the raw output instead.
+        let stray = "/ws/generated/atomis_runtime.h:9:2: error: boom\n";
+        let parsed = parse_clang_diagnostics(stray, Path::new("/ws"), &files(&["main.c"]));
+        assert!(parsed.diagnostics.is_empty());
+        assert!(parsed.show_raw());
+
+        // Ordinary errors are untouched and keep the raw output hidden.
+        let plain = "/ws/generated/main.c:4:5: error: use of undeclared identifier 'y'\n";
+        let parsed = parse_clang_diagnostics(plain, Path::new("/ws"), &files(&["main.c"]));
+        assert_eq!(parsed.diagnostics[0].path.as_deref(), Some("src/main.c"));
+        assert_eq!((parsed.diagnostics[0].line, parsed.diagnostics[0].column), (4, 5));
+        assert!(!parsed.show_raw());
+    }
 }
 
 #[cfg(test)]

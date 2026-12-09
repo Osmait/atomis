@@ -16,7 +16,7 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
+    crash_location, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
     ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -464,26 +464,14 @@ pub async fn run(
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        static LOC: OnceLock<Regex> = OnceLock::new();
-        let re = LOC.get_or_init(|| {
-            Regex::new(r"(?:^|[\s\t])(?:.*[/\\])?(?:generated|src)[/\\]([\w./-]+\.go):(\d+)")
-                .expect("static")
-        });
-        let location = re.captures(&result.stderr);
+        let location = crash_location(&result.stderr, &session.root, &snapshot.files, "go");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
                 message: "Program panicked or exited abnormally".to_string(),
-                path: location
-                    .as_ref()
-                    .and_then(|c| c.get(1))
-                    .map(|m| format!("src/{}", m.as_str())),
+                path: location.as_ref().map(|(path, _, _)| path.clone()),
                 severity: Severity::Error,
-                line: location
-                    .as_ref()
-                    .and_then(|c| c.get(2))
-                    .and_then(|m| m.as_str().parse().ok())
-                    .unwrap_or(1),
+                line: location.as_ref().map_or(1, |(_, line, _)| *line),
                 column: 1,
                 end_line: None,
                 end_column: None,
