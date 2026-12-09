@@ -118,19 +118,39 @@ impl Utf8Carry {
     }
 
     pub fn decode(&mut self, chunk: &[u8]) -> String {
-        let mut bytes = std::mem::take(&mut self.pending);
-        bytes.extend_from_slice(chunk);
-        match std::str::from_utf8(&bytes) {
-            Ok(text) => text.to_string(),
-            Err(error) => {
-                let valid = error.valid_up_to();
-                match error.error_len() {
-                    // A truly invalid sequence: nothing more will fix it.
-                    Some(_) => String::from_utf8_lossy(&bytes).into_owned(),
-                    // Incomplete tail: decode what is whole, keep the rest.
-                    None => {
-                        self.pending = bytes[valid..].to_vec();
-                        String::from_utf8_lossy(&bytes[..valid]).into_owned()
+        let joined;
+        let bytes: &[u8] = if self.pending.is_empty() {
+            chunk
+        } else {
+            self.pending.extend_from_slice(chunk);
+            joined = std::mem::take(&mut self.pending);
+            &joined
+        };
+        let mut text = String::with_capacity(bytes.len());
+        let mut rest = bytes;
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    return text;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    // Checked already: `valid_up_to` is where it stops being so.
+                    text.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                    match error.error_len() {
+                        // A truly invalid sequence: nothing more will fix it,
+                        // and decoding goes on after it — a sequence split at
+                        // the end of this same chunk is still carried.
+                        Some(len) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            rest = &after[len..];
+                        }
+                        // Incomplete tail: keep it for the next chunk.
+                        None => {
+                            self.pending = after.to_vec();
+                            return text;
+                        }
                     }
                 }
             }
@@ -493,6 +513,22 @@ mod tests {
         assert_eq!(carry.decode(&[0xC3]), "");
         assert_eq!(carry.finish(), "\u{FFFD}");
         assert_eq!(carry.finish(), "");
+    }
+
+    #[test]
+    fn utf8_carry_keeps_a_split_sequence_after_an_invalid_byte() {
+        // The invalid byte used to send the whole chunk through the lossy
+        // path, the incomplete € with it: two U+FFFD for one character.
+        let mut carry = Utf8Carry::new();
+        let euro = "€".as_bytes();
+        let mut decoded = carry.decode(&[b'a', 0xFF, b'b', euro[0], euro[1]]);
+        decoded.push_str(&carry.decode(&[euro[2], b'c']));
+        decoded.push_str(&carry.finish());
+        assert_eq!(decoded, "a\u{FFFD}b€c");
+        // Invalid runs are replaced as the lossy decoder does, one U+FFFD
+        // per maximal invalid sequence.
+        let bytes = [0xF0, 0x9F, b'x', 0xFF, 0xFE, b'y'];
+        assert_eq!(Utf8Carry::new().decode(&bytes), String::from_utf8_lossy(&bytes));
     }
 
     #[test]

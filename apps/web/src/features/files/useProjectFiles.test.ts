@@ -14,7 +14,31 @@ import { confirmAction } from "../../shared/ui/confirm.js";
 vi.mock("../../shared/ui/confirm.js", () => ({ confirmAction: vi.fn() }));
 import type { ProjectFile } from "../../shared/types.js";
 
-function mount(initialFiles: ProjectFile[]) {
+/** Just enough of a Monaco model to count how often its text is read. */
+function fakeModel(text: string) {
+	let value = text;
+	let versionId = 1;
+	const model = {
+		reads: 0,
+		getValue: () => {
+			model.reads += 1;
+			return value;
+		},
+		setValue: (next: string) => {
+			value = next;
+			versionId += 1;
+		},
+		getVersionId: () => versionId,
+	};
+	return model;
+}
+
+interface FakeMonaco {
+	Uri: { parse: (uri: string) => string };
+	editor: { getModel: (uri: string) => ReturnType<typeof fakeModel> | undefined };
+}
+
+function mount(initialFiles: ProjectFile[], monaco?: FakeMonaco) {
 	const session = {
 		sessionId: "s".repeat(32),
 		documentUri: "file:///ws/src/main.zig",
@@ -37,7 +61,7 @@ function mount(initialFiles: ProjectFile[]) {
 					typeof next === "function" ? next(filesRef.current) : next;
 			},
 			lspClientsRef: { current: {} },
-			monacoRef: { current: undefined },
+			monacoRef: { current: monaco as never },
 			openInLsp: () => undefined,
 			pinnedLogLocationRef: { current: undefined },
 			logSourceDecorationsRef: { current: undefined },
@@ -53,6 +77,12 @@ const file = (path: string): ProjectFile => ({
 	uri: `file:///ws/src/${path}`,
 	source: "",
 });
+
+const catalog = (main: string, b = "b"): ProjectFile[] => [
+	{ ...file("main.zig"), source: main },
+	{ ...file("a.zig"), source: "a" },
+	{ ...file("b.zig"), source: b },
+];
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -72,6 +102,36 @@ describe("useProjectFiles", () => {
 		expect(rendered.result.current.openTabs).toEqual(["main.zig"]);
 		// And the deleted file's diagnostics were pruned at operation time.
 		expect(pruned).toEqual(["extra.zig"]);
+	});
+
+	it("reconciling the catalog reads back only the models whose file changed", () => {
+		const models = new Map([
+			["file:///ws/src/main.zig", fakeModel("main")],
+			["file:///ws/src/a.zig", fakeModel("a")],
+			["file:///ws/src/b.zig", fakeModel("b")],
+		]);
+		const monaco = {
+			Uri: { parse: (uri: string) => uri },
+			editor: { getModel: (uri: string) => models.get(uri) },
+		};
+		const { rendered } = mount([], monaco);
+		act(() => rendered.result.current.reconcileCatalog(catalog("main")));
+		const reads = () => [...models.values()].map((model) => model.reads);
+		expect(reads()).toEqual([1, 1, 1]);
+		// A keystroke in main.zig: the editor's model has the new text, and
+		// so does the catalog. Every other model used to be read whole on
+		// every keystroke.
+		const main = models.get("file:///ws/src/main.zig");
+		main?.setValue("main!");
+		act(() => rendered.result.current.reconcileCatalog(catalog("main!")));
+		expect(reads()).toEqual([2, 1, 1]);
+		// A peer's edit of b.zig still reaches b's model.
+		act(() => rendered.result.current.reconcileCatalog(catalog("main!", "b2")));
+		expect(models.get("file:///ws/src/b.zig")?.getValue()).toBe("b2");
+		// And a model changed behind the catalog's back is put right.
+		models.get("file:///ws/src/a.zig")?.setValue("typed while away");
+		act(() => rendered.result.current.reconcileCatalog(catalog("main!", "b2")));
+		expect(models.get("file:///ws/src/a.zig")?.getValue()).toBe("a");
 	});
 
 	it("deletes nothing when the confirmation is cancelled", async () => {

@@ -13,7 +13,7 @@ use crate::protocol::{
     RUNTIME_REPLACED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
-use crate::domain::session::{Session, SessionSettings, Snapshot};
+use crate::domain::session::{Session, SessionSettings};
 use crate::state::AppState;
 
 fn to_json(event: &ServerEvent) -> String {
@@ -257,7 +257,7 @@ async fn serve_runtime(
         };
         let Ok(Some(Ok(message))) = next else { break false };
         let text = match message {
-            Message::Text(text) => text.to_string(),
+            Message::Text(text) => text,
             Message::Binary(_) => break false,
             Message::Close(_) => break false,
             _ => continue,
@@ -266,13 +266,13 @@ async fn serve_runtime(
             break false;
         }
         crate::page_cache::touch();
-        let parsed: Result<RuntimeClientMessage, _> = serde_json::from_str(&text);
+        let parsed: Result<RuntimeClientMessage, _> = serde_json::from_str(text.as_str());
         let message = match parsed {
             Ok(message) => message,
             Err(error) => {
                 let recoverable = ServerEvent::ServerError {
                     recoverable: true,
-                    message: if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                    message: if serde_json::from_str::<serde_json::Value>(text.as_str()).is_err() {
                         "Invalid JSON runtime message".to_string()
                     } else {
                         "Invalid runtime message".to_string()
@@ -469,7 +469,7 @@ fn install_then_run(
         }
         let auto_run = session.settings.lock().await.auto_run;
         if auto_run && session.support.get(&session.language).is_some_and(|support| support.run) {
-            let version = session.current().await.version;
+            let version = session.version().await;
             scheduler.run(version, Some(session.language)).await;
         }
     });
@@ -709,36 +709,41 @@ async fn handle_message(
     first_settings: &mut FirstSettings,
     message: RuntimeClientMessage,
 ) -> Result<(), String> {
-    let mutation = match &message {
-        RuntimeClientMessage::DocumentUpdate { version, path, source, base_revision, .. } =>
-            Some((*version, path.clone(), Some(source.clone()), *base_revision)),
-        RuntimeClientMessage::FileCreate { version, path, base_revision, .. }
-        | RuntimeClientMessage::FileRename { version, path, base_revision, .. }
-        | RuntimeClientMessage::FileDelete { version, path, base_revision, .. } =>
-            Some((*version, path.clone(), None, *base_revision)),
-        RuntimeClientMessage::WorkspaceReset { version, base_revision, .. } =>
-            Some((*version, String::new(), None, *base_revision)),
+    let version = message.mutation_version();
+    // What a shared workspace needs to hear about the mutation. A scratch
+    // session shares nothing, so it copies nothing — the source of a
+    // keystroke least of all.
+    let shared = match (&message, session.workspace_id.is_some()) {
+        (_, false) => None,
+        (RuntimeClientMessage::DocumentUpdate { path, source, base_revision, .. }, true) =>
+            Some((path.clone(), Some(source.clone()), *base_revision)),
+        (RuntimeClientMessage::FileCreate { path, base_revision, .. }
+        | RuntimeClientMessage::FileRename { path, base_revision, .. }
+        | RuntimeClientMessage::FileDelete { path, base_revision, .. }, true) =>
+            Some((path.clone(), None, *base_revision)),
+        (RuntimeClientMessage::WorkspaceReset { base_revision, .. }, true) =>
+            Some((String::new(), None, *base_revision)),
         _ => None,
     };
     let lock = match session.workspace_id.as_deref() {
-        Some(workspace) if mutation.is_some() || matches!(message, RuntimeClientMessage::RunRequest { .. }) =>
+        Some(workspace) if version.is_some() || matches!(message, RuntimeClientMessage::RunRequest { .. }) =>
             Some(collab.edit_lock(workspace).await),
         _ => None,
     };
     let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
     if let Some(workspace) = session.workspace_id.as_deref() {
-        if let Some((version, path, _, base)) = &mutation {
+        if let Some((path, _, base)) = &shared {
             if let Err(conflict) = collab.check_writer_base(workspace, &session.id, *base).await {
-                refuse_conflict(session, outbox, path, *version, message.is_file_operation(), conflict).await;
+                refuse_conflict(session, outbox, path, version, message.is_file_operation(), conflict).await;
                 return Ok(());
             }
         }
-        if lock.is_some() { session.refresh_files().await?; }
+        if lock.is_some() { session.sync_files().await?; }
     }
     let file_operation = message.is_file_operation();
     handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await?;
-    if let Some((version, path, source, base)) = mutation {
-        if let Some(workspace) = session.workspace_id.as_deref() {
+    if let Some(version) = version {
+        if let (Some(workspace), Some((path, source, base))) = (session.workspace_id.as_deref(), shared) {
             let recorded = match source {
                 Some(source) => collab.record_edit(workspace, &session.id, &path, &source, base).await,
                 None => collab.record_files(workspace, &session.id, base).await,
@@ -749,7 +754,7 @@ async fn handle_message(
             let revision = match recorded {
                 Ok(revision) => revision,
                 Err(conflict) => {
-                    refuse_conflict(session, outbox, &path, version, file_operation, conflict).await;
+                    refuse_conflict(session, outbox, &path, Some(version), file_operation, conflict).await;
                     return Ok(());
                 }
             };
@@ -847,17 +852,19 @@ async fn refuse_conflict(
     session: &Arc<Session>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
     path: &str,
-    version: u64,
+    version: Option<u64>,
     file_operation: bool,
     conflict: crate::domain::collab::Conflict,
 ) {
     let _ = outbox.send(ServerEvent::DocumentConflict { path: path.to_string(), revision: conflict.current });
-    let files = if file_operation {
-        session.refresh_files().await.ok().map(|snapshot| snapshot.files)
-    } else {
-        None
-    };
-    let _ = outbox.send(ServerEvent::DocumentRefused { document_version: version, files });
+    if let Some(version) = version {
+        let files = if file_operation {
+            session.refresh_files().await.ok().map(|snapshot| snapshot.files)
+        } else {
+            None
+        };
+        let _ = outbox.send(ServerEvent::DocumentRefused { document_version: version, files });
+    }
 }
 
 async fn handle_message_inner(
@@ -883,8 +890,8 @@ async fn handle_message_inner(
             source,
             ..
         } => {
-            let snapshot = session.update(version, &path, &source).await?;
-            after_store_change(session, scheduler, outbox, &snapshot, &path, false).await;
+            let version = session.update(version, &path, source).await?;
+            after_store_change(session, scheduler, outbox, version, None, &path).await;
             Ok(())
         }
         RuntimeClientMessage::FileCreate {
@@ -894,7 +901,7 @@ async fn handle_message_inner(
             ..
         } => {
             let snapshot = session.create_file(version, &path, &source).await?;
-            after_store_change(session, scheduler, outbox, &snapshot, &path, true).await;
+            after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
             Ok(())
         }
         RuntimeClientMessage::FileRename {
@@ -904,18 +911,18 @@ async fn handle_message_inner(
             ..
         } => {
             let snapshot = session.rename_file(version, &path, &new_path).await?;
-            after_store_change(session, scheduler, outbox, &snapshot, &path, true).await;
+            after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
             Ok(())
         }
         RuntimeClientMessage::FileDelete { version, path, .. } => {
             let snapshot = session.delete_file(version, &path).await?;
-            after_store_change(session, scheduler, outbox, &snapshot, &path, true).await;
+            after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), &path).await;
             Ok(())
         }
         RuntimeClientMessage::WorkspaceReset { version, scaffold, .. } => {
             scheduler.cancel().await;
             let snapshot = session.reset_files(version, scaffold).await?;
-            after_store_change(session, scheduler, outbox, &snapshot, packs::pack(session.language).entry_file, true).await;
+            after_store_change(session, scheduler, outbox, snapshot.version, Some(snapshot.files), packs::pack(session.language).entry_file).await;
             Ok(())
         }
         RuntimeClientMessage::RunRequest {
@@ -925,7 +932,7 @@ async fn handle_message_inner(
             if !session.support.get(&target).is_some_and(|s| s.run) {
                 return Err(run_disabled_message(target));
             }
-            if version != session.current().await.version {
+            if version != session.version().await {
                 return Err("Run version is not current".to_string());
             }
             if interactive.unwrap_or(false) {
@@ -955,7 +962,7 @@ async fn handle_message_inner(
         }
         RuntimeClientMessage::RunCancel { .. } => {
             scheduler.cancel().await;
-            let version = session.current().await.version;
+            let version = session.version().await;
             let _ = outbox.send(ServerEvent::RunStateEvent {
                 document_version: version,
                 run_id: None,
@@ -998,7 +1005,7 @@ async fn handle_message_inner(
             if std::mem::take(&mut first_settings.run) {
                 // The connection's first settings start its first run, with
                 // them — or, with Auto Run off, no run at all.
-                let version = session.current().await.version;
+                let version = session.version().await;
                 if auto_run {
                     scheduler.run(version, Some(session.language)).await;
                 } else {
@@ -1022,19 +1029,19 @@ async fn after_store_change(
     session: &Arc<Session>,
     scheduler: &Arc<RunScheduler>,
     outbox: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
-    snapshot: &Snapshot,
+    version: u64,
+    catalog: Option<Vec<crate::protocol::ProjectFile>>,
     path: &str,
-    catalog_changed: bool,
 ) {
     // The catalog carries every file's full source, so echoing it after a
     // keystroke sent the whole project back for a one-character edit — on a
     // tablet over a tailnet, on every keystroke. The client already has the
     // text it just typed; only a change to the set of files tells it
     // something it does not know.
-    if catalog_changed {
+    if let Some(files) = catalog {
         let _ = outbox.send(ServerEvent::ProjectFiles {
-            document_version: snapshot.version,
-            files: snapshot.files.clone(),
+            document_version: version,
+            files,
         });
     }
     let language = packs::pack_for_path(path)
@@ -1044,7 +1051,7 @@ async fn after_store_change(
         scheduler.document_updated(Some(language)).await;
     } else {
         let _ = outbox.send(ServerEvent::RunStateEvent {
-            document_version: snapshot.version,
+            document_version: version,
             run_id: None,
             state: RunState::Idle,
         });

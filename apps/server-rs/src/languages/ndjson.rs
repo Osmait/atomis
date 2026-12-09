@@ -62,32 +62,38 @@ impl<'a> ProbeReader<'a> {
         // character split across two reads must not become U+FFFD inside a
         // preview.
         self.buffer.push_str(&self.decoder.decode(chunk));
-        while let Some(newline) = self.buffer.find('\n') {
-            let line: String = self.buffer.drain(..=newline).collect();
-            let line = line.trim_end_matches('\n');
+        // By offset, drained once: a drain per line moved the rest of the
+        // buffer every time.
+        let buffer = std::mem::take(&mut self.buffer);
+        let mut consumed = 0;
+        while let Some(newline) = buffer[consumed..].find('\n') {
+            let line = &buffer[consumed..consumed + newline];
+            consumed += newline + 1;
             if line.len() > MAX_LINE {
                 self.error = Some("Probe event exceeds 64 KiB".into());
-                return;
+                break;
             }
             if !line.is_empty() {
-                self.parse(line.to_string());
+                self.parse(line);
             }
             if self.error.is_some() {
-                return;
+                break;
             }
         }
-        if self.buffer.len() > MAX_LINE {
+        self.buffer = buffer;
+        self.buffer.drain(..consumed);
+        if self.error.is_none() && self.buffer.len() > MAX_LINE {
             self.error = Some("Probe event exceeds 64 KiB".into());
         }
     }
 
-    fn parse(&mut self, line: String) {
+    fn parse(&mut self, line: &str) {
         self.events += 1;
         if self.events > self.max_events {
             self.error = Some("Probe event count exceeds run limit".into());
             return;
         }
-        match serde_json::from_str::<RawProbeEvent>(&line) {
+        match serde_json::from_str::<RawProbeEvent>(line) {
             Ok(event) if event.protocol_version == 1 && event.kind == "probe_value" => {
                 (self.on_event)(event);
             }
@@ -174,32 +180,38 @@ impl<'a> TestReader<'a> {
             return;
         }
         self.buffer.push_str(&self.decoder.decode(chunk));
-        while let Some(newline) = self.buffer.find('\n') {
-            let line: String = self.buffer.drain(..=newline).collect();
-            let line = line.trim_end_matches('\n');
+        // By offset, drained once: a drain per line moved the rest of the
+        // buffer every time.
+        let buffer = std::mem::take(&mut self.buffer);
+        let mut consumed = 0;
+        while let Some(newline) = buffer[consumed..].find('\n') {
+            let line = &buffer[consumed..consumed + newline];
+            consumed += newline + 1;
             if line.len() > MAX_LINE {
                 self.error = Some("Test event exceeds 64 KiB".into());
-                return;
+                break;
             }
             if !line.is_empty() {
-                self.parse(line.to_string());
+                self.parse(line);
             }
             if self.error.is_some() {
-                return;
+                break;
             }
         }
-        if self.buffer.len() > MAX_LINE {
+        self.buffer = buffer;
+        self.buffer.drain(..consumed);
+        if self.error.is_none() && self.buffer.len() > MAX_LINE {
             self.error = Some("Test event exceeds 64 KiB".into());
         }
     }
 
-    fn parse(&mut self, line: String) {
+    fn parse(&mut self, line: &str) {
         self.events += 1;
         if self.events > self.max_events {
             self.error = Some("Test event count exceeds run limit".into());
             return;
         }
-        match serde_json::from_str::<TestEnvelope>(&line) {
+        match serde_json::from_str::<TestEnvelope>(line) {
             Ok(envelope) if envelope.protocol_version == 1 => (self.on_event)(envelope.event),
             Ok(_) => self.error = Some("Invalid test event".into()),
             Err(error) => self.error = Some(format!("Invalid test JSON: {error}")),

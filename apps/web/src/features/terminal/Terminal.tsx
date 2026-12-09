@@ -1,4 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, {
+	memo,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useRef,
+	useState,
+} from "react";
 import type { RunResult, TestCase } from "@atomis/protocol";
 import { useDismissable } from "../../shared/ui/useDismissable.js";
 import { sanitizeTerminalText } from "../../shared/lib/ansi.js";
@@ -11,7 +18,6 @@ export type TerminalTab = "output" | "problems" | "runtime" | "deps" | "input" |
 
 interface OutputEntryProps {
 	entry: TerminalEntry;
-	index: number;
 	child?: boolean;
 	baseTime: number | undefined;
 	entryFile: string;
@@ -20,7 +26,14 @@ interface OutputEntryProps {
 	onEntryLeave: () => void;
 }
 
-function OutputEntry(props: OutputEntryProps): React.JSX.Element {
+/**
+ * One line of output. Memoized: the panel re-renders with every keystroke
+ * and every chunk, and up to 500 of these each ran the terminal sanitizer
+ * again over a line that had not changed. Entries are never mutated, and
+ * the handlers come through `useLatest`, so a line re-renders only when it
+ * or the run's base time does.
+ */
+const OutputEntry = memo(function OutputEntry(props: OutputEntryProps): React.JSX.Element {
 	const { entry } = props;
 	const location = entry.sourceLocation;
 	const originPath = location?.path ?? `src/${props.entryFile}`;
@@ -68,6 +81,24 @@ function OutputEntry(props: OutputEntryProps): React.JSX.Element {
 				</span>
 			)}
 		</div>
+	);
+});
+
+/**
+ * A stable function that always calls the latest `callback`: the parent
+ * passes fresh closures on every render, which would defeat OutputEntry's
+ * memo while doing exactly what the previous ones did.
+ */
+function useLatest<Callback extends (...args: never[]) => void>(
+	callback: Callback,
+): (...args: Parameters<Callback>) => void {
+	const ref = useRef(callback);
+	useLayoutEffect(() => {
+		ref.current = callback;
+	});
+	return useCallback(
+		(...args: Parameters<Callback>) => ref.current(...args),
+		[],
 	);
 }
 
@@ -216,12 +247,15 @@ export function Terminal(props: TerminalProps): React.JSX.Element {
 	const firstEntry = props.output[0];
 	if (!firstEntry) baseTimeRef.current = undefined;
 	else baseTimeRef.current ??= firstEntry.receivedAt;
+	const onEntryClick = useLatest(props.onEntryClick);
+	const onEntryHover = useLatest(props.onEntryHover);
+	const onEntryLeave = useLatest(props.onEntryLeave);
 	const entryProps = {
 		baseTime: baseTimeRef.current,
 		entryFile: props.entryFile,
-		onEntryClick: props.onEntryClick,
-		onEntryHover: props.onEntryHover,
-		onEntryLeave: props.onEntryLeave,
+		onEntryClick,
+		onEntryHover,
+		onEntryLeave,
 	};
 	return (
 		<section className={`side-panel${props.focused ? " kb-zone" : ""}`}>
@@ -458,7 +492,6 @@ export function Terminal(props: TerminalProps): React.JSX.Element {
 							row.kind === "line" ? (
 								<OutputEntry
 									entry={row.entry}
-									index={row.index}
 									// Keyed by seq: the buffer index shifts when the
 									// 500-entry window slides, and index keys re-mounted
 									// every row past that point.
@@ -484,7 +517,6 @@ export function Terminal(props: TerminalProps): React.JSX.Element {
 											<OutputEntry
 												child
 												entry={grouped.entry}
-												index={grouped.index}
 												key={grouped.entry.seq ?? grouped.index}
 												{...entryProps}
 											/>

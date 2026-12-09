@@ -245,6 +245,12 @@ impl Session {
         self.snapshot.lock().await.clone()
     }
 
+    /// The document version alone: `current()` copies every file (up to
+    /// `MAX_PROJECT_BYTES`), which a check of the version has no use for.
+    pub async fn version(&self) -> u64 {
+        self.snapshot.lock().await.version
+    }
+
     /// Caller holds the workspace edit lock. Keep the per-connection version,
     /// but refresh the file catalog before validating a shared mutation/run.
     ///
@@ -256,6 +262,19 @@ impl Session {
     pub async fn refresh_files(&self) -> Result<Snapshot, String> {
         if self.workspace_id.is_none() { return Ok(self.current().await); }
         let mut snapshot = self.snapshot.lock().await;
+        self.reload_files(&mut snapshot).await?;
+        Ok(snapshot.clone())
+    }
+
+    /// `refresh_files` for a caller with no use for the result: the
+    /// catalog is re-read, but not copied out again.
+    pub async fn sync_files(&self) -> Result<(), String> {
+        if self.workspace_id.is_none() { return Ok(()); }
+        let mut snapshot = self.snapshot.lock().await;
+        self.reload_files(&mut snapshot).await
+    }
+
+    async fn reload_files(&self, snapshot: &mut Snapshot) -> Result<(), String> {
         let mut files: Vec<ProjectFile> =
             crate::domain::workspace::read_sources(&self.root, &self.source_root, &self.entry_path)
                 .await
@@ -277,7 +296,7 @@ impl Session {
             }
         }
         let version = snapshot.version;
-        self.commit(&mut snapshot, version, files)
+        self.commit(snapshot, version, files)
     }
 
     /// Stage a complete replacement before moving the current source tree.
@@ -318,10 +337,10 @@ impl Session {
         }
         swapped?;
         let files = sources.iter().map(|file| self.project_file(&file.path, file.source.clone())).collect();
-        let result = self.commit(&mut snapshot, version, files);
+        self.commit(&mut snapshot, version, files)?;
         // The previous source tree remains recoverable on disk. In a scratch
         // session it is removed with the session, like the compiler caches.
-        result
+        Ok(snapshot.clone())
     }
 
     pub async fn reset_files(&self, version: u64, scaffold: crate::protocol::WorkspaceScaffold) -> Result<Snapshot, String> {
@@ -368,7 +387,7 @@ impl Session {
         }
     }
 
-    fn commit(&self, snapshot: &mut Snapshot, version: u64, mut files: Vec<ProjectFile>) -> Result<Snapshot, String> {
+    fn commit(&self, snapshot: &mut Snapshot, version: u64, mut files: Vec<ProjectFile>) -> Result<(), String> {
         files.sort_by(|l, r| crate::util::locale_compare(&l.path, &r.path));
         let primary = &self.entry_path;
         let main = files
@@ -380,7 +399,7 @@ impl Session {
         snapshot.source = main.source.clone();
         snapshot.files = files;
         snapshot.updated_at = now_ms();
-        Ok(snapshot.clone())
+        Ok(())
     }
 
     /// Refuses a create or rename onto anything already on disk at `path`:
@@ -416,26 +435,33 @@ impl Session {
             .map_err(|e| format!("src/{path}: {e}"))
     }
 
-    pub async fn update(&self, version: u64, path: &str, source: &str) -> Result<Snapshot, String> {
+    /// One file's new text: the keystroke path. The entry is replaced in
+    /// place — the set of paths, so their order and the entry point, cannot
+    /// change — and nothing else in the project is copied. Returns the
+    /// committed version.
+    pub async fn update(&self, version: u64, path: &str, source: String) -> Result<u64, String> {
         let mut snapshot = self.snapshot.lock().await;
         Self::assert_version(&snapshot, version)?;
-        if !snapshot.files.iter().any(|f| f.path == path) {
+        let Some(index) = snapshot.files.iter().position(|f| f.path == path) else {
             return Err(format!("File does not exist: {path}"));
-        }
-        let files: Vec<ProjectFile> = snapshot
+        };
+        let bytes: usize = snapshot
             .files
             .iter()
-            .map(|f| {
-                if f.path == path {
-                    self.project_file(path, source.to_string())
-                } else {
-                    f.clone()
-                }
-            })
-            .collect();
-        Self::assert_project_size(&files)?;
-        self.atomic_write(path, source).await?;
-        self.commit(&mut snapshot, version, files)
+            .enumerate()
+            .map(|(other, f)| if other == index { source.len() } else { f.source.len() })
+            .sum();
+        if bytes > MAX_PROJECT_BYTES {
+            return Err(format!("Project source exceeds {MAX_PROJECT_BYTES} bytes"));
+        }
+        self.atomic_write(path, &source).await?;
+        if path == self.entry_path {
+            snapshot.source.clone_from(&source);
+        }
+        snapshot.files[index].source = source;
+        snapshot.version = version;
+        snapshot.updated_at = now_ms();
+        Ok(version)
     }
 
     pub async fn create_file(
@@ -459,7 +485,8 @@ impl Session {
         files.push(self.project_file(path, source.to_string()));
         Self::assert_project_size(&files)?;
         self.atomic_write(path, source).await?;
-        self.commit(&mut snapshot, version, files)
+        self.commit(&mut snapshot, version, files)?;
+        Ok(snapshot.clone())
     }
 
     pub async fn rename_file(
@@ -494,7 +521,8 @@ impl Session {
                 }
             })
             .collect();
-        self.commit(&mut snapshot, version, files)
+        self.commit(&mut snapshot, version, files)?;
+        Ok(snapshot.clone())
     }
 
     pub async fn delete_file(&self, version: u64, path: &str) -> Result<Snapshot, String> {
@@ -519,7 +547,8 @@ impl Session {
             .filter(|f| f.path != path)
             .cloned()
             .collect();
-        self.commit(&mut snapshot, version, files)
+        self.commit(&mut snapshot, version, files)?;
+        Ok(snapshot.clone())
     }
 }
 
@@ -1466,6 +1495,47 @@ mod sweep_tests {
 }
 
 #[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_keystroke_replaces_its_file_in_place() {
+        let root = std::env::temp_dir().join(format!("atomis-update-test-{}", random_hex(8)));
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        session.snapshot.lock().await.files.push(ProjectFile {
+            path: "util.zig".into(),
+            uri: "file:///x/util.zig".into(),
+            source: "pub const x = 1;".into(),
+        });
+        let untouched = session.snapshot.lock().await.files[1].source.as_ptr();
+
+        assert_eq!(session.update(2, "main.zig", "const a = 1;".to_string()).await, Ok(2));
+        {
+            let snapshot = session.snapshot.lock().await;
+            assert_eq!(snapshot.version, 2);
+            assert_eq!(snapshot.source, "const a = 1;", "the entry's text is the snapshot's source");
+            assert_eq!(snapshot.files[0].source, "const a = 1;");
+            assert_eq!(snapshot.files[1].source, "pub const x = 1;");
+            // The keystroke path used to rebuild the file list, copying
+            // every other file of the project on every character.
+            assert_eq!(snapshot.files[1].source.as_ptr(), untouched, "another file was copied");
+        }
+        assert_eq!(session.version().await, 2);
+        assert_eq!(std::fs::read_to_string(root.join("src/main.zig")).expect("written"), "const a = 1;");
+
+        assert_eq!(session.update(3, "util.zig", "pub const x = 2;".to_string()).await, Ok(3));
+        assert_eq!(session.current().await.source, "const a = 1;", "only the entry is the source");
+        assert!(session.update(3, "util.zig", "stale".to_string()).await.is_err());
+        assert!(session.update(4, "missing.zig", "x".to_string()).await.is_err());
+        let too_big = "x".repeat(MAX_PROJECT_BYTES);
+        assert!(session.update(4, "util.zig", too_big).await.is_err(), "the project limit counts every file");
+        assert_eq!(session.current().await.files[1].source, "pub const x = 2;");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod big_workspace_tests {
     use super::*;
 
@@ -1505,7 +1575,7 @@ mod big_workspace_tests {
         let snapshot = session.refresh_files().await.expect("refresh without the entry");
         assert!(snapshot.files.iter().any(|file| file.path == "main.zig"));
         assert!(snapshot.files.len() <= MAX_PROJECT_FILES);
-        session.update(version + 1, "main.zig", "pub fn main() void {}\n").await.expect("save");
+        session.update(version + 1, "main.zig", "pub fn main() void {}\n".to_string()).await.expect("save");
         assert!(src.join("main.zig").exists());
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
@@ -1529,7 +1599,7 @@ mod big_workspace_tests {
         // Pre-fix: "Project source exceeds 8388608 bytes" for a save of the
         // same size, from a snapshot that was already over.
         let saved = format!("{}z", &entry[1..]);
-        session.update(snapshot.version + 1, "main.zig", &saved).await.expect("same-size save");
+        session.update(snapshot.version + 1, "main.zig", saved).await.expect("same-size save");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }
 }
@@ -1624,7 +1694,7 @@ mod store_error_tests {
         // rename onto it fails.
         tokio::fs::remove_file(src.join("util.zig")).await.unwrap();
         tokio::fs::create_dir_all(src.join("util.zig").join("inner")).await.unwrap();
-        let error = session.update(2, "util.zig", "new").await.unwrap_err();
+        let error = session.update(2, "util.zig", "new".to_string()).await.unwrap_err();
         assert!(error.starts_with("src/util.zig: "), "{error}");
         tokio::fs::remove_dir_all(&root).await.unwrap();
     }

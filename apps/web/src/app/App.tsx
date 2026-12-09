@@ -83,6 +83,7 @@ import {
 	type ChromeSettings,
 } from "../shared/stores/chrome.js";
 import { subscribeToPreferences } from "../shared/stores/storage.js";
+import { createCursorStore } from "../shared/stores/cursor.js";
 import { fontStack } from "../shared/lib/fonts.js";
 import { useRuntimeSocket } from "../features/runtime/useRuntimeSocket.js";
 
@@ -117,6 +118,17 @@ import {
 } from "../shared/stores/settings.js";
 import type { LogSourceLocation, ProjectFile } from "../shared/types.js";
 
+/** The previous list while this one holds the same items, in order. */
+function useStableList(list: readonly string[]): readonly string[] {
+	const ref = useRef(list);
+	if (
+		ref.current.length !== list.length ||
+		ref.current.some((item, index) => item !== list[index])
+	)
+		ref.current = list;
+	return ref.current;
+}
+
 export function App(): React.JSX.Element {
 	const entryRef = useRef("main.zig");
 	const [session, setSession] = useState<CreateSessionResponse>();
@@ -134,7 +146,8 @@ export function App(): React.JSX.Element {
 	const [capabilities, setCapabilities] = useState<
 		Partial<Record<Language, Record<string, JsonValue>>>
 	>({});
-	const [cursorPosition, setCursorPosition] = useState({ line: 1, column: 1 });
+	// The caret lives outside React state: see createCursorStore.
+	const [cursorStore] = useState(createCursorStore);
 	const [inlineLogs, setInlineLogs] = useState(loadInlineLogs);
 	const [editorContextMenu, setEditorContextMenu] =
 		useState<EditorContextMenuState>();
@@ -750,7 +763,10 @@ export function App(): React.JSX.Element {
 		selectFile,
 	});
 
-	const handleMount = useEditorMount({
+	// The editor as state, for what must re-run once it exists.
+	const [mountedEditor, setMountedEditor] =
+		useState<MonacoApi.editor.IStandaloneCodeEditor>();
+	const handleEditorMount = useEditorMount({
 		session,
 		editorRef,
 		monacoRef,
@@ -764,7 +780,7 @@ export function App(): React.JSX.Element {
 		testLensDecorationsRef,
 		inlineLogDecorationsRef,
 		setProjectFiles,
-		setCursorPosition,
+		setCursorPosition: cursorStore.set,
 		setPeek,
 		setFocusZone,
 		openInLsp,
@@ -773,6 +789,14 @@ export function App(): React.JSX.Element {
 		sendSettingsRef,
 		runRef,
 	});
+	const handleMount = useCallback<typeof handleEditorMount>(
+		(editor, monaco) => {
+			handleEditorMount(editor, monaco);
+			// Whatever the mount kept: it keeps nothing without a session.
+			setMountedEditor(editorRef.current);
+		},
+		[handleEditorMount],
+	);
 
 	useEffect(() => {
 		updateVimAppCommands({
@@ -792,8 +816,8 @@ export function App(): React.JSX.Element {
 	}, [activePathRef, project, run, selectFile]);
 
 	useQuickScope({
-		editorRef,
-		cursor: cursorPosition,
+		editor: mountedEditor,
+		cursor: cursorStore,
 		vimEnabled,
 		vimModeLabel,
 		activePath,
@@ -1019,6 +1043,29 @@ export function App(): React.JSX.Element {
 		void refreshWorkspaces();
 	}, [refreshWorkspaces]);
 
+	// Both re-derived only when what they read changes: a keystroke changes
+	// a file's source, never the tree, and a caret move changes neither.
+	const failsByFile = useMemo(
+		() => computeFailsByFile(tests, testResults),
+		[tests, testResults],
+	);
+	const filePaths = useStableList(files.map((file) => file.path));
+	const treeRows = useMemo(
+		() =>
+			buildTreeRows({
+				files: filePaths,
+				collapsed: project.collapsedFolders,
+				pendingFolders: project.pendingFolders,
+				failsByFile: new Map(
+					[...failsByFile.entries()].map(([path, count]) => [
+						path.replace(/^src\//, ""),
+						count,
+					]),
+				),
+			}),
+		[failsByFile, filePaths, project.collapsedFolders, project.pendingFolders],
+	);
+
 
 
 
@@ -1052,19 +1099,7 @@ export function App(): React.JSX.Element {
 	const dockEffective = narrow ? "bottom" : layout.dock;
 	const treeVisible = !zen && layout.treeOpen && !tight;
 	const termVisible = !zen && layout.termOpen;
-	const failsByFile = computeFailsByFile(tests, testResults);
 	const failingCount = totalFails(failsByFile);
-	const treeRows = buildTreeRows({
-		files: files.map((file) => file.path),
-		collapsed: project.collapsedFolders,
-		pendingFolders: project.pendingFolders,
-		failsByFile: new Map(
-			[...failsByFile.entries()].map(([path, count]) => [
-				path.replace(/^src\//, ""),
-				count,
-			]),
-		),
-	});
 	treeNavRef.current = project.srcCollapsed
 		? []
 		: treeRows.map((row) =>
@@ -1342,7 +1377,7 @@ export function App(): React.JSX.Element {
 					activePath={activePath}
 				onWorkspace={openWorkspacePicker}
 				workspaceName={session.workspace?.name ?? "scratch"}
-				cursor={cursorPosition}
+				cursor={cursorStore}
 				degradedMessages={degradedMessages}
 				focusZone={focusZone}
 				leaderPending={leaderPending}
