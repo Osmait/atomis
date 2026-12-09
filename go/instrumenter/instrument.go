@@ -228,6 +228,19 @@ var predeclared = map[string]bool{
 	"uint16": true, "uint32": true, "uint64": true, "uintptr": true,
 }
 
+// Names a `for` header's init statement declares.
+func initNames(init ast.Stmt) map[string]bool {
+	names := map[string]bool{}
+	if assign, ok := init.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+		for _, lhs := range assign.Lhs {
+			if ident, ok := lhs.(*ast.Ident); ok {
+				names[ident.Name] = true
+			}
+		}
+	}
+	return names
+}
+
 func importedNames(file *ast.File) map[string]bool {
 	names := map[string]bool{}
 	for _, spec := range file.Imports {
@@ -245,7 +258,7 @@ func importedNames(file *ast.File) map[string]bool {
 // unary operators, parentheses, selectors and indexing down to a plain
 // name — `queue` in `queue.items[0] != nil`. A call, a builtin, a type or
 // a package gives none: only a name that can be a variable is passed on.
-func (c *collector) conditionVariable(expr ast.Expr) string {
+func (c *collector) conditionVariable(expr ast.Expr, declared map[string]bool) string {
 	for {
 		switch typed := expr.(type) {
 		case *ast.ParenExpr:
@@ -261,6 +274,10 @@ func (c *collector) conditionVariable(expr ast.Expr) string {
 		case *ast.IndexExpr:
 			expr = typed.X
 		case *ast.Ident:
+			// The loop's own `max := 2` shadows the builtin: a variable.
+			if declared[typed.Name] {
+				return typed.Name
+			}
 			if predeclared[typed.Name] || c.packages[typed.Name] {
 				return ""
 			}
@@ -310,7 +327,7 @@ func (c *collector) walk(node ast.Node) {
 		position := c.fset.Position(typed.For)
 		variable := ""
 		if typed.Cond != nil {
-			variable = c.conditionVariable(typed.Cond)
+			variable = c.conditionVariable(typed.Cond, initNames(typed.Init))
 		}
 		c.loops = append(c.loops, loopMeta{position.Line, position.Column, variable})
 		c.walkChildren(node)

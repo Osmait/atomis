@@ -140,8 +140,8 @@ fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
 /// with the body's own use of the borrow (E0502).
 ///
 /// Otherwise the leftmost operand, through unary operators, parentheses,
-/// fields and indexing — `i` in `i < n`, `queue` in `queue.len() > 0` is a
-/// method call and gives none.
+/// and negation — `i` in `i < n`; a field, an index or a method call
+/// (`queue.len() > 0`) gives none.
 fn loop_condition_variable(expr: &syn::Expr) -> Option<String> {
     let mut expr = expr;
     loop {
@@ -151,8 +151,10 @@ fn loop_condition_variable(expr: &syn::Expr) -> Option<String> {
             syn::Expr::Group(inner) => &inner.expr,
             syn::Expr::Unary(inner) => &inner.expr,
             syn::Expr::Binary(inner) => &inner.left,
-            syn::Expr::Field(inner) => &inner.base,
-            syn::Expr::Index(inner) => &inner.expr,
+            // Not through a field or an index: the capture borrows the whole
+            // base at the top of the body, and a body that moves another
+            // field out of it (`while p.n > 0 { drop(p.name); … }`) then
+            // fails to compile on the next iteration (E0382).
             syn::Expr::Path(path) if path.qself.is_none() => {
                 return path
                     .path
@@ -798,6 +800,13 @@ mod tests {
     fn while_let_loops_never_borrow_their_scrutinee() {
         must_compile(
             "struct Node { val: i32, next: Option<Box<Node>> }\nfn main() {\n    let list = Some(Box::new(Node { val: 1, next: None }));\n    let mut current = list;\n    while let Some(node) = current {\n        println!(\"{}\", node.val);\n        current = node.next;\n    }\n    let mut stack = vec![3];\n    while let Some(top) = stack.last_mut() {\n        *top -= 1;\n        println!(\"top\");\n        if *top == 0 { stack.pop(); }\n    }\n    let mut i = 0;\n    while i < 2 {\n        println!(\"{i}\");\n        i += 1;\n    }\n}\n",
+        );
+    }
+
+    #[test]
+    fn a_loop_over_a_field_never_borrows_its_base() {
+        must_compile(
+            "struct P { n: i32, name: String }\nfn main() {\n    let mut p = P { n: 1, name: String::from(\"a\") };\n    while p.n > 0 {\n        let taken = p.name;\n        println!(\"{taken}\");\n        p.n -= 1;\n        p.name = String::new();\n    }\n}\n",
         );
     }
 

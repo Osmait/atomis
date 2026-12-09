@@ -215,6 +215,9 @@ func main() {
 		fmt.Println(i)
 		i++
 	}
+	for max := 2; max > 0; max-- {
+		fmt.Println(max)
+	}
 	type node struct{ next *node }
 	n := &node{}
 	for n.next != nil {
@@ -227,6 +230,9 @@ func main() {
 		t.Fatalf("expected generated output: %+v", result.ParseDiagnostics)
 	}
 	typeChecks(t, result.Generated)
+	if !strings.Contains(result.Generated, `"max", max)`) {
+		t.Fatalf("a loop variable shadowing a builtin is still the loop's variable:\n%s", result.Generated)
+	}
 	if !strings.Contains(result.Generated, `"n", n)`) {
 		t.Fatalf("a selector condition should name its receiver:\n%s", result.Generated)
 	}
