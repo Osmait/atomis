@@ -526,6 +526,10 @@ impl RunScheduler {
 
     async fn cancel_internal(&self) {
         let mut inner = self.inner.lock().await;
+        Self::cancel_locked(&mut inner);
+    }
+
+    fn cancel_locked(inner: &mut Inner) {
         if let Some((_, handle)) = inner.debounce.take() {
             handle.abort();
         }
@@ -546,13 +550,13 @@ impl RunScheduler {
     }
 
     /// A new Stop generation, bumped under the lock a debounced run leaves
-    /// its slot under (see `schedule`), then everything pending cancelled.
+    /// its slot under (see `schedule`), and everything pending cancelled.
     async fn stop(&self) {
-        {
-            let _inner = self.inner.lock().await;
-            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.cancel_internal().await;
+        // One critical section: a debounced run leaving its slot between
+        // the bump and the cancel would read the new generation and start.
+        let mut inner = self.inner.lock().await;
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self::cancel_locked(&mut inner);
     }
 }
 
