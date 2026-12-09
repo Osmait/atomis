@@ -488,6 +488,13 @@ fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
     })
 }
 
+/// The panic's own report, from the last `panicked at` on: a path the
+/// program printed to stderr before it panicked is not where it panicked.
+/// All of stderr when there is no such line (an abort, a signal).
+fn panic_report(stderr: &str) -> &str {
+    stderr.rfind("panicked at").map_or(stderr, |at| &stderr[at..])
+}
+
 #[cfg(test)]
 mod libtest_line_tests {
     #[test]
@@ -753,7 +760,7 @@ pub async fn run(
     }
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
-        let location = crash_location(&result.stderr, &session.root, &snapshot.files, "rs");
+        let location = crash_location(panic_report(&result.stderr), &session.root, &snapshot.files, "rs");
         emit(RunnerEvent::Diagnostic {
             owner: "runtime".to_string(),
             diagnostics: vec![AppDiagnostic {
@@ -1018,5 +1025,15 @@ not json
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "mismatched types");
         assert_eq!(diagnostics[0].line, 3);
+    }
+}
+
+#[cfg(test)]
+mod panic_report_tests {
+    #[test]
+    fn a_path_printed_before_the_panic_is_not_its_location() {
+        let stderr = "see src/main.rs:1:1\n\nthread 'main' panicked at src/main.rs:7:5:\nboom\n";
+        assert!(super::panic_report(stderr).starts_with("panicked at src/main.rs:7:5"));
+        assert_eq!(super::panic_report("Aborted\n"), "Aborted\n");
     }
 }
