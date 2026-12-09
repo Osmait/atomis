@@ -620,10 +620,17 @@ impl Drop for PortReservation<'_> {
 /// no FIN, no RST, the server's read never returns — and refusing the
 /// socket it opens on waking would lock it out of its own session until
 /// TCP gave up on the old one, many minutes later.
+///
+/// A tab is told when a different tab takes its seat (4409), and stays
+/// down. That close frame can be lost — the network cut just then — and
+/// the tab would see an ordinary drop, reconnect, and take the session back
+/// from its successor. So the seat remembers which tabs it took from
+/// another one, and turns their retries away itself while a connection
+/// holds it.
 #[derive(Default)]
 pub struct RuntimeSeat {
     /// The connection holding the seat, or the one waiting to take it.
-    holder: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    holder: Arc<std::sync::Mutex<SeatHolders>>,
     /// Held by a connection from taking the seat until it has torn down,
     /// so the next one never runs alongside the last one's teardown.
     lease: Arc<Mutex<()>>,
@@ -632,35 +639,115 @@ pub struct RuntimeSeat {
     evicted: AtomicBool,
 }
 
+/// How many displaced tabs a seat remembers. A session is one tab's, now
+/// and then a duplicate's: a handful is already more than it meets.
+const MAX_DISPLACED_TABS: usize = 16;
+
+#[derive(Default)]
+struct SeatHolders {
+    /// The connection holding the seat, or the newest waiting to take it;
+    /// cleared when it lets go.
+    current: Option<SeatHolder>,
+    /// Tabs another tab took the seat from, oldest first.
+    displaced: std::collections::VecDeque<String>,
+    /// Numbers the connections, so one letting go clears only itself.
+    taken: u64,
+}
+
+struct SeatHolder {
+    replaced: tokio_util::sync::CancellationToken,
+    /// The tab it came from, when it said.
+    tab: Option<String>,
+    number: u64,
+}
+
+impl SeatHolders {
+    /// Whether `tab` is one another tab took the seat from, while that
+    /// other one still holds it. With nobody holding the seat there is
+    /// nobody to take it back from: a replaced tab may come back then.
+    fn refuses(&self, tab: Option<&str>) -> bool {
+        self.current.is_some() && tab.is_some_and(|tab| self.displaced.iter().any(|displaced| displaced == tab))
+    }
+}
+
+/// Why a connection did not get the seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatRefusal {
+    /// A newer connection took over while this one waited.
+    Replaced,
+    /// Another tab took the seat from this tab earlier: it stays down.
+    Displaced,
+    /// The session's workspace is being deleted.
+    Evicted,
+}
+
 /// A connection's hold on the seat; dropping it lets the next one in.
 pub struct RuntimeLease {
     /// Cancelled when a newer connection takes the seat.
     pub replaced: tokio_util::sync::CancellationToken,
+    holders: Arc<std::sync::Mutex<SeatHolders>>,
+    number: u64,
     _lease: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        let mut holders = self.holders.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holders.current.as_ref().is_some_and(|holder| holder.number == self.number) {
+            holders.current = None;
+        }
+    }
 }
 
 impl RuntimeSeat {
     /// Takes the seat from whoever holds it: tells that connection it was
-    /// replaced, then waits until it has let go. `None` when a newer
-    /// connection took over while this one was still waiting.
-    pub async fn take(&self) -> Option<RuntimeLease> {
+    /// replaced, then waits until it has let go. `tab` is the tab the
+    /// connection comes from: the same tab reconnecting takes the seat back
+    /// from its own stale socket, while a tab some other tab took the seat
+    /// from is refused for good.
+    pub async fn take(&self, tab: Option<&str>) -> Result<RuntimeLease, SeatRefusal> {
         let replaced = tokio_util::sync::CancellationToken::new();
-        let previous = self
-            .holder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(replaced.clone());
+        let (previous, number) = {
+            let mut holders = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if holders.refuses(tab) {
+                return Err(SeatRefusal::Displaced);
+            }
+            if let Some(tab) = tab {
+                holders.displaced.retain(|displaced| displaced != tab);
+            }
+            holders.taken += 1;
+            let number = holders.taken;
+            let previous = holders.current.replace(SeatHolder { replaced: replaced.clone(), tab: tab.map(str::to_string), number });
+            if let Some(previous_tab) = previous.as_ref().and_then(|previous| previous.tab.clone()) {
+                if tab != Some(previous_tab.as_str()) {
+                    if holders.displaced.len() >= MAX_DISPLACED_TABS {
+                        holders.displaced.pop_front();
+                    }
+                    holders.displaced.push_back(previous_tab);
+                }
+            }
+            (previous, number)
+        };
         if let Some(previous) = previous {
-            previous.cancel();
+            previous.replaced.cancel();
         }
         let lease = tokio::select! {
-            lease = Arc::clone(&self.lease).lock_owned() => lease,
-            () = replaced.cancelled() => return None,
+            lease = Arc::clone(&self.lease).lock_owned() => Some(lease),
+            () = replaced.cancelled() => None,
         };
-        if replaced.is_cancelled() || self.is_evicted() {
-            return None;
+        match lease {
+            _ if self.is_evicted() => Err(SeatRefusal::Evicted),
+            Some(lease) if !replaced.is_cancelled() => {
+                Ok(RuntimeLease { replaced, holders: Arc::clone(&self.holder), number, _lease: lease })
+            }
+            _ => Err(SeatRefusal::Replaced),
         }
-        Some(RuntimeLease { replaced, _lease: lease })
+    }
+
+    /// Whether `take` would refuse `tab` as displaced: checked before a
+    /// connection counts as attaching at all.
+    pub fn displaced(&self, tab: Option<&str>) -> bool {
+        self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).refuses(tab)
     }
 
     /// Takes the seat for good, for deleting the session's workspace: the
@@ -670,9 +757,9 @@ impl RuntimeSeat {
     /// listening on the session's port. Every later `take` gets `None`.
     pub async fn evict(&self) {
         self.evicted.store(true, std::sync::atomic::Ordering::SeqCst);
-        let holder = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let holder = self.holder.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current.take();
         if let Some(holder) = holder {
-            holder.cancel();
+            holder.replaced.cancel();
         }
         drop(Arc::clone(&self.lease).lock_owned().await);
     }

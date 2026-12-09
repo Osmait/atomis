@@ -75,6 +75,19 @@ function queuedPaths(item: QueuedMessage): string[] {
 	return [item.path, item.newPath].filter((path): path is string => path !== undefined);
 }
 
+/**
+ * Names this tab to the server (ws/runtime.rs), for as long as the page
+ * lives: a reconnect of the same tab takes its session back from its own
+ * stale socket, while a tab some other tab replaced is turned away even if
+ * it never heard the 4409 that told it so. Held in memory, never in
+ * storage: a duplicated tab copies sessionStorage, and would be taken for
+ * this one.
+ */
+function newTabId(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(12));
+	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** Applied locally before the server answers, and undone if it refuses. */
 const FILE_OPERATIONS = new Set(["file.create", "file.rename", "file.delete"]);
 
@@ -165,6 +178,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		onIdlePause,
 	} = options;
 	const runtimeRef = useRef<WebSocket | undefined>(undefined);
+	const [tab] = useState(newTabId);
 	const [reconnect, setReconnect] = useState(0);
 	const retryRef = useRef(0);
 	const pendingRef = useRef<QueuedMessage[]>([]);
@@ -315,7 +329,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 
 	useEffect(() => {
 		if (!session || paused || replaced) return;
-		const socket = new WebSocket(websocketUrl("/ws/runtime", session));
+		const socket = new WebSocket(websocketUrl("/ws/runtime", session, { tab }));
 		let disposed = false;
 		runtimeRef.current = socket;
 		socket.addEventListener("open", () => {
@@ -650,6 +664,7 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 		setStatus,
 		settingsRef,
 		serveRef,
+		tab,
 		versionRef,
 	]);
 

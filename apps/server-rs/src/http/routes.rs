@@ -434,6 +434,16 @@ pub(crate) struct WsQuery {
     access: Option<String>,
     #[serde(default)]
     lang: Option<String>,
+    /// The browser tab a runtime socket comes from (`useRuntimeSocket`),
+    /// so a tab another one displaced cannot take the session back.
+    #[serde(default)]
+    tab: Option<String>,
+}
+
+/// A tab id as the client makes it: short, and nothing but URL-safe
+/// characters. Anything else is ignored, as if no tab was named.
+fn tab_id(tab: Option<String>) -> Option<String> {
+    tab.filter(|tab| !tab.is_empty() && tab.len() <= 64 && tab.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
 }
 
 pub(crate) async fn ws_runtime_route(
@@ -453,11 +463,12 @@ pub(crate) async fn ws_runtime_route(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let tab = tab_id(query.tab);
     // Refused at the frame's header, not after buffering it whole.
     upgrade
         .max_message_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
         .max_frame_size(crate::protocol::MAX_RUNTIME_MESSAGE_BYTES)
-        .on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket))
+        .on_upgrade(move |socket| crate::ws::runtime::handle_runtime(state, session, socket, tab))
 }
 
 /// The language server socket's cap, as `ws::lsp` enforces it on each

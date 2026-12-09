@@ -486,6 +486,24 @@ describe("useRuntimeSocket", () => {
 		expect(recover).not.toHaveBeenCalled();
 		expect(FakeWebSocket.instances).toHaveLength(2);
 	});
+	test("every socket names its tab, the same one across reconnects", async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({status: 200}));
+		const { socket } = mount(vi.fn().mockResolvedValue(undefined));
+		act(() => socket()?.opens());
+		act(() => socket()?.disconnects());
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		const tabs = FakeWebSocket.instances.map(instance => new URL(instance.url).searchParams.get("tab"));
+		expect(tabs).toHaveLength(2);
+		// Pre-fix no tab was named, and the server could not tell a tab
+		// that was replaced coming back from the same tab reconnecting.
+		expect(tabs[0]).toMatch(/^[0-9a-f]{24}$/);
+		expect(tabs[1]).toBe(tabs[0]);
+		cleanup();
+		const other = mount();
+		expect(new URL(other.socket()?.url ?? "").searchParams.get("tab")).not.toBe(tabs[0]);
+	});
+
 	test("a socket a newer connection replaced does not reconnect to take the session back", async () => {
 		vi.useFakeTimers();
 		const fetch = vi.fn();

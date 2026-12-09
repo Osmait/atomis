@@ -13,7 +13,7 @@ use crate::protocol::{
     RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
-use crate::domain::session::{Session, SessionSettings};
+use crate::domain::session::{SeatRefusal, Session, SessionSettings};
 use crate::state::AppState;
 
 fn to_json(event: &ServerEvent) -> String {
@@ -53,9 +53,12 @@ impl Default for Heartbeat {
     }
 }
 
-pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket) {
-    serve_runtime(state, session, socket, Heartbeat::default(), RunScheduler::new).await;
+/// `tab` names the browser tab the socket comes from, when it says.
+pub async fn handle_runtime(state: Arc<AppState>, session: Arc<Session>, socket: WebSocket, tab: Option<String>) {
+    serve_runtime(state, session, socket, tab, Heartbeat::default(), RunScheduler::new).await;
 }
+
+const REPLACED_REASON: &str = "Replaced by a newer connection to this session";
 
 async fn close_with(socket: WebSocket, code: u16, reason: &str) {
     let mut socket = socket;
@@ -72,20 +75,31 @@ async fn serve_runtime(
     state: Arc<AppState>,
     session: Arc<Session>,
     socket: WebSocket,
+    tab: Option<String>,
     heartbeat: Heartbeat,
     new_scheduler: impl FnOnce(Arc<Session>, crate::domain::scheduler::Outbox) -> Arc<RunScheduler>,
 ) {
+    // A tab another tab took the session from, back after missing its
+    // 4409: told again, and not counted as attaching — the session belongs
+    // to its successor, whose teardown must still find it unattached.
+    if session.runtime_seat.displaced(tab.as_deref()) {
+        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, REPLACED_REASON).await;
+        return;
+    }
     // Counted before waiting for the seat: a teardown scheduled by the
     // connection being replaced must already find the session picked up.
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
     // The newest connection wins; the one it replaces tears down first.
-    let Some(lease) = session.runtime_seat.take().await else {
-        if session.runtime_seat.is_evicted() {
+    let lease = match session.runtime_seat.take(tab.as_deref()).await {
+        Ok(lease) => lease,
+        Err(SeatRefusal::Evicted) => {
             close_with(socket, WORKSPACE_DELETED_CLOSE_CODE, WORKSPACE_DELETED_REASON).await;
-        } else {
-            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+            return;
         }
-        return;
+        Err(SeatRefusal::Replaced | SeatRefusal::Displaced) => {
+            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, REPLACED_REASON).await;
+            return;
+        }
     };
     // Authenticated just before a teardown removed it: attaching to a
     // session that is no longer registered would run against a deleted
@@ -338,10 +352,7 @@ async fn serve_runtime(
         let frame = if session.runtime_seat.is_evicted() {
             axum::extract::ws::CloseFrame { code: WORKSPACE_DELETED_CLOSE_CODE, reason: WORKSPACE_DELETED_REASON.into() }
         } else {
-            axum::extract::ws::CloseFrame {
-                code: RUNTIME_REPLACED_CLOSE_CODE,
-                reason: "Replaced by a newer connection to this session".into(),
-            }
+            axum::extract::ws::CloseFrame { code: RUNTIME_REPLACED_CLOSE_CODE, reason: REPLACED_REASON.into() }
         };
         let _ = close_tx.send(frame);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
@@ -1113,11 +1124,13 @@ mod tests {
     async fn serve(state: Arc<AppState>, session: Arc<Session>, heartbeat: Heartbeat, runner: Runner) -> String {
         let app = axum::Router::new().route(
             "/ws",
-            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade| {
+            axum::routing::get(move |upgrade: axum::extract::ws::WebSocketUpgrade,
+                                     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
                 let (state, session, runner) = (Arc::clone(&state), Arc::clone(&session), Arc::clone(&runner));
+                let tab = query.get("tab").cloned();
                 async move {
                     upgrade.on_upgrade(move |socket| {
-                        serve_runtime(state, session, socket, heartbeat, move |session, outbox| {
+                        serve_runtime(state, session, socket, tab, heartbeat, move |session, outbox| {
                             RunScheduler::with_runner(session, outbox, runner)
                         })
                     })
@@ -1188,6 +1201,79 @@ mod tests {
         assert!(session.runtime_connected.load(Ordering::SeqCst));
         assert!(!state.sessions.destroy_if_idle(&session.id, 1).await);
         assert!(state.sessions.is_registered(&session).await);
+    }
+
+    /// The close frame that says a tab was replaced can be lost; the tab
+    /// then sees an ordinary drop and reconnects. Pre-fix that reconnect
+    /// took the session back from the tab that had replaced it.
+    #[tokio::test]
+    async fn a_tab_another_tab_replaced_cannot_take_the_session_back() {
+        let (state, session) = registered_session().await;
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), idle_runner()).await;
+        let mut old = connect(&format!("{url}?tab=old-tab")).await;
+        until("the first tab holds the session", || session.runtime_connected.load(Ordering::SeqCst)).await;
+        let mut new = connect(&format!("{url}?tab=new-tab")).await;
+        // The old tab never reads its 4409: as far as it knows, the
+        // network dropped. It reconnects.
+        until("the new tab holds the session", || session.attach_generation.load(Ordering::SeqCst) == 2).await;
+        drop(old.close(None).await);
+        let generation = session.attach_generation.load(Ordering::SeqCst);
+        let mut retry = connect(&format!("{url}?tab=old-tab")).await;
+        loop {
+            match next_frame(&mut retry).await {
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the replaced tab must be refused, got {other:?}"),
+            }
+        }
+        // Not counted as attaching: the new tab's teardown still finds it.
+        assert_eq!(session.attach_generation.load(Ordering::SeqCst), generation);
+        // The new tab is still served...
+        new.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the new tab must keep the session, got {other:?}"),
+            }
+        }
+        // ...and takes it back from its own stale socket, as a tablet
+        // waking on a new network does.
+        let mut again = connect(&format!("{url}?tab=new-tab")).await;
+        loop {
+            match next_frame(&mut new).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), RUNTIME_REPLACED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the stale socket must be told, got {other:?}"),
+            }
+        }
+        again.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut again).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("the same tab must get its session back, got {other:?}"),
+            }
+        }
+        // Once that tab is gone there is nobody to take the session back
+        // from: the replaced one may have it again.
+        drop(again.close(None).await);
+        until("the new tab let go", || !session.runtime_seat.displaced(Some("old-tab"))).await;
+        let mut back = connect(&format!("{url}?tab=old-tab")).await;
+        back.send(Frame::text("not json")).await.unwrap();
+        loop {
+            match next_frame(&mut back).await {
+                Some(Frame::Text(text)) if text.contains("Invalid JSON runtime message") => break,
+                Some(Frame::Text(_)) => continue,
+                other => panic!("a free session must take the replaced tab back, got {other:?}"),
+            }
+        }
     }
 
     fn settings(auto_run: bool, timeout_ms: u64) -> Frame {
