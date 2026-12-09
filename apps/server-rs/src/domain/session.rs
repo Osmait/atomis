@@ -1057,6 +1057,32 @@ impl SessionManager {
         Self::clean_up(id, session).await;
     }
 
+    /// Ends every session of `workspace`, for deleting it: their compile
+    /// servers, instrumenter workers and runs write into its directory.
+    /// Returns their ids, for the caller to close their language servers.
+    pub async fn destroy_workspace(&self, workspace: &str) -> Vec<String> {
+        let taken: Vec<(String, Option<Arc<Session>>)> = {
+            let mut sessions = self.sessions.lock().await;
+            let ids: Vec<String> = sessions
+                .values()
+                .filter(|session| session.workspace_id.as_deref() == Some(workspace))
+                .map(|session| session.id.clone())
+                .collect();
+            ids.into_iter()
+                .map(|id| {
+                    let session = self.take_locked(&mut sessions, &id);
+                    (id, session)
+                })
+                .collect()
+        };
+        let mut ids = Vec::with_capacity(taken.len());
+        for (id, session) in taken {
+            Self::clean_up(&id, session).await;
+            ids.push(id);
+        }
+        ids
+    }
+
     /// Destroys the session only if no socket attached since `generation`
     /// and none is attached now — checked under the map lock, so a client
     /// reattaching while the teardown is under way either keeps the
@@ -1227,6 +1253,33 @@ mod continuation_tests {
 #[cfg(test)]
 mod reap_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deleting_a_workspace_ends_its_sessions_and_only_those() {
+        let manager = SessionManager::new();
+        let root = std::env::temp_dir().join(format!("atomis-destroy-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |id: &str, workspace: Option<&str>| {
+            let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+            let mut session = Arc::try_unwrap(session).ok().expect("fresh session");
+            session.id = id.to_string();
+            session.workspace_id = workspace.map(str::to_string);
+            Arc::new(session)
+        };
+        for session in [make("a1", Some("ws-a")), make("a2", Some("ws-a")), make("b1", Some("ws-b")), make("s1", None)] {
+            manager.register(session).await;
+        }
+        let mut ended = manager.destroy_workspace("ws-a").await;
+        ended.sort();
+        assert_eq!(ended, ["a1", "a2"]);
+        let left: Vec<String> = {
+            let mut ids: Vec<String> = manager.sessions.lock().await.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(left, ["b1", "s1"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn a_session_with_a_language_server_is_never_reaped() {

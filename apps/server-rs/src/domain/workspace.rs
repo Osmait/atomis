@@ -152,9 +152,29 @@ pub async fn delete(id: &str) -> Result<(), String> {
     if read_meta(&dir).await.is_none() {
         return Err("Unknown workspace".to_string());
     }
-    tokio::fs::remove_dir_all(&dir)
-        .await
-        .map_err(|error| error.to_string())
+    remove_settling(&dir).await
+}
+
+/// `remove_dir_all`, retried while what was writing into the directory
+/// winds down: a compile server or a run that has just been told to stop
+/// can still add a file after the walk listed its folder, and the walk
+/// then fails with "Directory not empty".
+async fn remove_settling(dir: &Path) -> Result<(), String> {
+    const ATTEMPTS: u32 = 30;
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                if attempt >= ATTEMPTS {
+                    return Err(error.to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
 }
 
 /// Visible sources of a workspace, as the session snapshot wants them.
@@ -215,6 +235,31 @@ pub async fn read_sources(root: &Path, source_root: &Path) -> Vec<(String, Strin
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_directory_still_being_written_is_removed_once_the_writer_stops() {
+        let dir = std::env::temp_dir().join(format!("atomis-settling-{}", crate::util::random_hex(8)));
+        let deep = dir.join("cache").join("o");
+        std::fs::create_dir_all(&deep).unwrap();
+        let writer = {
+            let deep = deep.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                let mut n = 0u32;
+                while std::time::Instant::now() < until {
+                    let _ = std::fs::create_dir_all(&deep);
+                    let _ = std::fs::write(deep.join(format!("f{n}")), b"x");
+                    n += 1;
+                }
+            })
+        };
+        let removed = remove_settling(&dir).await;
+        writer.join().unwrap();
+        // The writer may have recreated the folder after a removal that won
+        // the race; what matters is that the call itself did not give up.
+        assert_eq!(removed, Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
