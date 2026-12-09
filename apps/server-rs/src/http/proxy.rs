@@ -225,20 +225,25 @@ fn scoped_location(location: &str, prefix: &str, request_path: &str, port: u16) 
         if normalized.starts_with("//") || scheme {
             return None;
         }
-        normalized
+        location.to_string()
     };
     let (path, suffix) = match reference.find(['?', '#']) {
         Some(at) => reference.split_at(at),
         None => (reference.as_str(), ""),
     };
+    // A browser reads `\` as `/` in an http path — in an own-origin URL as
+    // much as in a relative one — but not in the query or fragment.
+    let path = path.replace('\\', "/");
     let path = if path.starts_with('/') {
-        path.to_string()
+        path
     } else if path.is_empty() {
         format!("/{request_path}")
     } else {
         // Relative: against the directory of the requested path.
-        let base = request_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        format!("/{base}/{path}")
+        match request_path.rsplit_once('/') {
+            Some((base, _)) => format!("/{base}/{path}"),
+            None => format!("/{path}"),
+        }
     };
     let mut segments: Vec<&str> = Vec::new();
     let parts: Vec<&str> = path.split('/').skip(1).collect();
@@ -310,12 +315,17 @@ mod tests {
         // Relative to the requested path, like the browser would.
         assert_eq!(at("2").as_deref(), Some("/api/sessions/abc/http/todos/2"));
         assert_eq!(at("../users").as_deref(), Some("/api/sessions/abc/http/users"));
+        // A request at the top has no directory to add.
+        assert_eq!(scoped_location("next", PREFIX, "login", 20001).as_deref(), Some("/api/sessions/abc/http/next"));
+        // A backslash in the query is the program's data, not a separator.
+        assert_eq!(at("/q?path=a\\b").as_deref(), Some("/api/sessions/abc/http/q?path=a\\b"));
         // Whatever the spelling, dot segments never climb out of the prefix.
         for escape in [
             "/%2e%2e/%2e%2e/%2e%2e/workspaces/W",
             "../../../../workspaces/W",
             "/..\\..\\..\\workspaces/W",
             "/a/.%2E/../../../workspaces/W",
+            "http://127.0.0.1:20001/..\\..\\..\\workspaces/W",
         ] {
             assert_eq!(at(escape).as_deref(), Some("/api/sessions/abc/http/workspaces/W"), "{escape}");
         }
