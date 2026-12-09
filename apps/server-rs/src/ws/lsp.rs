@@ -350,9 +350,12 @@ struct ProxyState {
     /// owns the `Child` and so knows whether it has been reaped: a signal
     /// can never reach a process that has taken over its pid.
     signals: Option<tokio::sync::mpsc::UnboundedSender<libc::c_int>>,
-    /// Counts the servers this proxy has adopted. A task bound to one
-    /// server — its stdout reader — checks it before acting on `signals`,
-    /// which by then may be a restarted server's.
+    /// Moves on with each server this proxy adopts, and again when its exit
+    /// watcher retires it. A task bound to one server — its stdout reader —
+    /// checks it before acting on `signals`, which by then may be a
+    /// restarted server's, and before its output reaches the editor: a
+    /// retired server's last output, drained after the watcher took the
+    /// handshake, is no answer to anything there.
     generation: u64,
     /// The handshake as the running server saw it, for the next editor.
     handshake: Handshake,
@@ -785,6 +788,9 @@ impl LspProxy {
             let mut state = proxy.state.lock().await;
             state.stdin = None;
             state.signals = None;
+            // Retired with its stdin, in the same update: from here what
+            // its reader still drains reaches nobody.
+            state.generation += 1;
             // A restarted server has to be initialized again.
             let handshake = std::mem::take(&mut state.handshake);
             state.child_pid = None;
@@ -1701,8 +1707,14 @@ mod proxy_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let previous = proxy.state.lock().await.socket.clone();
         let (client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/lsp")).await.expect("socket");
-        until("the socket to attach", async || proxy.state.lock().await.socket.is_some()).await;
+        // This socket, not one attached before it.
+        until("the socket to attach", async || {
+            let state = proxy.state.lock().await;
+            state.socket.as_ref().is_some_and(|socket| previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(socket, previous)))
+        })
+        .await;
         client
     }
 
@@ -1777,6 +1789,7 @@ mod proxy_tests {
     /// The exit watcher between a server's exit and its replacement.
     async fn between_servers(proxy: &LspProxy) {
         let mut state = proxy.state.lock().await;
+        state.generation += 1;
         state.stdin = None;
         state.handshake = Handshake::default();
         state.restarting = true;
@@ -1992,6 +2005,38 @@ mod proxy_tests {
         assert_eq!(received(&mut editor).await, fresh);
     }
 
+    /// The exit watcher took the pending reply and retired the stdin, but
+    /// the generation moved on only at the replacement's adoption: the old
+    /// reader's last answer, drained in between, no longer matched a
+    /// pending initialize and went to the attached editor as it was.
+    #[tokio::test]
+    async fn a_retired_servers_last_answer_reaches_no_editor() {
+        let proxy = proxy();
+        let mut editor = editor_socket(&proxy).await;
+        proxy.adopt(fake_server("exec cat > /dev/null"), "cat").await;
+        // No replacement: the gap stays open.
+        proxy.state.lock().await.restarts = 1;
+        assert_eq!(proxy.editor_sent(&initialize(1)).await, None);
+        let generation = generation_of(&proxy).await;
+        proxy.kill_server(generation).await;
+        until("the server to be retired", async || proxy.state.lock().await.child_pid.is_none()).await;
+        // Its reader, draining.
+        proxy
+            .forward(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "capabilities": {} } }), generation)
+            .await;
+        let marker = serde_json::json!({ "jsonrpc": "2.0", "id": 9, "result": null });
+        proxy.send_to_editor(None, None, marker.to_string()).await;
+        loop {
+            let answer = received_answer(&mut editor).await;
+            if answer == marker {
+                break;
+            }
+            // The watcher's own word that it will not be answered, only.
+            assert!(answer.get("result").is_none(), "a retired server's answer reached the editor: {answer}");
+        }
+        proxy.close().await;
+    }
+
     /// The exit watcher told the editor its initialize would get no answer
     /// before starting the replacement: an editor that had stopped reading
     /// held up the restart, and every initialize waiting for it.
@@ -2068,7 +2113,7 @@ mod proxy_tests {
         // SAFETY: signal 0 only checks that the pid exists; nothing is sent.
         assert_eq!(unsafe { libc::kill(second_pid, 0) }, 0, "the restarted server was killed");
         // Its own reader's error does stop it.
-        proxy.kill_server(first + 1).await;
+        proxy.kill_server(generation_of(&proxy).await).await;
         until("the second server to be reaped", async || proxy.state.lock().await.child_pid.is_none()).await;
         proxy.close().await;
     }
