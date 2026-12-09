@@ -374,14 +374,20 @@ fn zon_decode_string(bytes: &[u8], open: usize) -> Option<(std::borrow::Cow<'_, 
                         (vec![u8::from_str_radix(hex, 16).ok()?], at + 4)
                     }
                     b'u' if bytes.get(at + 2) == Some(&b'{') => {
-                        // At most six hex digits (U+10FFFF), so a malformed
+                        // Hex digits up to the `}`, nothing else: a malformed
                         // escape is rejected where it stands rather than after
-                        // a search to some far `}`.
-                        let length = bytes[at + 3..].iter().take(7).position(|c| *c == b'}')?;
-                        if length == 0 || !bytes[at + 3..at + 3 + length].iter().all(u8::is_ascii_hexdigit) {
+                        // a search to some far `}`. Leading zeros are allowed;
+                        // what is left must fit U+10FFFF's six digits.
+                        let length = bytes[at + 3..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+                        if length == 0 || bytes.get(at + 3 + length) != Some(&b'}') {
                             return None;
                         }
-                        let hex = std::str::from_utf8(&bytes[at + 3..at + 3 + length]).ok()?;
+                        let digits = &bytes[at + 3..at + 3 + length];
+                        let significant = digits.iter().position(|c| *c != b'0').map_or(&digits[digits.len() - 1..], |first| &digits[first..]);
+                        if significant.len() > 6 {
+                            return None;
+                        }
+                        let hex = std::str::from_utf8(significant).ok()?;
                         let character = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
                         (character.to_string().into_bytes(), at + 4 + length)
                     }
@@ -1213,6 +1219,8 @@ require (
         assert_eq!(zon_decode_string(br#""\u{71}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
         assert!(zon_decode_string(br#""\u{zz}""#, 0).is_none());
         assert!(zon_decode_string(br#""\u{1234567}""#, 0).is_none());
+        assert_eq!(zon_decode_string(br#""\u{0000071}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
+        assert_eq!(zon_decode_string(br#""\u{0}""#, 0).map(|(name, _)| name.into_owned()), Some("\0".into()));
     }
 
     #[test]
