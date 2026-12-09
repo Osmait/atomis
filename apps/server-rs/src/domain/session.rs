@@ -11,6 +11,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 use tokio::sync::Mutex;
 
+use crate::exec::beneath;
 use crate::languages::packs::{self, PACKS};
 use crate::protocol::{
     CreateSessionResponse, Language, ProbeDescriptor, ProjectFile, MAX_PROJECT_BYTES,
@@ -174,6 +175,18 @@ impl Session {
         })
     }
 
+    /// The policy for spawns that run the user's code rather than a
+    /// toolchain: the shared compiler cache is read-only there (see
+    /// `without_shared_cache_writes`).
+    pub fn program_sandbox(
+        &self,
+        settings: &SessionSettings,
+    ) -> Option<std::sync::Arc<crate::exec::sandbox::SandboxPolicy>> {
+        self.sandbox(settings).map(|policy| {
+            std::sync::Arc::new(crate::exec::sandbox::without_shared_cache_writes(&policy))
+        })
+    }
+
     /// What the program's environment adds: where to listen, as a server.
     /// `PORT` is what most frameworks read; `HOST` keeps it off other
     /// interfaces, since the proxy reaches it on loopback.
@@ -223,7 +236,7 @@ impl Session {
     pub async fn refresh_files(&self) -> Result<Snapshot, String> {
         if self.workspace_id.is_none() { return Ok(self.current().await); }
         let mut snapshot = self.snapshot.lock().await;
-        let files = crate::domain::workspace::read_sources(&self.source_root).await
+        let files = crate::domain::workspace::read_sources(&self.root, &self.source_root).await
             .into_iter().map(|(path, source)| self.project_file(&path, source)).collect();
         let version = snapshot.version;
         self.commit(&mut snapshot, version, files)
@@ -319,21 +332,10 @@ impl Session {
         Ok(snapshot.clone())
     }
 
+    /// Through `beneath`: the program can swap any directory of its own
+    /// workspace for a symlink, and the server must not follow it.
     async fn atomic_write(&self, path: &str, source: &str) -> Result<(), String> {
-        let destination = self.source_root.join(path);
-        if let Some(parent) = destination.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let temporary = destination
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(format!(".atomis-{}-{}.tmp", std::process::id(), random_hex(8)));
-        tokio::fs::write(&temporary, source)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::rename(&temporary, &destination)
+        beneath::write(&self.root, &self.source_root.join(path), source, None)
             .await
             .map_err(|e| e.to_string())
     }
@@ -400,13 +402,7 @@ impl Session {
         if snapshot.files.iter().any(|f| f.path == new_path) {
             return Err(format!("File already exists: {new_path}"));
         }
-        let destination = self.source_root.join(new_path);
-        if let Some(parent) = destination.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        tokio::fs::rename(self.source_root.join(path), destination)
+        beneath::rename(&self.root, &self.source_root.join(path), &self.source_root.join(new_path))
             .await
             .map_err(|e| e.to_string())?;
         let files: Vec<ProjectFile> = snapshot
@@ -432,7 +428,7 @@ impl Session {
         if !snapshot.files.iter().any(|f| f.path == path) {
             return Err(format!("File does not exist: {path}"));
         }
-        let _ = tokio::fs::remove_file(self.source_root.join(path)).await;
+        let _ = beneath::remove_file(&self.root, &self.source_root.join(path)).await;
         let files: Vec<ProjectFile> = snapshot
             .files
             .iter()
@@ -620,7 +616,7 @@ impl SessionManager {
             &root.join(".tmp"),
             &root.join(".cache"),
         ] {
-            tokio::fs::create_dir_all(dir)
+            beneath::create_dir_all(&root, dir)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -703,7 +699,7 @@ impl SessionManager {
         // Language templates outside src/ are staged either way, so files
         // of any supported language can be created and run later.
         let existing = match &workspace_meta {
-            Some(_) => crate::domain::workspace::read_sources(&source_root).await,
+            Some(_) => crate::domain::workspace::read_sources(&root, &source_root).await,
             None => Vec::new(),
         };
         let mut sources: Vec<(String, String)> = Vec::new();
@@ -735,17 +731,17 @@ impl SessionManager {
             let entry = packs::pack(language).entry_file;
             if !sources.iter().any(|(path, _)| path == entry) {
                 let source = packs::pack(language).default_source.to_string();
-                tokio::fs::write(source_root.join(entry), &source)
+                beneath::write(&root, &source_root.join(entry), &source, None)
                     .await
                     .map_err(|e| e.to_string())?;
                 sources.push((entry.to_string(), source));
             }
         } else {
             for (entry, source) in &sources {
-                tokio::fs::write(source_root.join(entry), source)
+                beneath::write(&root, &source_root.join(entry), source, None)
                     .await
                     .map_err(|e| e.to_string())?;
-                tokio::fs::write(root.join("generated").join(entry), source)
+                beneath::write(&root, &root.join("generated").join(entry), source, None)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -917,8 +913,8 @@ fn input_path(root: &std::path::Path) -> PathBuf {
 /// The saved Input text, or empty. Anything unreadable or oversized counts
 /// as no input rather than a session that will not open.
 async fn read_input(root: &std::path::Path) -> String {
-    match tokio::fs::read_to_string(input_path(root)).await {
-        Ok(text) if text.len() <= crate::protocol::MAX_INPUT_BYTES => text,
+    match beneath::read(root, &input_path(root)).await.map(String::from_utf8) {
+        Ok(Ok(text)) if text.len() <= crate::protocol::MAX_INPUT_BYTES => text,
         _ => String::new(),
     }
 }
@@ -928,16 +924,12 @@ async fn read_input(root: &std::path::Path) -> String {
 async fn write_input(root: &std::path::Path, text: &str) -> std::io::Result<()> {
     let path = input_path(root);
     if text.is_empty() {
-        return match tokio::fs::remove_file(&path).await {
+        return match beneath::remove_file(root, &path).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
     }
-    let dir = path.parent().expect("input path has a parent");
-    tokio::fs::create_dir_all(dir).await?;
-    let partial = dir.join("stdin.txt.partial");
-    tokio::fs::write(&partial, text).await?;
-    tokio::fs::rename(&partial, &path).await
+    beneath::write(root, &path, text, None).await
 }
 
 #[cfg(test)]

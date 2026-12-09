@@ -653,7 +653,7 @@ pub async fn run(
         &cancel,
         &events,
         ExecuteConfig {
-            sandbox: session.sandbox(settings),
+            sandbox: session.program_sandbox(settings),
             command: executable.to_string_lossy().into_owned(),
             args: Vec::new(),
             cwd: session.root.join("src"),
@@ -796,7 +796,7 @@ async fn run_tests(
                 cancel: cancel.clone(),
                 probe_fd: false,
                 env: Vec::new(),
-                sandbox: session.sandbox(settings),
+                sandbox: session.program_sandbox(settings),
                 callbacks: StreamCallbacks {
                     stdout: Some(Box::new(move |chunk: &str| {
                         full.push_str(chunk);
