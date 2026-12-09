@@ -6,8 +6,13 @@
 //! configured, is the part that can.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use axum::http::HeaderMap;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 
 use crate::state::AppState;
 use crate::util;
@@ -64,13 +69,41 @@ pub(crate) fn allowed_read(state: &AppState, headers: &HeaderMap) -> bool {
     origin_ok_read(state, headers) && token_ok(state, headers, None)
 }
 
+/// The guard as a middleware, for routes that take a body.
+///
+/// A handler's extractors run before its first line, so a check inside the
+/// handler comes after axum has buffered and parsed the whole body — up to
+/// the route's limit, 48 MiB for a session, which as a `serde_json::Value`
+/// is gigabytes of memory spent on a request about to be refused. Here the
+/// headers are judged before anything reads the body.
+pub(crate) async fn require_allowed(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let ok = if request.method().is_safe() {
+        allowed_read(&state, headers)
+    } else {
+        allowed(&state, headers)
+    };
+    if !ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Origin is not allowed" })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
     fn state_on(port: u16) -> AppState {
-        let state = AppState::new();
+        let state = AppState::new(None);
         state.port.store(port, Ordering::SeqCst);
         state
     }
@@ -139,5 +172,47 @@ mod tests {
         // browser and gets nothing.
         let state = state_on(4317);
         assert!(!allowed_read(&state, &headers(&[])));
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_never_has_its_body_read() {
+        use std::sync::atomic::AtomicBool;
+        use tower::ServiceExt;
+
+        static HANDLER_RAN: AtomicBool = AtomicBool::new(false);
+        async fn handler(Json(_): Json<serde_json::Value>) -> StatusCode {
+            HANDLER_RAN.store(true, Ordering::SeqCst);
+            StatusCode::OK
+        }
+        let state = Arc::new(state_on(4317));
+        let app = axum::Router::new()
+            .route(
+                "/api/sessions",
+                axum::routing::post(handler).layer(axum::middleware::from_fn_with_state(
+                    Arc::clone(&state),
+                    require_allowed,
+                )),
+            )
+            .with_state(state);
+        // No Origin: a mutation from anything but the page. The body is not
+        // even valid JSON — were it read, the extractor would answer 400.
+        let request = axum::http::Request::post("/api/sessions")
+            .header("host", "127.0.0.1:4317")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("[0,0,0,"))
+            .expect("request");
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!HANDLER_RAN.load(Ordering::SeqCst));
+
+        let request = axum::http::Request::post("/api/sessions")
+            .header("host", "127.0.0.1:4317")
+            .header("origin", "http://127.0.0.1:4317")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(HANDLER_RAN.load(Ordering::SeqCst));
     }
 }
