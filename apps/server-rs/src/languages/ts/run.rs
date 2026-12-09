@@ -281,7 +281,8 @@ pub async fn run(
     // strips types regardless, matching the language's semantics. So the
     // two run side by side — they used to run one after the other, ~67 ms
     // of checking before ~49 ms of running — and the type diagnostics
-    // arrive when tsc is done.
+    // arrive when tsc is done, not when the program is: a server runs for
+    // up to an hour, and its type errors were hidden all that time.
     emit(RunnerEvent::State(RunState::Running));
     let tsc_entry = packs::project_root().join("node_modules/typescript/bin/tsc");
     let tsc_args: [String; 5] = [
@@ -291,7 +292,7 @@ pub async fn run(
         "--pretty".into(),
         "false".into(),
     ];
-    let typecheck = supervisor::run(
+    let typecheck = typecheck_and_report(supervisor::run(
         "node",
         &tsc_args,
         RunOptions {
@@ -303,7 +304,7 @@ pub async fn run(
             sandbox: session.sandbox(settings),
             callbacks: StreamCallbacks::default(),
         },
-    );
+    ), &cancel, &events);
     let runtime_module = session.root.join("generated/__atomis_runtime.mjs");
     let entry = session.root.join("generated/main.ts");
     let execution = execute_program(
@@ -328,15 +329,6 @@ pub async fn run(
     );
     let (typecheck, execution) = tokio::join!(typecheck, execution);
     metrics.compilation_ms = typecheck.duration_ms;
-    if !typecheck.cancelled && !cancel.is_cancelled() {
-        emit(RunnerEvent::Diagnostic {
-            owner: "compiler".to_string(),
-            diagnostics: parse_tsc_diagnostics(&format!(
-                "{}\n{}",
-                typecheck.stdout, typecheck.stderr
-            )),
-        });
-    }
     if let Some(outcome) = classify_execution(&mut metrics, &execution, &cancel) {
         return outcome;
     }
@@ -389,6 +381,26 @@ pub async fn run(
         result: metrics,
         terminal_state: TerminalState::Succeeded,
     }
+}
+
+/// Waits for tsc and reports its diagnostics the moment it is done, while
+/// the program it runs beside may still be going.
+async fn typecheck_and_report(
+    typecheck: impl std::future::Future<Output = supervisor::ProcessResult>,
+    cancel: &CancellationToken,
+    events: &Events,
+) -> supervisor::ProcessResult {
+    let typecheck = typecheck.await;
+    if !typecheck.cancelled && !cancel.is_cancelled() {
+        let _ = events.send(RunnerEvent::Diagnostic {
+            owner: "compiler".to_string(),
+            diagnostics: parse_tsc_diagnostics(&format!(
+                "{}\n{}",
+                typecheck.stdout, typecheck.stderr
+            )),
+        });
+    }
+    typecheck
 }
 
 /// `node --test` for the visible test files, started with the run rather
@@ -599,5 +611,62 @@ ok 4 - skipped one # SKIP
             .as_deref()
             .is_some_and(|m| m.contains("falsy value")));
         assert!(by_name("inner passes").duration_ms > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod typecheck_tests {
+    use super::*;
+
+    /// A program that is still running (a server, an interactive prompt)
+    /// must not hold back the type errors: the run side waits here for
+    /// them, and only finishes once it has seen them.
+    #[tokio::test]
+    async fn type_errors_arrive_while_the_program_still_runs() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let tsc = async {
+            supervisor::ProcessResult {
+                stdout: "src/main.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.\n".into(),
+                exit_code: Some(2),
+                ..Default::default()
+            }
+        };
+        let program = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match received.recv().await {
+                        Some(RunnerEvent::Diagnostic { owner, diagnostics }) if owner == "compiler" => {
+                            break diagnostics;
+                        }
+                        Some(_) => continue,
+                        None => panic!("events closed"),
+                    }
+                }
+            })
+            .await
+        };
+        let (typecheck, seen) = tokio::join!(typecheck_and_report(tsc, &cancel, &events), program);
+        assert_eq!(typecheck.exit_code, Some(2));
+        let seen = seen.expect("the diagnostics must arrive before the program ends");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].path.as_deref(), Some("src/main.ts"));
+        assert_eq!((seen[0].line, seen[0].column), (2, 7));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_reports_no_type_errors() {
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let tsc = async {
+            supervisor::ProcessResult {
+                stdout: "src/main.ts(2,7): error TS2322: nope\n".into(),
+                ..Default::default()
+            }
+        };
+        typecheck_and_report(tsc, &cancel, &events).await;
+        drop(events);
+        assert!(received.recv().await.is_none());
     }
 }
