@@ -898,6 +898,7 @@ pub(crate) mod tests {
             http_port: 20_000,
             last_http_ms: std::sync::atomic::AtomicU64::new(0),
             pending_dependencies: std::sync::Mutex::new(Vec::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

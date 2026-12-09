@@ -10,7 +10,7 @@ use axum::extract::ws::{Message, WebSocket};
 use crate::languages::packs;
 use crate::protocol::{
     Language, RunState, RuntimeClientMessage, ServerEvent, MAX_RUNTIME_MESSAGE_BYTES,
-    RUNTIME_REPLACED_CLOSE_CODE,
+    RUNTIME_REPLACED_CLOSE_CODE, WORKSPACE_DELETED_CLOSE_CODE,
 };
 use crate::domain::scheduler::RunScheduler;
 use crate::domain::session::{Session, SessionSettings};
@@ -26,6 +26,8 @@ fn run_disabled_message(language: Language) -> String {
         crate::languages::packs::pack(language).run.expected
     )
 }
+
+const WORKSPACE_DELETED_REASON: &str = "This workspace was deleted";
 
 /// How long a session outlives its socket, so a sleeping tablet or a network
 /// blip can pick it back up instead of losing the workspace.
@@ -78,7 +80,11 @@ async fn serve_runtime(
     let generation = session.attach_generation.fetch_add(1, Ordering::SeqCst) + 1;
     // The newest connection wins; the one it replaces tears down first.
     let Some(lease) = session.runtime_seat.take().await else {
-        close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        if session.runtime_seat.is_evicted() {
+            close_with(socket, WORKSPACE_DELETED_CLOSE_CODE, WORKSPACE_DELETED_REASON).await;
+        } else {
+            close_with(socket, RUNTIME_REPLACED_CLOSE_CODE, "Replaced by a newer connection to this session").await;
+        }
         return;
     };
     // Authenticated just before a teardown removed it: attaching to a
@@ -326,18 +332,25 @@ async fn serve_runtime(
     }
     preferences.abort();
     if replaced {
-        // Told, so it does not reconnect and take the session back. A peer
-        // that is really gone never reads it; the wait is bounded.
-        let _ = close_tx.send(axum::extract::ws::CloseFrame {
-            code: RUNTIME_REPLACED_CLOSE_CODE,
-            reason: "Replaced by a newer connection to this session".into(),
-        });
+        // Told, so it does not reconnect and take the session back — or,
+        // its workspace deleted, try to bring it back. A peer that is
+        // really gone never reads it; the wait is bounded.
+        let frame = if session.runtime_seat.is_evicted() {
+            axum::extract::ws::CloseFrame { code: WORKSPACE_DELETED_CLOSE_CODE, reason: WORKSPACE_DELETED_REASON.into() }
+        } else {
+            axum::extract::ws::CloseFrame {
+                code: RUNTIME_REPLACED_CLOSE_CODE,
+                reason: "Replaced by a newer connection to this session".into(),
+            }
+        };
+        let _ = close_tx.send(frame);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer).await;
     }
     writer.abort();
     session.runtime_connected.store(false, Ordering::SeqCst);
     // The seat goes to the connection that replaced this one, which owns
-    // the session from here: no teardown to schedule.
+    // the session from here — or to the workspace's deletion, which ends
+    // the session itself: no teardown to schedule.
     drop(lease);
     if replaced {
         return;
@@ -1274,6 +1287,57 @@ mod tests {
         log.lock().unwrap().push("new served");
         assert_eq!(*log.lock().unwrap(), ["run started", "run ended", "new served"]);
         drop(old);
+    }
+
+    /// Deleting a workspace ended its sessions but not the runtime socket
+    /// attached to one: its run went on, writing into the directory being
+    /// removed and listening on a port handed back to the pool.
+    #[tokio::test]
+    async fn deleting_a_workspace_stops_its_run_and_tells_the_socket_why() {
+        let state = Arc::new(AppState::new(None));
+        let root = std::env::temp_dir().join(format!("atomis-ws-test-{}", crate::util::random_hex(8)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        let mut session = Arc::try_unwrap(session).ok().expect("sole owner");
+        session.workspace_id = Some("ws-deleted".into());
+        let session = Arc::new(session);
+        state.sessions.register(Arc::clone(&session)).await;
+        let log = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let seen = Arc::clone(&log);
+        let runner: Runner = Arc::new(move |_, _, _, _, cancel: tokio_util::sync::CancellationToken, _| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push("run started");
+                cancel.cancelled().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                seen.lock().unwrap().push("run ended");
+                None
+            }) as RunnerFuture
+        });
+        let url = serve(Arc::clone(&state), Arc::clone(&session), Heartbeat::default(), runner).await;
+        let mut client = connect(&url).await;
+        client.send(settings(true, 2_000)).await.unwrap();
+        until("the run starts", || log.lock().unwrap().len() == 1).await;
+
+        let ended = state.sessions.delete_workspace("ws-deleted").await.end_sessions().await;
+        assert_eq!(ended, std::slice::from_ref(&session.id));
+        assert_eq!(*log.lock().unwrap(), ["run started", "run ended"], "the run outlived its session");
+        assert!(!session.runtime_connected.load(Ordering::SeqCst));
+        loop {
+            match next_frame(&mut client).await {
+                Some(Frame::Text(_)) => continue,
+                Some(Frame::Close(Some(frame))) => {
+                    assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE);
+                    break;
+                }
+                other => panic!("the socket must be told its workspace is gone, got {other:?}"),
+            }
+        }
+        // One that authenticated just before is turned away the same way.
+        let mut late = connect(&url).await;
+        match next_frame(&mut late).await {
+            Some(Frame::Close(Some(frame))) => assert_eq!(u16::from(frame.code), WORKSPACE_DELETED_CLOSE_CODE),
+            other => panic!("a late socket must be refused, got {other:?}"),
+        }
     }
 
     /// A demo's run after its installs obeys the client's settings even

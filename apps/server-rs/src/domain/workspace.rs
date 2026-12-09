@@ -80,6 +80,12 @@ pub fn workspace_dir(id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| workspaces_root().join(id))
 }
 
+/// Whether `dir` has its metadata file, without reading it: cheap enough
+/// to ask under a lock.
+pub fn meta_exists(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(META_FILE)).is_ok()
+}
+
 pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
     let raw = tokio::fs::read_to_string(dir.join(META_FILE)).await.ok()?;
     serde_json::from_str(&raw).ok()

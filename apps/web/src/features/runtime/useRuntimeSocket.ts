@@ -5,6 +5,7 @@ import {
 	MAX_RUNTIME_MESSAGE_BYTES,
 	MAX_SOURCE_BYTES,
 	RUNTIME_REPLACED_CLOSE_CODE,
+	WORKSPACE_DELETED_CLOSE_CODE,
 	type CreateSessionResponse,
 	type Language,
 	type RuntimeServerEvent,
@@ -570,15 +571,20 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 			handleRuntimeEvent({ type: "deps.state", state: "idle" });
 
 			// A newer connection to this session took it over. Reconnecting
-			// would take it back, and the two would trade it forever.
-			if (event.code === RUNTIME_REPLACED_CLOSE_CODE) {
+			// would take it back, and the two would trade it forever. Or the
+			// workspace was deleted, from here or elsewhere: nothing is left
+			// to reconnect to. Either way the socket stays down.
+			const deleted = event.code === WORKSPACE_DELETED_CLOSE_CODE;
+			if (event.code === RUNTIME_REPLACED_CLOSE_CODE || deleted) {
 				replacedRef.current = true;
 				setReplaced(true);
 				// The server stopped this connection's run without a word,
 				// and nothing will come to say so: a tab left on "running"
 				// would go on treating a dead program as serving.
 				handleRuntimeEvent({ type: "run.state", documentVersion: versionRef.current, state: "cancelled" });
-				setStatus("Runtime taken over by another connection to this session — reload to reconnect");
+				setStatus(deleted
+					? "This workspace was deleted — open another one to go on"
+					: "Runtime taken over by another connection to this session — reload to reconnect");
 				return;
 			}
 

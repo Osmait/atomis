@@ -258,9 +258,20 @@ impl LspRegistry {
         let key = format!("{}:{}", session.id, language.as_str());
         let proxy = {
             let mut proxies = self.proxies.lock().await;
-            Arc::clone(proxies.entry(key).or_insert_with(|| {
-                Arc::new(LspProxy::new(session, language))
-            }))
+            // Checked under the lock `close_session` collects under, and
+            // set before it runs: a socket that passed its registration
+            // check just before its session ended either is swept with the
+            // rest or starts nothing.
+            (!session.closed.load(Ordering::SeqCst)).then(|| {
+                Arc::clone(proxies.entry(key).or_insert_with(|| Arc::new(LspProxy::new(session, language))))
+            })
+        };
+        let Some(proxy) = proxy else {
+            let mut socket = socket;
+            let _ = socket
+                .send(Message::Close(Some(axum::extract::ws::CloseFrame { code: 1008, reason: "Session not found".into() })))
+                .await;
+            return;
         };
         proxy.attach(socket, attachment).await;
     }
@@ -1148,6 +1159,41 @@ mod proxy_tests {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A language server socket that passed its registration check just
+    /// before its session ended used to insert a proxy after the sweep of
+    /// that session's proxies, and start a server nothing would stop.
+    #[tokio::test]
+    async fn a_session_that_has_ended_gets_no_language_server() {
+        use futures_util::StreamExt;
+        let root = std::env::temp_dir().join(format!("atomis-lsp-test-{}", crate::util::random_hex(6)));
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root);
+        // Taken out of the manager's map, as by a deletion's sweep.
+        session.closed.store(true, Ordering::SeqCst);
+        let registry = Arc::new(LspRegistry::new());
+        let app = axum::Router::new().route(
+            "/lsp",
+            axum::routing::get({
+                let (registry, session) = (Arc::clone(&registry), Arc::clone(&session));
+                move |upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |socket| async move {
+                        let attachment = crate::domain::session::LspAttachment::new(Arc::clone(&session));
+                        registry.attach(session, Language::Zig, socket, attachment).await;
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mut client, _) = tokio_tungstenite::connect_async(format!("ws://{address}/lsp")).await.expect("socket");
+        let closed = tokio::time::timeout(Duration::from_secs(5), client.next()).await;
+        assert!(
+            matches!(&closed, Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(frame))))) if u16::from(frame.code) == 1008),
+            "the socket must be closed, got {closed:?}"
+        );
+        assert!(registry.proxies.lock().await.is_empty(), "a proxy was started for an ended session");
     }
 
     #[tokio::test]
