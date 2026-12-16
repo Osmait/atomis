@@ -299,18 +299,20 @@ export function useRuntimeSocket(options: RuntimeSocketOptions) {
 				(afterOpenRef.current.deps ??= []).push(typed);
 				return;
 			}
+			// Input replaces the entire stdin buffer. Only its latest value
+			// needs to survive a disconnect, including an explicit clear.
+			if (typed.type === "input.update") {
+				afterOpenRef.current.input = typed;
+				return;
+			}
 			// Only while an idle tab wakes, which is seconds: a run asked for
 			// during a real outage is a moment that has passed.
-			if (pausedRef.current || wakingRef.current) {
-				// Input is state, not a moment: the run after it must read it.
-				if (typed.type === "input.update") {
-					afterOpenRef.current.input = typed;
-					return;
-				}
-				if (typed.type === "run.request" || typed.type === "run.cancel") {
-					afterOpenRef.current.run = typed;
-					return;
-				}
+			if (
+				(pausedRef.current || wakingRef.current) &&
+				(typed.type === "run.request" || typed.type === "run.cancel")
+			) {
+				afterOpenRef.current.run = typed;
+				return;
 			}
 			// Away (screen lock, restart mid-flight): edits and file
 			// operations queue and replay on reattach, in order, with the

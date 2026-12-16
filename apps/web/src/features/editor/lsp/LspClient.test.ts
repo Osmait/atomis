@@ -163,7 +163,7 @@ function connectClient(
 	client.connect("ws://fake/lsp", 1);
 	const socket = FakeWebSocket.instances.at(-1)!;
 	const completeHandshake = async (capabilities?: object): Promise<void> => {
-		const initialize = sentMessages(socket).find(
+		const initialize = sentMessages(socket).findLast(
 			(message) => message.method === "initialize",
 		);
 		socket.receives({
@@ -198,6 +198,26 @@ afterEach(() => {
 });
 
 describe("LspClient", () => {
+	it("reinitializes after a restart and reopens only live models", async () => {
+		const { client, socket, completeHandshake } = connectClient();
+		socket.opens();
+		await completeHandshake();
+		const extra = fakeModel("file:///ws/src/util.zig", "updated");
+		client.open(extra, 2);
+		const pending = hover();
+		const before = sentMessages(socket).length;
+		socket.receives({ jsonrpc: "2.0", method: "atomis/lspRestarted", params: {} });
+		await expect(pending).resolves.toBeNull();
+		client.close("file:///ws/src/main.zig");
+		client.change(extra, 3, "updated");
+		expect(sentMessages(socket).slice(before).map(m => m.method)).toEqual(["initialize"]);
+		await completeHandshake();
+		const messages = sentMessages(socket).slice(before);
+		expect(messages.map(m => m.method)).toEqual(["initialize", "initialized", "textDocument/didOpen"]);
+		expect(messages[2]?.params?.textDocument).toMatchObject({ uri: extra.uri.toString(), text: "updated", version: 3 });
+		client.dispose();
+	});
+
 	it("no document notification precedes the initialize handshake", async () => {
 		const { client, socket, completeHandshake } = connectClient();
 		socket.opens();

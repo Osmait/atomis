@@ -109,10 +109,26 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 	const revisionRef = useRef<number | undefined>(undefined);
 	/** The file another session changed under a write we could not apply. */
 	const [conflict, setConflict] = useState<string | undefined>(undefined);
-	/** The last edit that arrived from another session sharing this workspace. */
-	const [remoteEdit, setRemoteEdit] = useState<
-		{ path: string; source: string; revision: number } | undefined
-	>(undefined);
+	// Decide synchronously, before another message or keystroke can observe
+	// the new revision. React can batch multiple messages into one render.
+	const applyRemoteEditRef = useRef<(path: string, source: string) => boolean>(() => false);
+	const held = useRef(new Map<string, { base: number; dirty: boolean }>());
+	const editBase = useCallback((path: string) => {
+		const pending = held.current.get(path);
+		if (!pending) return revisionRef.current;
+		pending.dirty = true;
+		return pending.base;
+	}, []);
+	const applyCatalog = useCallback((files: ProjectFile[]) => {
+		// keepLocalWork retains the local file object for unsaved paths.
+		// Only a replacement from the server (or removal) resolves a hold.
+		for (const path of held.current.keys()) {
+			const next = files.find(file => file.path === path);
+			if (!next || !filesRef.current.includes(next)) held.current.delete(path);
+		}
+		setConflict(held.current.keys().next().value);
+		setProjectFiles(files);
+	}, [filesRef, setProjectFiles]);
 	const [output, setOutputState] = useState<TerminalEntry[]>([]);
 	// A program printing in a loop sends a message per chunk, and each one
 	// rendered the app. Output is queued as it arrives and appended once a
@@ -189,14 +205,14 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 			// Whatever version the editor has moved on to since, this is
 			// the answer to one it sent, so the version gate does not apply.
 			if (event.type === "document.refused") {
-				if (event.files) setProjectFiles(event.files);
+				if (event.files) applyCatalog(event.files);
 				return;
 			}
 			if (event.type === "project.changed") {
 				if (event.revision < (revisionRef.current ?? 0)) return;
 				revisionRef.current = event.revision;
 				setRevision(event.revision);
-				setProjectFiles(event.files);
+				applyCatalog(event.files);
 				setStale(true);
 				return;
 			}
@@ -215,24 +231,28 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				return;
 			}
 			if (event.type === "document.changed") {
-				if (event.revision < (revisionRef.current ?? 0)) return;
-				revisionRef.current = event.revision;
-				setRevision(event.revision);
-				// The join announcement carries the revision and no file.
-				// Recorded rather than applied: what to do with someone
-				// else's edit depends on the editor and the open file, which
-				// the shell holds. Keyed by revision so two identical edits
-				// still register as two.
-				if (event.path)
-					setRemoteEdit({
-						path: event.path,
-						source: event.source,
-						revision: event.revision,
-					});
-				// An empty path is our own write's ack: the store took it, so
-				// a "not saved — changed elsewhere" banner from an earlier
-				// refusal is stale. Nothing else ever cleared it.
-				else setConflict(undefined);
+				const { path, source, revision: incoming } = event;
+				const previous = revisionRef.current ?? 0;
+				if (incoming < previous) return;
+				if (path) {
+					const pending = held.current.get(path);
+					if (pending?.dirty || !applyRemoteEditRef.current(path, source)) {
+						// Repeated peer writes must never advance a skipped file's base.
+						if (!pending) {
+							// A conflict notification may already have announced this revision.
+							const base = Math.max(0, Math.min(previous, incoming - 1));
+							held.current.set(path, { base, dirty: false });
+						}
+						setConflict(path);
+					} else if (held.current.delete(path)) {
+						setConflict(held.current.keys().next().value);
+					}
+				} else {
+					// A join or another file's acknowledgement cannot resolve a hold.
+					setConflict(held.current.keys().next().value);
+				}
+				revisionRef.current = incoming;
+				setRevision(incoming);
 				return;
 			}
 			if (event.type === "document.conflict") {
@@ -241,15 +261,9 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				setConflict(event.path);
 				return;
 			}
-			const projectEvent = event as object as {
-				type: "project.files";
-				documentVersion: number;
-				files: ProjectFile[];
-			};
-			if (projectEvent.type === "project.files") {
-				if (!acceptsVersion(versionRef.current, projectEvent.documentVersion))
-					return;
-				setProjectFiles(projectEvent.files);
+			if (event.type === "project.files") {
+				if (!acceptsVersion(versionRef.current, event.documentVersion)) return;
+				applyCatalog(event.files);
 				return;
 			}
 			if (
@@ -389,7 +403,7 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 			flushOutput,
 			queueOutput,
 			setOutput,
-			setProjectFiles,
+			applyCatalog,
 			setStatus,
 			versionRef,
 		],
@@ -410,7 +424,7 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 		setRevision(undefined);
 		revisionRef.current = undefined;
 		setConflict(undefined);
-		setRemoteEdit(undefined);
+		held.current.clear();
 		setOutput([]);
 		setDiagnostics({});
 		setResult(undefined);
@@ -466,8 +480,8 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 		revision,
 		revisionRef,
 		conflict,
-		setConflict,
-		remoteEdit,
+		applyRemoteEditRef,
+		editBase,
 		output,
 		setOutput,
 		diagnostics,

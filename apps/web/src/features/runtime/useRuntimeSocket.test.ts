@@ -778,6 +778,21 @@ describe("useRuntimeSocket", () => {
 		hide(false);
 	});
 
+	test.each(["42", ""])("a reconnect sends only the latest Input %j", async (text) => {
+		vi.useFakeTimers();
+		const { rendered, socket } = mount();
+		act(() => socket()?.opens());
+		act(() => {
+			socket()?.disconnects();
+			rendered.result.current.sendRuntime({ type: "input.update", text: "old" });
+			rendered.result.current.sendRuntime({ type: "input.update", text });
+		});
+		await act(() => vi.advanceTimersByTimeAsync(1000));
+		act(() => socket()?.opens());
+		expect(parsed(socket()).filter(m => m.type === "input.update"))
+			.toEqual([expect.objectContaining({ text })]);
+	});
+
 	test("coming back reattaches, pushes the screen and sends the run that woke it", async () => {
 		vi.useFakeTimers();
 		const { rendered, socket } = mount();
