@@ -137,6 +137,9 @@ pub struct Session {
     /// the teardown against the value it saw, so a session that has been
     /// picked up again in the meantime is left alone.
     pub attach_generation: std::sync::atomic::AtomicU64,
+    /// Last workspace revision reflected in the snapshot. Accessed under
+    /// the shared edit lock. MAX denotes a catalog not synchronized yet.
+    pub catalog_revision: std::sync::atomic::AtomicU64,
     /// Language server sockets connected now, counted by `LspAttachment`.
     /// One counts itself before it checks that the session is still
     /// registered; the reaper of unattached sessions reads the count under
@@ -807,7 +810,7 @@ pub struct SessionManager {
     /// deletion has no reason to wait for it.
     deletions: std::sync::Mutex<HashMap<String, DeletionGate>>,
     pub root: PathBuf,
-    toolchain: tokio::sync::OnceCell<HashMap<String, String>>,
+    toolchain: tokio::sync::OnceCell<HashMap<String, ProbeResult>>,
 }
 
 /// How long deleting a workspace waits for a runtime connection of one of
@@ -906,24 +909,32 @@ impl WorkspaceDeletion<'_> {
     }
 }
 
-async fn command_version(command: &str, args: &[&str]) -> String {
-    let output = tokio::process::Command::new(command)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
-    match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string(),
-        _ => "unavailable".to_string(),
-    }
+type ProbeResult = Result<String, String>;
+
+async fn command_version(command: &str, args: &[&str]) -> ProbeResult {
+    let mut probe = tokio::process::Command::new(command);
+    probe.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), probe.output()).await;
+    let reason = match output {
+        Ok(Ok(out)) if out.status.success() => {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().lines().next().unwrap_or("").to_owned());
+        }
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stderr).trim().lines().next()
+            .map(|line| line.chars().filter(|c| !c.is_control()).take(300).collect())
+            .unwrap_or_else(|| out.status.to_string()),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => "not installed".to_owned(),
+        Ok(Err(err)) => err.to_string(),
+        Err(_) => "version check timed out".to_owned(),
+    };
+    tracing::warn!(command, %reason, "toolchain check failed");
+    Err(reason)
+}
+
+#[tokio::test]
+async fn version_probes_distinguish_missing_tools_from_failed_commands() {
+    assert_eq!(command_version("/missing/atomis-probe", &[]).await.unwrap_err(), "not installed");
+    let reason = command_version("sh", &["-c", "echo mismatch >&2; echo ignored >&2; exit 1"]).await.unwrap_err();
+    assert_eq!(reason, "mismatch");
 }
 
 /// A session directory outlives its session when the process dies without
@@ -1034,7 +1045,7 @@ impl SessionManager {
         sweep_stale(&self.root, STALE_AFTER_MS, &keep).await
     }
 
-    async fn detect_toolchain(&self) -> &HashMap<String, String> {
+    async fn detect_toolchain(&self) -> &HashMap<String, ProbeResult> {
         self.toolchain
             .get_or_init(|| async {
                 let mut checks: Vec<(&str, &[&str])> = Vec::new();
@@ -1132,13 +1143,10 @@ impl SessionManager {
         let mut toolchains = Map::new();
         let mut degraded = Map::new();
         for pack in PACKS.iter() {
-            let unavailable = "unavailable".to_string();
-            let run_version = versions.get(pack.run.command).unwrap_or(&unavailable);
-            let lsp_version = pack
-                .lsp
-                .as_ref()
-                .and_then(|l| versions.get(l.command))
-                .unwrap_or(&unavailable);
+            let run_probe = versions.get(pack.run.command);
+            let lsp_probe = pack.lsp.as_ref().and_then(|l| versions.get(l.command));
+            let run_version = run_probe.and_then(|p| p.as_deref().ok()).unwrap_or("unavailable");
+            let lsp_version = lsp_probe.and_then(|p| p.as_deref().ok()).unwrap_or("unavailable");
             let run = (pack.run.compatible)(run_version);
             let lsp = run
                 && pack
@@ -1161,19 +1169,15 @@ impl SessionManager {
                 degraded.insert(
                     pack.id.as_str().to_string(),
                     json!(format!(
-                        "Expected {}, detected {run_version}",
-                        pack.run.expected
+                        "Expected {}, detected {}",
+                        pack.run.expected, run_probe.and_then(|p| p.as_deref().err()).map_or(run_version, String::as_str)
                     )),
                 );
             } else if let Some(lsp_check) = &pack.lsp {
                 if !lsp {
-                    let message = if lsp_version == "unavailable" {
-                        format!(
-                            "{} not installed · editor completion disabled (optional)",
-                            lsp_check.expected
-                        )
-                    } else {
-                        format!("{} no compatible ({lsp_version})", lsp_check.expected)
+                    let message = match lsp_probe {
+                        Some(Err(reason)) => format!("{} {reason} · editor completion disabled (optional)", lsp_check.expected),
+                        _ => format!("{} incompatible ({lsp_version})", lsp_check.expected),
                     };
                     degraded.insert(format!("{}-lsp", pack.id.as_str()), json!(message));
                 }
@@ -1323,6 +1327,7 @@ impl SessionManager {
             runtime_connected: AtomicBool::new(false),
             runtime_seat: RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            catalog_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: now_ms(),
             sandbox_policy,

@@ -887,6 +887,7 @@ pub(crate) mod tests {
             runtime_connected: std::sync::atomic::AtomicBool::new(false),
             runtime_seat: crate::domain::session::RuntimeSeat::default(),
             attach_generation: std::sync::atomic::AtomicU64::new(0),
+            catalog_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: 0,
             sandbox_policy: std::sync::Arc::new(crate::exec::sandbox::policy_for(
