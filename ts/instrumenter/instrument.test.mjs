@@ -381,3 +381,32 @@ const getter = { get boom() { throw new Error("ran a getter"); }, n: 1 };
 	assert.equal(previews.cycle.preview, "<ref *1> { a: 1, self: [Circular *1] }");
 	assert.equal(previews.getter.preview, "{ boom: [Getter], n: 1 }");
 });
+
+test("a console log in a closure inside a loop does not read the loop variable", () => {
+	const run = runInstrumented(`
+const users = ["a", "b"];
+for (const user of users) {
+	const handle = () => { console.log("processing"); const user = "inner"; return user; };
+	handle();
+}
+`);
+	assert.deepEqual(run.logs, ["processing", "processing"]);
+	assert.ok(!/__atomis_log_loop\([^)]*"user", user\)/.test(run.generated));
+});
+
+test("loop context does not leak into methods, arrows or class bodies", () => {
+	const run = runInstrumented(`
+const users = ["a"];
+for (const user of users) {
+	const obj = { run() { console.log("method"); const user = "inner"; return user; } };
+	obj.run();
+	class Box { get() { console.log("class"); const user = "inner"; return user; } }
+	new Box().get();
+	const arrow = () => { for (const x of [7]) { console.log("inner", x); } };
+	arrow();
+}
+`);
+	assert.deepEqual(run.logs, ["method", "class", "inner 7"]);
+	assert.deepEqual(run.loopValues, [7]);
+	assert.ok(!/__atomis_log_loop\([^)]*"user", user\)/.test(run.generated));
+});
