@@ -187,6 +187,20 @@ test("the app resets a persistent workspace in place and closes removed tabs",as
   await expect(page.locator(".global-status")).toContainText("main.py");
 });
 
+async function trackRuntimeSockets(page: Page) {
+  await page.addInitScript(()=>{
+    const state=window as object as RecoveryWindow;
+    state.recoverySockets=[];
+    const NativeWebSocket=window.WebSocket;
+    window.WebSocket=class extends NativeWebSocket {
+      constructor(url:string|URL,protocols?:string|string[]) {
+        super(url,protocols);
+        if(String(url).includes("/ws/runtime"))state.recoverySockets.push(this);
+      }
+    };
+  });
+}
+
 test("the app automatically restores a lost scratch session including offline edits and assets",async({page})=>{
   const initialFiles=[{path:"main.py",source:'print("restored")\n'},{path:"helper.txt",source:"original asset"}];
   let first=true;
@@ -202,17 +216,7 @@ test("the app automatically restores a lost scratch session including offline ed
     await recoveryGate;
     await route.fulfill({status:404,body:""});
   });
-  await page.addInitScript(()=>{
-    const state=window as object as RecoveryWindow;
-    state.recoverySockets=[];
-    const NativeWebSocket=window.WebSocket;
-    window.WebSocket=class extends NativeWebSocket {
-      constructor(url:string|URL,protocols?:string|string[]) {
-        super(url,protocols);
-        if(String(url).includes("/ws/runtime"))state.recoverySockets.push(this);
-      }
-    };
-  });
+  await trackRuntimeSockets(page);
   const initialResponse=page.waitForResponse(response=>response.url().endsWith("/api/sessions")&&response.request().method()==="POST");
   await page.goto("/");
   const original=await (await initialResponse).json() as CreateSessionResponse;
@@ -248,4 +252,98 @@ test("a session really expires after disconnect and its complete mirror can be r
   await connect(page,restored);
   await send(page,restored,[{type:"run.request",version:1,reason:"manual",language:"py"}]);
   await expect.poll(async()=>(await events(page)).some(event=>event.type==="output"&&event.chunk.includes("after sleep"))).toBe(true);
+});
+
+test("#101 typing through a conflict cannot overwrite a peer's saved text", async ({page, context, request, baseURL}) => {
+  const id = await workspace(request, baseURL!);
+  const peer = await context.newPage();
+  const other = await session(request, baseURL!, id);
+  await connect(peer, other);
+  await page.addInitScript(workspaceId => localStorage.setItem("atomis.workspace.v1", workspaceId), id);
+  const replies: string[] = [];
+  page.on("websocket", socket => {
+    if (!socket.url().includes("/ws/runtime")) return;
+    socket.on("framereceived", ({payload}) => {
+      const event = JSON.parse(String(payload)) as RuntimeServerEvent;
+      if (event.type === "document.saved" || event.type === "document.conflict")
+        replies.push(event.type);
+    });
+  });
+  await page.goto("/");
+  await page.locator(".monaco-editor .view-lines").first().click();
+  if (await page.getByText("NORMAL", {exact:true}).isVisible()) await page.keyboard.press("i");
+  const source = "# saved by peer\n";
+  await send(peer, other, [{type:"document.update", path:"main.py", source, version:2, baseRevision:await revision(peer)}]);
+  await saved(peer, 2);
+  await expect(page.locator(".conflict-note")).toBeVisible();
+  replies.length = 0;
+  for (const key of ["x", "y"]) {
+    await page.keyboard.type(key);
+    await expect.poll(() => replies.length).toBeGreaterThan(0);
+    expect(replies.shift()).toBe("document.conflict");
+  }
+  await expect(page.locator(".conflict-note")).toBeVisible();
+  expect((await session(request, baseURL!, id)).initialSource).toBe(source);
+});
+
+test("#92 and #93 Rust runs library probes and attributes duplicate tests to their modules", async ({page, request, baseURL}) => {
+  const passing = "#[test]\nfn it_works() {}";
+  const files = [
+    {path:"main.rs", source:`mod geometry;
+use atomis_session::hello;
+fn main() { println!("lib value {}", hello()); }
+mod tests { ${passing} }
+mod another { #[test] fn it_works() { panic!("intentional"); } }`},
+    {path:"lib.rs", source:`pub fn hello() -> i32 {
+    let answer = 7;
+    answer
+}
+mod tests { ${passing} }`},
+    {path:"geometry.rs", source:`mod tests { ${passing} }`},
+  ];
+  const response = await request.post("/api/sessions", {headers:{origin:baseURL!}, data:{language:"rust", scaffold:"minimal", files}});
+  expect(response.ok()).toBe(true);
+  const created = await response.json() as CreateSessionResponse;
+  test.skip(Boolean(created.degraded.rust), "Rust toolchain unavailable");
+  await connect(page, created);
+  await send(page, created, [
+    {type:"settings.update", autoRun:false, autoInspect:true, debounceMs:400, timeoutMs:5000, manualProbeIds:[], sandbox:true, network:false},
+    {type:"run.request", version:1, reason:"manual", language:"rust"},
+  ]);
+  await expect.poll(async () => (await events(page)).some(e => e.type === "run.finished"), {timeout:45000}).toBe(true);
+  const all = await events(page);
+  expect(all.filter(e => e.type === "output").map(e => e.chunk).join("")).toContain("lib value 7");
+  expect(all.some(e => e.type === "probe_value" && e.name === "answer" && e.preview === "7")).toBe(true);
+  const catalog = all.find(e => e.type === "test.catalog")?.tests ?? [];
+  expect(catalog).toHaveLength(4);
+  const results = all.filter(e => e.type === "test.result");
+  expect(results).toHaveLength(4);
+  for (const row of catalog) {
+    const expected = row.path === "src/main.rs" && row.line === 6 ? "failed" : "passed";
+    expect(results.find(e => e.testId === row.testId)?.status).toBe(expected);
+  }
+  expect(all.find(e => e.type === "test.summary")).toMatchObject({passed:3, failed:1});
+});
+
+test("#102 the last Input typed during reconnection reaches the workspace", async ({page, request, baseURL}) => {
+  const id = await workspace(request, baseURL!);
+  await trackRuntimeSockets(page);
+  await page.addInitScript(workspaceId => localStorage.setItem("atomis.workspace.v1", workspaceId), id);
+  await page.goto("/");
+  await page.locator(".term-menu-btn").click();
+  await page.getByRole("menuitem", {name:"Input", exact:true}).click();
+  const input = page.getByLabel("Program input");
+  await expect(input).toBeVisible();
+  await page.evaluate(async () => {
+    const socket = (window as object as RecoveryWindow).recoverySockets.at(-1)!;
+    await new Promise<void>(resolve => {
+      socket.addEventListener("close", () => resolve(), {once:true});
+      socket.close();
+    });
+  });
+  // The 300 ms input debounce must finish before the reconnect check.
+  await input.fill("offline input");
+  await expect.poll(() => page.evaluate(() =>
+    (window as object as RecoveryWindow).recoverySockets.length)).toBeGreaterThan(1);
+  await expect.poll(async () => (await session(request, baseURL!, id)).input).toBe("offline input");
 });

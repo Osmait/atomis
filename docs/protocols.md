@@ -41,9 +41,17 @@ Server events include authoritative `project.files` catalogs, `run.state`, `prob
 
 `/ws/lsp` carries one complete JSON-RPC object per WebSocket text message. `LspProxy` reconstructs `Content-Length` frames using UTF-8 byte length. In the reverse direction it accepts fragmented headers/bodies and concatenated frames and emits complete objects.
 
+After `atomis/lspRestarted`, the client repeats `initialize` and `initialized`
+on the existing socket. It reopens each live model with its latest text.
+
 ## Test events
 
 `test.catalog` lists every `test "…"` and `test decl {` block discovered by regex over the visible sources, with a stable `testId` (`path:line`) and 1-based positions. During the `testing` run state each executed test produces `test.result` with `status` (`passed`, `failed`, `skipped`, `leaked`, `timed_out`), its duration in milliseconds and, for failures, a bounded `message` taken from the runner error name and correlated stderr. `test.summary` closes the phase with aggregate counts and the total duration. Results reference catalog entries by `testId` when the runner-qualified name (`src.file.test.title`) can be mapped back; unmatched results keep only the raw name.
+
+Rust maps libtest results by crate and module path. Tests declared on the
+same line use a column suffix to disambiguate their IDs. When `lib.rs` is
+present, Cargo builds separate test binaries for the library and the
+application. Both contribute to a single summary.
 
 ## Native probe channel
 
@@ -58,7 +66,13 @@ Every accepted source mutation emits `document.saved { documentVersion }`.
 The client retains unacknowledged work for recovery. Shared file operations
 also advance the workspace revision and broadcast `project.changed { files,
 revision }`. Consecutive writes from one session may share the last
-acknowledged base revision; they cannot cross an intervening peer write.
+acknowledged base revision. If the focused editor skips a peer edit, its
+writes retain the earlier base so the server can reject stale text. The
+server reuses the file catalog while its revision is current and refreshes
+it for structural changes, explicit runs and changes from another session.
+
+During a runtime disconnect the client retains the latest `input.update`,
+including an empty buffer, and sends it when the session reconnects.
 
 `workspace.reset { sessionId, version, scaffold, baseRevision? }` replaces
 the current source tree with the session language's minimal or demo scaffold.
