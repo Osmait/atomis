@@ -1002,6 +1002,35 @@ async function openRust(page: import("@playwright/test").Page): Promise<boolean>
 	return true;
 }
 
+test("Rust LSP completes Vec methods in a fresh session", async ({ page }) => {
+	test.skip(!(await openRust(page)), "cargo not available");
+	await replaceEditor(
+		page,
+		"fn main() {\n    let mut values = Vec::<u8>::new();\n    values.pus",
+	);
+	// The first request can precede rust-analyzer loading the sysroot.
+	// Retry in the same session, without reloading or changing the source.
+	await expect(async () => {
+		await page.keyboard.press("Escape");
+		await page.keyboard.press("Control+Space");
+		await expect(page.locator(".suggest-widget.visible")).toContainText(
+			"push",
+			{ timeout: 1500 },
+		);
+	}).toPass({ timeout: 20_000, intervals: [500] });
+});
+
+test("Rust LSP formats the document on save", async ({ page }) => {
+	test.skip(!(await openRust(page)), "cargo not available");
+	await replaceEditor(page, "fn main(){let answer=42;}");
+	await expect(async () => {
+		await page.keyboard.press("ControlOrMeta+S");
+		await expect(page.locator(".view-lines")).toContainText("let answer = 42;", {
+			timeout: 1500,
+		});
+	}).toPass({ timeout: 20_000, intervals: [500] });
+});
+
 test("rust sessions run with inline values and tests", async ({ page }) => {
 	test.skip(!(await openRust(page)), "cargo not available");
 	await expect(page.locator(".state-succeeded")).toBeVisible({

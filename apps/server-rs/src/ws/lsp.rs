@@ -594,6 +594,11 @@ impl LspProxy {
         // would break it the same way it breaks a compiler.
         crate::exec::supervisor::scrub_child_env(&mut builder);
         builder.envs(packs::toolchain_env(self.language, &self.session.root));
+        // rust-analyzer runs cargo metadata for the sysroot on every reload.
+        // Never wait for registry retries inside a networkless session.
+        if self.language == Language::Rust {
+            builder.env("CARGO_NET_OFFLINE", "true");
+        }
         if self.language == Language::Go {
             if let Some(limit) =
                 gopls_memory_limit(std::env::var("ATOMIS_GOPLS_MEMLIMIT").ok().as_deref())
