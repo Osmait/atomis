@@ -51,6 +51,17 @@ pnpm run doctor
 
 `pnpm` 11 reserves `pnpm doctor` for pnpm's own environment doctor, so use the explicit package-script spelling `pnpm run doctor` for the Atomis doctor.
 
+### Offline Rust editor support
+
+Docker and the E2E workflow prepare the Rust standard library during setup. For a local rustup installation, run these commands once per toolchain version while online.
+
+```bash
+rustup component add rust-analyzer rust-src rustfmt
+sh scripts/prepare-rust-lsp.sh
+```
+
+The script needs write access to the active toolchain. It stores the locked dependencies and a Cargo configuration under `lib/rustlib/src/rust/library`. Only the standard library uses that directory. Each workspace keeps its own Cargo registry for project dependencies.
+
 ## Development
 
 ```bash

@@ -109,6 +109,10 @@ jobs:
           go-version: "1.22.x"
           cache: false
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          components: rust-analyzer, rust-src, rustfmt
+      - name: Prepare offline Rust editor support
+        run: sh scripts/prepare-rust-lsp.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: atomis

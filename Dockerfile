@@ -80,7 +80,9 @@ RUN curl -fsSL "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/
 # beside it. 5.x, because TypeScript 7 ships no tsserver.js.
 # rust-src too: without the standard library's sources rust-analyzer knows
 # nothing about std — no hover, no completion on anything from it.
-RUN rustup component add rust-analyzer rust-src \
+COPY scripts/prepare-rust-lsp.sh /tmp/prepare-rust-lsp.sh
+RUN rustup component add rust-analyzer rust-src rustfmt \
+    && sh /tmp/prepare-rust-lsp.sh \
     && npm install -g typescript-language-server@6.0.0 typescript@5.9.3 pyright@1.1.413
 
 # gopls for Go's editor features, matched to the Go above (0.24 needs 1.27).
