@@ -27,6 +27,7 @@ dependencies = [
  "hyper-util",
  "landlock",
  "libc",
+ "proc-macro2",
  "rand 0.10.4",
  "regex",
  "serde",
