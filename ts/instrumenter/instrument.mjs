@@ -83,7 +83,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 	const manual = new Set(manualIds);
 	const probes = [];
 	const insertions = [];
-	const loops = [];
+	let loops = [];
 
 	const position = (pos) => {
 		const at = sourceFile.getLineAndCharacterOfPosition(pos);
@@ -199,7 +199,32 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 		return "";
 	};
 
+	// A nested function, arrow, method or class has its own scope: a marker
+	// in there naming the loop variable would read that scope's binding (a
+	// temporal dead zone when it is declared later) instead of the loop's.
+	// Loop context stops at the boundary, as the Python and Rust
+	// instrumenters do.
+	const LOOP_BOUNDARIES = new Set([
+		ts.SyntaxKind.FunctionDeclaration,
+		ts.SyntaxKind.FunctionExpression,
+		ts.SyntaxKind.ArrowFunction,
+		ts.SyntaxKind.MethodDeclaration,
+		ts.SyntaxKind.Constructor,
+		ts.SyntaxKind.GetAccessor,
+		ts.SyntaxKind.SetAccessor,
+		ts.SyntaxKind.ClassDeclaration,
+		ts.SyntaxKind.ClassExpression,
+		ts.SyntaxKind.ClassStaticBlockDeclaration,
+	]);
+
 	const visit = (node) => {
+		if (LOOP_BOUNDARIES.has(node.kind)) {
+			const saved = loops;
+			loops = [];
+			ts.forEachChild(node, visit);
+			loops = saved;
+			return;
+		}
 		if (
 			ts.isForStatement(node) ||
 			ts.isForOfStatement(node) ||
