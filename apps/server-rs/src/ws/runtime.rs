@@ -186,6 +186,7 @@ async fn serve_runtime(
             count: count as u32,
         });
         if let Ok(snapshot) = session.refresh_files().await {
+            session.catalog_revision.store(revision, Ordering::Relaxed);
             let _ = outbox_tx.send(ServerEvent::ProjectChanged { files: snapshot.files, revision });
         }
     }
@@ -760,8 +761,13 @@ async fn handle_message(
             }
         }
     }
-    let synced = match (&lock, session.workspace_id.is_some()) {
-        (Some(_), true) => session.sync_files().await,
+    // The previous edit already updated this snapshot. A peer advances
+    // the revision under this same lock, even if its broadcast is pending.
+    // Explicit runs and structural changes still pick up external files.
+    let synced = match (&lock, session.workspace_id.as_deref()) {
+        (Some(_), Some(workspace)) if matches!(message, RuntimeClientMessage::DocumentUpdate { .. })
+            && session.catalog_revision.load(Ordering::Relaxed) == collab.revision(workspace).await => Ok(()),
+        (Some(_), Some(_)) => session.sync_files().await,
         _ => Ok(()),
     };
     let handled = match synced {
@@ -798,6 +804,7 @@ async fn handle_message(
                     return Ok(());
                 }
             };
+            session.catalog_revision.store(revision, Ordering::Relaxed);
             let _ = outbox.send(ServerEvent::DocumentChanged { path: String::new(), source: String::new(), revision });
         }
         let _ = outbox.send(ServerEvent::DocumentSaved { document_version: version });
@@ -823,6 +830,7 @@ async fn forward_workspace_changes(
         match peer_session.refresh_files().await {
             Ok(snapshot) => {
                 let revision = shared_state.collab.revision(&workspace).await;
+                peer_session.catalog_revision.store(revision, Ordering::Relaxed);
                 outbox_tx.send(ServerEvent::ProjectChanged { files: snapshot.files, revision }).is_ok()
             }
             Err(_) => !outbox_tx.is_closed(),
@@ -1621,6 +1629,21 @@ mod message_tests {
             source: source.into(),
             base_revision: base,
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_keystrokes_reuse_the_catalog_until_a_peer_advances_it() {
+        let mut h = harness().await;
+        h.send(edit(2, "a", Some(0))).await.unwrap();
+        // A file invisible to this session until the next disk scan.
+        tokio::fs::write(h.root.join("src/lib.zig"), "peer").await.unwrap();
+        h.send(edit(3, "ab", Some(1))).await.unwrap();
+        assert_eq!(h.session.current().await.files.len(), 1);
+        h.collab.record_files(WORKSPACE, "other", Some(2)).await.unwrap();
+        h.send(edit(4, "abc", Some(3))).await.unwrap();
+        assert!(h.session.current().await.files.iter().any(|f| f.path == "lib.zig" && f.source == "peer"));
+        assert_eq!(h.on_disk().await, "abc");
+        tokio::fs::remove_dir_all(h.root).await.unwrap();
     }
 
     #[tokio::test]

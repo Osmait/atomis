@@ -87,6 +87,7 @@ export class LspClient {
 	private readonly openedModels = new Map<string, Monaco.editor.ITextModel>();
 	private readonly pendingOpens = new Map<string, Monaco.editor.ITextModel>();
 	private initialized = false;
+	private generation = 0;
 	private closed = false;
 	private lastVersion = 0;
 	/** Last didChange version on the wire; LSP versions must only grow. */
@@ -137,9 +138,10 @@ export class LspClient {
 	}
 
 	public connect(url: string, documentVersion: number): void {
+		this.open(this.model, documentVersion);
 		this.socket = new WebSocket(url);
 		this.socket.addEventListener("open", () => {
-			void this.initialize(documentVersion);
+			void this.initialize();
 		});
 		this.socket.addEventListener("message", (event) =>
 			this.receive(String(event.data)),
@@ -161,7 +163,8 @@ export class LspClient {
 		);
 	}
 
-	private async initialize(documentVersion: number): Promise<void> {
+	private async initialize(): Promise<void> {
+		const generation = ++this.generation;
 		let result: { capabilities: Record<string, JsonValue> } | null = null;
 		try {
 			result = await this.request<{
@@ -205,6 +208,7 @@ export class LspClient {
 			},
 		});
 		} catch (error) {
+			if (generation !== this.generation || this.closed) return;
 			this.onStatus(
 				`Language server initialize failed: ${error instanceof Error ? error.message : String(error)}`,
 			);
@@ -215,12 +219,11 @@ export class LspClient {
 			this.socket?.close();
 			return;
 		}
-		if (!result) return;
+		if (!result || generation !== this.generation || this.closed) return;
 		this.capabilities = result.capabilities;
 		this.onCapabilities(result.capabilities);
 		this.notify("initialized", {});
 		this.initialized = true;
-		this.open(this.model, documentVersion);
 		// Models opened while the socket was still connecting queued up: their
 		// didOpen would have been dropped pre-initialize. Send them now.
 		const queued = [...this.pendingOpens.values()];
@@ -650,7 +653,18 @@ export class LspClient {
 				),
 			);
 		} else if (message.method === "atomis/lspRestarted") {
-			this.onStatus("Language server restarted; reconnect the page to reinitialize");
+			if (this.closed) return;
+			// The socket survives the process. Requests and providers belong
+			// to the old server, but the open models belong to the editor.
+			this.initialized = false;
+			this.failPending();
+			this.disposeProviders();
+			this.clearDiagnostics();
+			for (const [uri, model] of this.openedModels)
+				this.pendingOpens.set(uri, model);
+			this.openedModels.clear();
+			this.onStatus(`${this.serverName} restarting`);
+			void this.initialize();
 		}
 		if (message.id !== undefined && message.method)
 			this.answerServerRequest(message);

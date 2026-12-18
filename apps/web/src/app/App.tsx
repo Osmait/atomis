@@ -299,8 +299,8 @@ export function App(): React.JSX.Element {
 		peers,
 		revisionRef,
 		conflict,
-		setConflict,
-		remoteEdit,
+		applyRemoteEditRef,
+		editBase,
 		output,
 		setOutput,
 		setDiagnostics,
@@ -525,24 +525,11 @@ export function App(): React.JSX.Element {
 	} = project;
 	useEffect(() => reconcileCatalog(files), [files, reconcileCatalog]);
 
-	/**
-	 * A file another session sharing this workspace changed.
-	 *
-	 * Applied unless the caret is in that very file: taking text out from
-	 * under someone's hands is worse than telling them. In that case the
-	 * status bar says so, and their next write is refused by the server
-	 * anyway — which is what the revision is for.
-	 */
-	useEffect(() => {
-		if (!remoteEdit) return;
-		const { path, source } = remoteEdit;
-		if (
-			activePathRef.current === path &&
-			editorRef.current?.hasTextFocus() === true
-		) {
-			setConflict(path);
-			return;
-		}
+	// Leave the focused buffer alone. The runtime keeps its previous base
+	// until the editor actually takes the peer's text.
+	applyRemoteEditRef.current = (path, source) => {
+		if (activePathRef.current === path && editorRef.current?.hasTextFocus())
+			return false;
 		setProjectFiles((previous) =>
 			previous.map((file) => (file.path === path ? { ...file, source } : file)),
 		);
@@ -563,7 +550,8 @@ export function App(): React.JSX.Element {
 					source,
 				);
 		}
-	}, [activePathRef, remoteEdit, setConflict, setProjectFiles]);
+		return true;
+	};
 
 
 	const updateLayout = useCallback((patch: Partial<LayoutState>): void => {
@@ -970,6 +958,7 @@ export function App(): React.JSX.Element {
 				)?.change(model, version, source);
 			if (language && settingsRef.current.autoRun)
 				lastRunLanguageRef.current = language;
+			const baseRevision = editBase(path);
 			sendRuntime({
 				type: "document.update",
 				sessionId: session.sessionId,
@@ -978,15 +967,13 @@ export function App(): React.JSX.Element {
 				source,
 				// What this edit was built on, so a shared workspace can
 				// refuse it rather than let it replace someone else's work.
-				...(revisionRef.current === undefined
-					? {}
-					: { baseRevision: revisionRef.current }),
+				...(baseRevision === undefined ? {} : { baseRevision }),
 			});
 		},
 		[
 			activePathRef,
 			ensureLspClient,
-			revisionRef,
+			editBase,
 			sendRuntime,
 			session,
 			setProjectFiles,

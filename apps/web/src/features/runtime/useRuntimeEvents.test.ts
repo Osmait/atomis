@@ -11,12 +11,14 @@ test("a queued older peer edit cannot roll back a newer catalog revision", () =>
     monacoRef:{current:undefined},entryRef:{current:"main.py"},pinnedLogLocationRef:{current:undefined},
     logSourceDecorationsRef:{current:undefined},setStatus:vi.fn()};
   const {result}=renderHook(()=>useRuntimeEvents(options));
+  const apply=vi.fn(() => true);
+  result.current.applyRemoteEditRef.current=apply;
   const files=[{path:"main.py",uri:"file:///main.py",source:"newest"}];
   act(()=>result.current.handleRuntimeEvent({type:"project.changed",revision:5,files}));
   act(()=>result.current.handleRuntimeEvent({type:"document.changed",revision:4,path:"main.py",source:"older"}));
   act(()=>result.current.handleRuntimeEvent({type:"project.changed",revision:3,files:[]}));
   expect(result.current.revisionRef.current).toBe(5);
-  expect(result.current.remoteEdit).toBeUndefined();
+  expect(apply).not.toHaveBeenCalled();
   expect(setProjectFiles).toHaveBeenCalledTimes(1);
   expect(setProjectFiles).toHaveBeenCalledWith(files);
 });
@@ -120,4 +122,67 @@ test("the inline-values truncation notice comes after the output that preceded i
   // No frame has run: the notice took the queued line with it.
   expect(result.current.output.map((entry)=>entry.chunk)).toEqual(["before the cap\n"]);
   expect(result.current.diagnostics.probes).toEqual([notice]);
+});
+
+test("peer edits in one render are each applied in order", () => {
+  const {result} = mountRuntime();
+  const apply = vi.fn(() => true);
+  result.current.applyRemoteEditRef.current = apply;
+  act(() => {
+    result.current.handleRuntimeEvent({type:"document.changed", revision:1, path:"a.py", source:"a"});
+    result.current.handleRuntimeEvent({type:"document.changed", revision:2, path:"b.py", source:"b"});
+  });
+  expect(apply.mock.calls).toEqual([["a.py","a"],["b.py","b"]]);
+  expect(result.current.editBase("a.py")).toBe(2);
+});
+
+test("a skipped file keeps its base through other writes, conflicts and acknowledgements", () => {
+  const {result} = mountRuntime();
+  const runtime = result.current;
+  runtime.applyRemoteEditRef.current = path => path !== "a.py";
+  act(() => {
+    runtime.handleRuntimeEvent({type:"document.changed", revision:4, path:"", source:""});
+    runtime.handleRuntimeEvent({type:"document.changed", revision:5, path:"a.py", source:"first"});
+    runtime.handleRuntimeEvent({type:"document.changed", revision:6, path:"a.py", source:"second"});
+    runtime.handleRuntimeEvent({type:"document.changed", revision:7, path:"b.py", source:"b"});
+    expect(runtime.editBase("a.py")).toBe(4);
+    runtime.handleRuntimeEvent({type:"document.conflict", revision:7, path:"a.py"});
+    runtime.handleRuntimeEvent({type:"document.changed", revision:8, path:"", source:""});
+  });
+  expect(result.current.conflict).toBe("a.py");
+  expect(runtime.editBase("a.py")).toBe(4);
+  expect(runtime.editBase("b.py")).toBe(8);
+  act(() => runtime.reset());
+  expect(runtime.editBase("a.py")).toBeUndefined();
+  expect(result.current.conflict).toBeUndefined();
+});
+
+test("taking a later remote edit releases the old base", () => {
+  const {result} = mountRuntime();
+  const runtime = result.current;
+  runtime.applyRemoteEditRef.current = () => false;
+  act(() => runtime.handleRuntimeEvent({type:"document.changed", revision:1, path:"main.py", source:"old"}));
+  expect(result.current.conflict).toBe("main.py");
+  runtime.applyRemoteEditRef.current = () => true;
+  act(() => runtime.handleRuntimeEvent({type:"document.changed", revision:2, path:"main.py", source:"new"}));
+  expect(result.current.conflict).toBeUndefined();
+  expect(runtime.editBase("main.py")).toBe(2);
+});
+
+test("a catalog resolves a conflict only when it replaces the local buffer", () => {
+  const local = {path:"main.py", uri:"file:///main.py", source:"local"};
+  const options = {versionRef:{current:1}, filesRef:{current:[local]}, setProjectFiles:vi.fn(),
+    monacoRef:{current:undefined}, entryRef:{current:"main.py"}, pinnedLogLocationRef:{current:undefined},
+    logSourceDecorationsRef:{current:undefined}, setStatus:vi.fn()};
+  const {result} = renderHook(() => useRuntimeEvents(options));
+  const runtime = result.current;
+  runtime.applyRemoteEditRef.current = () => false;
+  act(() => runtime.handleRuntimeEvent({type:"document.changed", revision:1, path:local.path, source:"peer"}));
+  expect(runtime.editBase(local.path)).toBe(0);
+  act(() => runtime.handleRuntimeEvent({type:"project.changed", revision:2, files:[local]}));
+  expect(runtime.editBase(local.path)).toBe(0);
+  expect(result.current.conflict).toBe(local.path);
+  act(() => runtime.handleRuntimeEvent({type:"project.changed", revision:3, files:[{...local, source:"peer"}]}));
+  expect(runtime.editBase(local.path)).toBe(3);
+  expect(result.current.conflict).toBeUndefined();
 });

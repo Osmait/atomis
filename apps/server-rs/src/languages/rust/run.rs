@@ -139,7 +139,7 @@ impl DirectBuild {
 }
 
 fn direct_args(root: &std::path::Path, manifest: &str, build: DirectBuild) -> Option<Vec<String>> {
-    if root.join("build.rs").exists() || declares_dependencies(manifest) {
+    if root.join("build.rs").exists() || root.join("src/lib.rs").exists() || declares_dependencies(manifest) {
         return None;
     }
     let (crate_name, source, target_dir, output) = build.layout();
@@ -266,17 +266,16 @@ fn start_test_build(
                 return build;
             }
         }
+        let mut args = vec![
+            "test".into(), "--bin".into(), "atomis-check".into(),
+            "--no-run".into(), "--message-format=json".into(), "--quiet".into(), "--offline".into(),
+        ];
+        if root.join("src/lib.rs").exists() {
+            args.push("--lib".into());
+        }
         supervisor::run(
             "cargo",
-            &[
-                "test".into(),
-                "--bin".into(),
-                "atomis-check".into(),
-                "--no-run".into(),
-                "--message-format=json".into(),
-                "--quiet".into(),
-                "--offline".into(),
-            ],
+            &args,
             RunOptions {
                 cwd: root.clone(),
                 limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 8 * 1024 * 1024, 512 * 1024),
@@ -293,86 +292,93 @@ fn start_test_build(
 
 // ── test discovery (RustTestDiscovery.ts) ──
 
-fn test_attr() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*#\[\s*(?:[A-Za-z_]\w*::)*test\b").expect("static"))
+struct RustTest {
+    case: TestCase,
+    /// libtest omits the crate root but includes file and inline modules.
+    qualified: String,
 }
 
-fn fn_line() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)").expect("static"))
-}
-
-fn other_attr() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\s*#\[").expect("static"))
-}
-
-pub fn discover_rust_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase> {
+fn discover_rust_tests(files: &[crate::protocol::ProjectFile]) -> Vec<RustTest> {
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
     let mut tests = Vec::new();
     for file in files {
-        if !file.path.ends_with(".rs") {
-            continue;
+        let Some(stem) = file.path.strip_suffix(".rs") else { continue };
+        if !file.source.contains("test") { continue; }
+        let prefix = match stem {
+            "main" | "lib" => String::new(),
+            _ => format!("{}::", stem.strip_suffix("/mod").unwrap_or(stem).replace('/', "::")),
+        };
+        // Token groups keep braces in comments, strings and function bodies
+        // from changing the enclosing module of the next test.
+        let Ok(stream) = file.source.parse::<TokenStream>() else { continue };
+        let mut modules = vec![(prefix, stream)];
+        while let Some((prefix, stream)) = modules.pop() {
+            let mut tokens = stream.into_iter();
+            let mut test = false;
+            while let Some(token) = tokens.next() {
+                match token {
+                    TokenTree::Punct(p) if p.as_char() == '#' => {
+                        if let Some(TokenTree::Group(attr)) = tokens.next() {
+                            test |= matches!(attr.stream().into_iter().take_while(|t| !matches!(t, TokenTree::Group(_))).last(),
+                                Some(TokenTree::Ident(id)) if id == "test");
+                        }
+                    }
+                    TokenTree::Ident(id) if id == "mod" => {
+                        test = false;
+                        if let (Some(TokenTree::Ident(name)), Some(TokenTree::Group(body))) = (tokens.next(), tokens.next()) {
+                            if body.delimiter() == Delimiter::Brace {
+                                modules.push((format!("{prefix}{name}::"), body.stream()));
+                            }
+                        }
+                    }
+                    TokenTree::Ident(id) if id == "fn" && std::mem::take(&mut test) => {
+                        let Some(TokenTree::Ident(name)) = tokens.next() else { continue };
+                        let start = id.span().start();
+                        tests.push(RustTest {
+                            qualified: format!("{prefix}{name}"),
+                            case: TestCase {
+                                test_id: format!("{}:{}", file.path, start.line),
+                                path: format!("src/{}", file.path),
+                                name: name.to_string(),
+                                line: start.line as u32,
+                                column: (start.column + 1) as u32,
+                            },
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
-        let lines: Vec<&str> = file.source.split('\n').collect();
-        let mut index = 0;
-        while index < lines.len() {
-            if !test_attr().is_match(lines[index]) {
-                index += 1;
-                continue;
-            }
-            let mut advanced = false;
-            for (lookahead, &line) in lines.iter().enumerate().skip(index + 1) {
-                if let Some(capture) = fn_line().captures(line) {
-                    let name = capture.get(1).map(|m| m.as_str()).unwrap_or_default();
-                    let indent = line.len() - line.trim_start().len();
-                    tests.push(TestCase {
-                        test_id: format!("{}:{}", file.path, lookahead + 1),
-                        path: format!("src/{}", file.path),
-                        name: name.to_string(),
-                        line: (lookahead + 1) as u32,
-                        column: (indent + 1) as u32,
-                    });
-                    index = lookahead;
-                    advanced = true;
-                    break;
-                }
-                if !other_attr().is_match(line) && !line.trim().is_empty() {
-                    break;
-                }
-            }
-            let _ = advanced;
-            index += 1;
+    }
+    // No token or span escapes discovery. Release the per-thread source map
+    // before a long-lived runtime worker parses the next snapshot.
+    proc_macro2::extra::invalidate_current_thread_spans();
+    tests.sort_by(|a, b| (&a.case.path, a.case.line, a.case.column).cmp(&(&b.case.path, b.case.line, b.case.column)));
+    // Preserve path:line IDs except when multiple declarations share a line.
+    for index in (1..tests.len()).rev() {
+        if tests[index].case.test_id == tests[index - 1].case.test_id {
+            let case = &mut tests[index].case;
+            case.test_id.push_str(&format!(":{}", case.column));
         }
     }
     tests
 }
 
-pub fn match_rust_test_name<'a>(catalog: &'a [TestCase], runner_name: &str) -> Option<&'a TestCase> {
-    let segments: Vec<&str> = runner_name.split("::").collect();
-    let title = segments.last().copied().unwrap_or(runner_name);
-    let modules = &segments[..segments.len().saturating_sub(1)];
-    let by_title: Vec<&TestCase> = catalog.iter().filter(|c| c.name == title).collect();
-    if by_title.len() <= 1 {
-        return by_title.first().copied();
+fn match_rust_test_name<'a>(
+    catalog: &'a [RustTest], runner_name: &str, library: bool, reported: &std::collections::HashSet<String>,
+) -> Option<&'a TestCase> {
+    let mut candidates = catalog.iter().filter(|test| {
+        !reported.contains(&test.case.test_id) && test.case.path != if library { "src/main.rs" } else { "src/lib.rs" }
+    });
+    if let Some(exact) = candidates.clone().find(|t| t.qualified == runner_name) {
+        return Some(&exact.case);
     }
-    let mut scored: Vec<(&TestCase, usize)> = by_title
-        .iter()
-        .map(|candidate| {
-            let stem: Vec<&str> = candidate
-                .path
-                .strip_prefix("src/")
-                .unwrap_or(&candidate.path)
-                .strip_suffix(".rs")
-                .unwrap_or(&candidate.path)
-                .split('/')
-                .collect();
-            let score = modules.iter().filter(|m| stem.contains(m)).count();
-            (*candidate, score)
-        })
-        .collect();
-    scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-    scored.first().map(|(candidate, _)| *candidate)
+    // A custom #[path] can give the file another module name. Only fall
+    // back to the short name when it identifies exactly one row.
+    let title = runner_name.rsplit("::").next()?;
+    let mut matches = candidates.by_ref().filter(|t| t.case.name == title);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(&first.case)
 }
 
 // ── cargo JSON diagnostics (CargoDiagnostics.ts) ──
@@ -621,6 +627,27 @@ fn find_test_executable(stdout: &str, target_name: &str) -> Option<String> {
 
 // ── runner ──
 
+/// Keep the editor, rust-analyzer and test builds on the original sources.
+/// Only the executable's Cargo build should link the instrumented library.
+async fn program_manifest(root: &std::path::Path, manifest: &str) -> std::io::Result<String> {
+    use crate::exec::beneath;
+    if !root.join("src/lib.rs").exists() {
+        return Ok("Cargo.toml".into());
+    }
+    let dir = root.join("generated/.atomis");
+    let mut program = manifest
+        .replace(r#"path = "generated/main.rs""#, r#"path = "../../generated/main.rs""#)
+        .replace(r#"path = "src/main.rs""#, r#"path = "../../src/main.rs""#);
+    program.push_str("\n[lib]\npath = \"../../generated/lib.rs\"\n");
+    beneath::write(root, &dir.join("Cargo.toml"), program, None).await?;
+    match beneath::read(root, &root.join("Cargo.lock")).await {
+        Ok(lock) => beneath::write(root, &dir.join("Cargo.lock"), lock, None).await?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok("generated/.atomis/Cargo.toml".into())
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -640,7 +667,7 @@ pub async fn run(
     restore_cargo_cache(session, settings, &cancel).await;
     let test_catalog = discover_rust_tests(&snapshot.files);
     let mut test_build = (!test_catalog.is_empty()).then(|| start_test_build(session, settings, &cancel));
-    emit(RunnerEvent::TestCatalog(test_catalog.clone()));
+    emit(RunnerEvent::TestCatalog(test_catalog.iter().map(|t| t.case.clone()).collect()));
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(Language::Rust);
     let plain_prints = defines_print_macro(&snapshot.files);
@@ -657,7 +684,7 @@ pub async fn run(
             command_prefix_args: Vec::new(),
             extra_args: &|path| {
                 let mut args = Vec::new();
-                if path == "main.rs" {
+                if matches!(path, "main.rs" | "lib.rs") {
                     args.push("--entry".to_string());
                 }
                 if plain_prints {
@@ -692,6 +719,19 @@ pub async fn run(
     let manifest = tokio::fs::read_to_string(session.root.join("Cargo.toml"))
         .await
         .unwrap_or_default();
+    let manifest_path = match program_manifest(&session.root, &manifest).await {
+        Ok(path) => path,
+        Err(error) => {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: format!("Could not prepare the Rust library build: {error}\n"),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+            metrics.reason = Some("library build setup failed".into());
+            return RunnerOutcome { result: metrics, terminal_state: TerminalState::CompileError };
+        }
+    };
     let direct = match direct_rustc_args(&session.root, &manifest) {
         Some(args) => {
             let _ = tokio::fs::create_dir_all(session.root.join("target/debug")).await;
@@ -726,6 +766,8 @@ pub async fn run(
             "cargo",
             &[
                 "build".into(),
+                "--manifest-path".into(),
+                manifest_path,
                 "--bin".into(),
                 "atomis-session".into(),
                 "--message-format=json".into(),
@@ -833,7 +875,7 @@ pub async fn run(
 async fn run_tests(
     session: &Session,
     settings: &SessionSettings,
-    catalog: &[TestCase],
+    catalog: &[RustTest],
     build: Option<TestBuild>,
     cancel: &CancellationToken,
     events: &Events,
@@ -873,16 +915,68 @@ async fn run_tests(
         });
         return;
     }
-    let Some(executable) = find_test_executable(&build.stdout, "atomis-check") else {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: "test binary not found in cargo output\n".to_string(),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-        return;
-    };
+    let mut reported = std::collections::HashSet::new();
+    let mut total = TestCounts::default();
+    for (target, library) in [("atomis-check", false), ("atomis_session", true)] {
+        let Some(executable) = find_test_executable(&build.stdout, target) else {
+            if !library || session.root.join("src/lib.rs").exists() {
+                let _ = events.send(RunnerEvent::Output {
+                    stream: Stream::Stderr,
+                    chunk: format!("test binary for {target} not found in cargo output\n"),
+                    category: OutputCategory::Error,
+                    source_location: None,
+                });
+            }
+            continue;
+        };
+        let Some(counts) = run_harness(session, settings, catalog, (&executable, library), cancel, events, &mut reported).await else {
+            return;
+        };
+        total.passed += counts.passed;
+        total.failed += counts.failed;
+        total.skipped += counts.skipped;
+        total.duration_ms += counts.duration_ms;
+        total.interrupted = total.interrupted.or(counts.interrupted);
+    }
+    // A module may belong to either crate. Wait for both harnesses before
+    // assigning failures to rows that a stopped process never reported.
+    if let Some(status) = total.interrupted {
+        for test in catalog.iter().map(|t| &t.case) {
+            if reported.contains(&test.test_id) { continue; }
+            total.failed += 1;
+            let _ = events.send(RunnerEvent::TestResult {
+                test_id: Some(test.test_id.clone()),
+                name: test.name.clone(),
+                status,
+                duration_ms: 0.0,
+                message: None,
+            });
+        }
+    }
+    let _ = events.send(RunnerEvent::TestSummary {
+        passed: total.passed, failed: total.failed, skipped: total.skipped,
+        leaked: 0, duration_ms: total.duration_ms,
+    });
+}
 
+#[derive(Default)]
+struct TestCounts {
+    passed: u32,
+    failed: u32,
+    skipped: u32,
+    duration_ms: f64,
+    interrupted: Option<TestStatus>,
+}
+
+async fn run_harness(
+    session: &Session,
+    settings: &SessionSettings,
+    catalog: &[RustTest],
+    (executable, library): (&str, bool),
+    cancel: &CancellationToken,
+    events: &Events,
+    reported: &mut std::collections::HashSet<String>,
+) -> Option<TestCounts> {
     let started = Instant::now();
     let arrivals: std::sync::Mutex<Vec<(String, String, f64)>> = std::sync::Mutex::new(Vec::new());
     let mut full_stdout = String::new();
@@ -896,7 +990,7 @@ async fn run_tests(
         // must not mint phantom results.
         let mut in_failure_details = false;
         supervisor::run(
-            &executable,
+            executable,
             &["--test-threads=1".into()],
             RunOptions {
                 cwd: session.root.join("src"),
@@ -941,14 +1035,13 @@ async fn run_tests(
         .await
     };
     if execution.cancelled || cancel.is_cancelled() {
-        return;
+        return None;
     }
     let messages = extract_failure_messages(&full_stdout);
-    let mut reported = std::collections::HashSet::new();
     let mut previous = 0.0f64;
     let mut counts = (0u32, 0u32, 0u32); // passed, failed, skipped
     for (name, status, at) in arrivals.lock().expect("arrivals").iter() {
-        let matched = match_rust_test_name(catalog, name);
+        let matched = match_rust_test_name(catalog, name, library, reported);
         if let Some(matched) = matched {
             reported.insert(matched.test_id.clone());
         }
@@ -980,36 +1073,21 @@ async fn run_tests(
         });
         previous = *at;
     }
-    if execution.timed_out || execution.exit_code.is_none() {
-        for test in catalog {
-            if reported.contains(&test.test_id) {
-                continue;
-            }
-            counts.1 += 1;
-            let _ = events.send(RunnerEvent::TestResult {
-                test_id: Some(test.test_id.clone()),
-                name: test.name.clone(),
-                status: if execution.timed_out {
-                    TestStatus::TimedOut
-                } else {
-                    TestStatus::Failed
-                },
-                duration_ms: 0.0,
-                message: None,
-            });
-        }
-    }
     let summary = parse_libtest_summary(&full_stdout);
-    let _ = events.send(RunnerEvent::TestSummary {
+    Some(TestCounts {
         passed: summary.map(|s| s.0).unwrap_or(counts.0),
         failed: match summary {
             Some(s) if !execution.timed_out => s.1,
             _ => counts.1,
         },
         skipped: summary.map(|s| s.2).unwrap_or(counts.2),
-        leaked: 0,
         duration_ms: execution.duration_ms,
-    });
+        interrupted: if execution.timed_out {
+            Some(TestStatus::TimedOut)
+        } else {
+            execution.exit_code.is_none().then_some(TestStatus::Failed)
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1052,6 +1130,25 @@ mod tests {
         }
         let newer = direct_rustc_args(root, &TEMPLATE.replace("2021", "2024")).expect("direct");
         assert!(newer.contains(&"--edition=2024".to_string()));
+    }
+
+    #[test]
+    fn duplicate_names_follow_module_paths_even_on_the_same_line() {
+        let file = crate::protocol::ProjectFile {
+            path: "nested/mod.rs".into(),
+            uri: "file:///nested/mod.rs".into(),
+            source: r#"// mod bogus { #[test] fn ignored() {}
+mod z { #[test] fn same() {} } mod a { #[test] fn same() {} }"#.into(),
+        };
+        let catalog = discover_rust_tests(&[file]);
+        assert_eq!(catalog.len(), 2);
+        let mut reported = std::collections::HashSet::new();
+        let a = match_rust_test_name(&catalog, "nested::a::same", false, &reported).unwrap();
+        assert_eq!(a.test_id, catalog[1].case.test_id);
+        reported.insert(a.test_id.clone());
+        let z = match_rust_test_name(&catalog, "nested::z::same", false, &reported).unwrap();
+        assert_eq!(z.test_id, "nested/mod.rs:2");
+        assert_ne!(z.test_id, a.test_id);
     }
 
     #[test]
