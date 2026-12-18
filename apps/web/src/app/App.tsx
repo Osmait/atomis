@@ -57,7 +57,8 @@ import {
 	VALUE_FMTS,
 	type ValueFmt,
 } from "../shared/lib/lowlevel.js";
-import { LspClient } from "../features/editor/lsp/LspClient.js";
+import { LspClient, type LspWorkspaceHooks } from "../features/editor/lsp/LspClient.js";
+import { installEditorOpener } from "../features/editor/editorOpener.js";
 import { useActiveFileInLsp } from "../features/editor/lsp/useActiveFileInLsp.js";
 import { lspSeverityName, type JsonValue } from "../features/editor/lsp/protocol.js";
 import {
@@ -121,6 +122,7 @@ import {
 	type Settings,
 } from "../shared/stores/settings.js";
 import type { LogSourceLocation, ProjectFile } from "../shared/types.js";
+import { findProjectFile } from "../shared/lib/uris.js";
 
 /** The previous list while this one holds the same items, in order. */
 function useStableList(list: readonly string[]): readonly string[] {
@@ -216,6 +218,9 @@ export function App(): React.JSX.Element {
 	);
 
 	const lspClientsRef = useRef<Partial<Record<Language, LspClient>>>({});
+	/** What a language client asks of the editor (see LspWorkspaceHooks);
+	 * set once the functions it needs exist, read at call time. */
+	const lspWorkspaceRef = useRef<LspWorkspaceHooks>({});
 	/**
 	 * Languages whose server was stopped for being idle. An edit in one of
 	 * them starts a new client; any other closed client stays closed until a
@@ -378,13 +383,19 @@ export function App(): React.JSX.Element {
 						[language]: capabilitiesResult,
 					})),
 				(uri, items) => {
-					const path = filesRef.current.find(
-						(file) => file.uri === uri,
+					// Compared canonically: a server may publish the URI in
+					// Monaco's encoding (`%28`), never the server's (`(`).
+					const path = findProjectFile(filesRef.current, uri, (raw) =>
+						monaco.Uri.parse(raw).toString(),
 					)?.path;
+					// A URI that is no project file has nowhere to show. Kept
+					// without a path, it landed on the entry file, at the
+					// wrong lines, and nothing ever cleared it.
+					if (path === undefined) return;
 					setDiagnostics((previous) => ({
 						...previous,
-						[`${serverName}:${path ?? uri}`]: items.map((item) => ({
-							...(path ? { path: `src/${path}` } : {}),
+						[`${serverName}:${path}`]: items.map((item) => ({
+							path: `src/${path}`,
 							message: item.message,
 							severity: lspSeverityName(item.severity),
 							line: item.range.start.line + 1,
@@ -400,6 +411,10 @@ export function App(): React.JSX.Element {
 				monacoIdsServedBy(language),
 				serverName,
 				(lspDiagnosedRef.current[language] ??= new Set()),
+				{
+					ensureModel: (uri) => lspWorkspaceRef.current.ensureModel?.(uri),
+					modelEdited: (edited) => lspWorkspaceRef.current.modelEdited?.(edited),
+				},
 			);
 			lspClientsRef.current[language] = client;
 			// A client whose socket has closed answers nothing, but it used
@@ -788,9 +803,26 @@ export function App(): React.JSX.Element {
 		sendSettingsRef,
 		runRef,
 	});
+	/** Go to definition into another project file: its tab, at the spot. */
+	const openResourceRef = useRef<(uri: string, line: number, column: number) => boolean>(
+		() => false,
+	);
+	openResourceRef.current = (uri, line, column) => {
+		const monaco = monacoRef.current;
+		if (!monaco) return false;
+		const file = findProjectFile(filesRef.current, uri, (raw) =>
+			monaco.Uri.parse(raw).toString(),
+		);
+		if (!file) return false;
+		jumpToLine(file.path, line, column);
+		return true;
+	};
 	const handleMount = useCallback<typeof handleEditorMount>(
 		(editor, monaco) => {
 			handleEditorMount(editor, monaco);
+			installEditorOpener(monaco, (uri, line, column) =>
+				openResourceRef.current(uri, line, column),
+			);
 			// Whatever the mount kept: it keeps nothing without a session.
 			setMountedEditor(editorRef.current);
 		},
@@ -837,10 +869,12 @@ export function App(): React.JSX.Element {
 	useEffect(() => {
 		const monaco = monacoRef.current;
 		if (!monaco || !session) return;
-		const root = session.documentUri.slice(
-			0,
-			session.documentUri.lastIndexOf("/") + 1,
-		);
+		// Canonical, like every model URI: a root with `(` or `+` in it (a
+		// data dir under "My Code (2)") is spelled `%28` by Monaco, and a raw
+		// comparison disposed the new session's own models too.
+		const root = monaco.Uri.parse(
+			session.documentUri.slice(0, session.documentUri.lastIndexOf("/") + 1),
+		).toString();
 		for (const model of monaco.editor.getModels())
 			if (!model.uri.toString().startsWith(root)) model.dispose();
 	}, [session]);
@@ -931,10 +965,14 @@ export function App(): React.JSX.Element {
 	const activeFile = files.find((file) => file.path === activePath) ?? files[0];
 	useActiveFileInLsp(activeFile, monacoRef, openInLsp, session?.sessionId);
 
-	const onChange = useCallback(
-		(source: string | undefined): void => {
-			if (!session || source === undefined) return;
-			const path = activePathRef.current;
+	/** Saves one file's new text, typed or applied by a language server. */
+	const commitSource = useCallback(
+		(
+			path: string,
+			source: string,
+			model: MonacoApi.editor.ITextModel | null | undefined,
+		): void => {
+			if (!session) return;
 			const current = filesRef.current.find((file) => file.path === path);
 			if (!current || source === current.source) return;
 			const nextFiles = filesRef.current.map((file) =>
@@ -946,7 +984,6 @@ export function App(): React.JSX.Element {
 			if (path === entryRef.current) saveEntrySource(source);
 			const version = ++versionRef.current;
 			setStale(true);
-			const model = editorRef.current?.getModel();
 			const language = languageForPath(path);
 			const lspLanguage = lspLanguageForPath(path, session.language);
 			if (model && lspLanguage)
@@ -971,7 +1008,6 @@ export function App(): React.JSX.Element {
 			});
 		},
 		[
-			activePathRef,
 			ensureLspClient,
 			editBase,
 			sendRuntime,
@@ -980,6 +1016,52 @@ export function App(): React.JSX.Element {
 			setStale,
 		],
 	);
+
+	const onChange = useCallback(
+		(source: string | undefined): void => {
+			if (source === undefined) return;
+			commitSource(activePathRef.current, source, editorRef.current?.getModel());
+		},
+		[activePathRef, commitSource],
+	);
+
+	lspWorkspaceRef.current = {
+		ensureModel: (uri) => {
+			const monaco = monacoRef.current;
+			if (!monaco) return undefined;
+			const file = findProjectFile(filesRef.current, uri, (raw) =>
+				monaco.Uri.parse(raw).toString(),
+			);
+			if (!file) return undefined;
+			const resource = monaco.Uri.parse(file.uri);
+			const existing = monaco.editor.getModel(resource);
+			// A model off screen is only updated when its tab shows again: a
+			// peer's edit since would leave a server's edit landing on old
+			// text. The editor's own model is the user's, never replaced.
+			if (existing) {
+				if (existing !== editorRef.current?.getModel() && existing.getValue() !== file.source)
+					existing.setValue(file.source);
+				return existing;
+			}
+			// The editor reuses a model already there for its path, so the
+			// tab opened later shows this one.
+			return monaco.editor.createModel(
+				file.source,
+				monacoLanguageFor(file.path, session?.language),
+				resource,
+			);
+		},
+		modelEdited: (model) => {
+			// The editor's own model reports through onChange already.
+			if (model === editorRef.current?.getModel()) return;
+			const monaco = monacoRef.current;
+			if (!monaco) return;
+			const file = findProjectFile(filesRef.current, model.uri.toString(), (raw) =>
+				monaco.Uri.parse(raw).toString(),
+			);
+			if (file) commitSource(file.path, model.getValue(), model);
+		},
+	};
 
 	const loadDemoWorkspace = useCallback(async (): Promise<void> => {
 		const confirmed = await confirmAction({
