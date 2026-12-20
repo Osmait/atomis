@@ -1,5 +1,11 @@
 import { writeFile } from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
+import { resetPreferences } from "./reset.js";
+
+// The server's language and template win over what openCpp() writes locally.
+test.beforeEach(async ({ request, baseURL }) => {
+	await resetPreferences(request, baseURL);
+});
 
 /*
  * Editor features of a real language server, end to end: clangd, which
