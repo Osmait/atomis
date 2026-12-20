@@ -44,6 +44,17 @@ Server events include authoritative `project.files` catalogs, `run.state`, `prob
 After `atomis/lspRestarted`, the client repeats `initialize` and `initialized`
 on the existing socket. It reopens each live model with its latest text.
 
+The client answers Monaco's cancellations with `$/cancelRequest` and resolves
+the cancelled request to `null`. Completions keep `additionalTextEdits`,
+honour `isIncomplete` and use `completionItem/resolve` when the server offers
+it. Code actions carry the diagnostics exactly as the server published them.
+A server command runs through `workspace/executeCommand`, and the client
+applies `workspace/applyEdit` itself. An edit that names a file without a
+Monaco model opens that project file first, and an edit outside the project
+is refused whole. URIs are compared in Monaco's canonical encoding, because
+servers re-encode paths: clangd writes `(` as `%28`. Diagnostics for a URI
+that matches no project file are dropped.
+
 ## Test events
 
 `test.catalog` lists every `test "…"` and `test decl {` block discovered by regex over the visible sources, with a stable `testId` (`path:line`) and 1-based positions. During the `testing` run state each executed test produces `test.result` with `status` (`passed`, `failed`, `skipped`, `leaked`, `timed_out`), its duration in milliseconds and, for failures, a bounded `message` taken from the runner error name and correlated stderr. `test.summary` closes the phase with aggregate counts and the total duration. Results reference catalog entries by `testId` when the runner-qualified name (`src.file.test.title`) can be mapped back; unmatched results keep only the raw name.

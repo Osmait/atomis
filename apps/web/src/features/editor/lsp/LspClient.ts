@@ -2,17 +2,23 @@ import type * as Monaco from "monaco-editor";
 import {
 	answerServerRequest,
 	asShape,
+	clientCommand,
 	completionInsertText,
 	fromMonacoBounds,
 	normalizeHoverContents,
+	toLocations,
 	toMonacoPosition,
 	toMonacoRange,
+	workspaceEditsByUri,
 	type JsonValue,
+	type LspCommand,
 	type LspDiagnostic,
 	type LspLocation,
+	type LspLocationLink,
 	type LspPosition,
 	type LspRange,
 	type LspTextEdit,
+	type LspWorkspaceEdit,
 	type RpcMessage,
 } from "./protocol.js";
 
@@ -71,6 +77,52 @@ const REQUEST_TIMEOUT_MS = 15_000;
  */
 export const LSP_IDLE_CLOSE_CODE = 4000;
 
+/**
+ * What the client needs from the editor that owns it to act on other
+ * project files: a definition, a peek or a server edit can name a file
+ * that was never open in a tab.
+ */
+export interface LspWorkspaceHooks {
+	/** The model of a project file, created when it has none yet and
+	 * brought up to the file's current text when it is not on screen;
+	 * undefined for a URI that is no project file. */
+	ensureModel?: (uri: string) => Monaco.editor.ITextModel | undefined;
+	/** A model this client edited outside the user's typing (a server
+	 * edit): saved the way a keystroke is. */
+	modelEdited?: (model: Monaco.editor.ITextModel) => void;
+}
+
+/** Monaco commands are global; each client registers its own ids. */
+let commandSerial = 0;
+
+/** A completion item as the server sent it, before mapping. */
+interface LspCompletionItem {
+	label: string;
+	detail?: string;
+	documentation?: string | { value?: string };
+	kind?: number;
+	insertText?: string;
+	insertTextFormat?: number;
+	textEdit?: LspTextEdit;
+	additionalTextEdits?: LspTextEdit[];
+	command?: LspCommand;
+	sortText?: string;
+	filterText?: string;
+	data?: JsonValue;
+}
+
+/** A code action as the server sent it: a bare command is one too. */
+interface LspCodeAction {
+	title: string;
+	kind?: string;
+	isPreferred?: boolean;
+	diagnostics?: LspDiagnostic[];
+	edit?: LspWorkspaceEdit;
+	command?: LspCommand | string;
+	arguments?: JsonValue[];
+	data?: JsonValue;
+}
+
 export class LspClient {
 	private socket: WebSocket | undefined;
 	private nextId = 1;
@@ -93,6 +145,17 @@ export class LspClient {
 	/** Last didChange version on the wire; LSP versions must only grow. */
 	private sentVersion = 0;
 	private capabilities: Record<string, JsonValue> = {};
+	/** The diagnostics as published, per URI: a quick fix request has to
+	 * carry them back whole (code, source, data), not as Monaco markers. */
+	private readonly published = new Map<string, LspDiagnostic[]>();
+	/** What each mapped completion item and code action came from, for
+	 * resolving it later. */
+	private readonly rawItems = new WeakMap<object, JsonValue>();
+	/** The document each code action was asked for: what its resolved edit
+	 * is local to, whatever file that edit names first. */
+	private readonly actionModels = new WeakMap<object, Monaco.editor.ITextModel>();
+	private readonly executeCommandId: string;
+	private readonly applyEditCommandId: string;
 
 	/**
 	 * The Monaco languages this server answers for, providers included: the
@@ -132,9 +195,13 @@ export class LspClient {
 		 * whichever client next clears them has to know where they are.
 		 */
 		private readonly diagnosed: Set<string> = new Set(),
+		private readonly workspace: LspWorkspaceHooks = {},
 	) {
 		this.languageIds =
 			typeof languageIds === "string" ? [languageIds] : [...languageIds];
+		const serial = ++commandSerial;
+		this.executeCommandId = `atomis.lsp.${serial}.executeCommand`;
+		this.applyEditCommandId = `atomis.lsp.${serial}.applyEdit`;
 	}
 
 	public connect(url: string, documentVersion: number): void {
@@ -179,6 +246,8 @@ export class LspClient {
 					configuration: true,
 					workspaceFolders: true,
 					applyEdit: true,
+					workspaceEdit: { documentChanges: true },
+					executeCommand: { dynamicRegistration: false },
 				},
 				textDocument: {
 					synchronization: { didSave: true, dynamicRegistration: false },
@@ -186,6 +255,9 @@ export class LspClient {
 						completionItem: {
 							snippetSupport: true,
 							documentationFormat: ["markdown", "plaintext"],
+							resolveSupport: {
+								properties: ["additionalTextEdits", "documentation", "detail"],
+							},
 						},
 					},
 					hover: { contentFormat: ["markdown", "plaintext"] },
@@ -193,8 +265,11 @@ export class LspClient {
 					formatting: {},
 					codeAction: {
 						codeActionLiteralSupport: {
-							codeActionKind: { valueSet: ["", "quickfix", "refactor"] },
+							codeActionKind: { valueSet: ["", "quickfix", "refactor", "source"] },
 						},
+						isPreferredSupport: true,
+						dataSupport: true,
+						resolveSupport: { properties: ["edit"] },
 					},
 					semanticTokens: {
 						requests: { full: true },
@@ -286,29 +361,27 @@ export class LspClient {
 
 	private registerProviders(): void {
 		const capabilities = this.capabilities;
-		if (capabilities.completionProvider)
+		const completionProvider = asShape<
+			{ triggerCharacters?: string[]; resolveProvider?: boolean } | undefined
+		>(capabilities.completionProvider);
+		if (completionProvider)
 			this.disposables.push(
 				this.monaco.languages.registerCompletionItemProvider(this.languageIds, {
-					...((
-						capabilities.completionProvider as { triggerCharacters?: string[] }
-					).triggerCharacters
-						? {
-								triggerCharacters: (
-									capabilities.completionProvider as {
-										triggerCharacters: string[];
-									}
-								).triggerCharacters,
-							}
+					...(completionProvider.triggerCharacters
+						? { triggerCharacters: completionProvider.triggerCharacters }
 						: {}),
-					provideCompletionItems: async (model, at) => {
-						let response: { items?: JsonValue[] } | JsonValue[] | null;
+					provideCompletionItems: async (model, at, _context, token) => {
+						let response:
+							| { items?: JsonValue[]; isIncomplete?: boolean }
+							| JsonValue[]
+							| null;
 						try {
 							response = await this.request<
-								{ items?: JsonValue[] } | JsonValue[] | null
-							>("textDocument/completion", this.documentPosition(model, at));
+								{ items?: JsonValue[]; isIncomplete?: boolean } | JsonValue[] | null
+							>("textDocument/completion", this.documentPosition(model, at), token);
 						} catch (error) {
 							this.onStatus(
-								`ZLS completion failed: ${error instanceof Error ? error.message : String(error)}`,
+								`${this.serverName} completion failed: ${error instanceof Error ? error.message : String(error)}`,
 							);
 							return { suggestions: [] };
 						}
@@ -317,54 +390,57 @@ export class LspClient {
 							: (response?.items ?? []);
 						return {
 							suggestions: items.map((raw) => {
-								const item = asShape<{
-									label: string;
-									detail?: string;
-									documentation?: string | { value?: string };
-									kind?: number;
-									insertText?: string;
-									insertTextFormat?: number;
-									textEdit?: LspTextEdit;
-									sortText?: string;
-									filterText?: string;
-								}>(raw);
-								const documentation =
-									typeof item.documentation === "string"
-										? item.documentation
-										: item.documentation?.value;
-								return {
-									label: item.label,
-									detail: item.detail,
-									documentation,
-									kind: completionKind(this.monaco, item.kind),
-									insertText: completionInsertText(item),
-									...(item.insertTextFormat === 2
-										? {
-												insertTextRules:
-													this.monaco.languages.CompletionItemInsertTextRule
-														.InsertAsSnippet,
-											}
-										: {}),
-									...(item.textEdit
-										? { range: range(item.textEdit.range) }
-										: {}),
-									sortText: item.sortText,
-									filterText: item.filterText,
-								} as Monaco.languages.CompletionItem;
+								const suggestion = this.completionItem(asShape<LspCompletionItem>(raw));
+								this.rawItems.set(suggestion, raw);
+								return suggestion;
 							}),
+							// A truncated list (rust-analyzer always says so) is asked
+							// for again as the word grows; otherwise what it left out
+							// never appears.
+							...(!Array.isArray(response) && response?.isIncomplete
+								? { incomplete: true }
+								: {}),
 						};
 					},
+					// typescript-language-server adds an auto-import's edits only
+					// here, and most servers send documentation only here.
+					...(completionProvider.resolveProvider
+						? {
+								resolveCompletionItem: async (item, token) => {
+									const raw = this.rawItems.get(item);
+									if (raw === undefined) return item;
+									const resolved = await this.request<JsonValue | null>(
+										"completionItem/resolve",
+										asShape<object>(raw),
+										token,
+									);
+									if (!resolved) return item;
+									const full = this.completionItem(asShape<LspCompletionItem>(resolved));
+									return {
+										...item,
+										...(full.detail === undefined ? {} : { detail: full.detail }),
+										...(full.documentation === undefined
+											? {}
+											: { documentation: full.documentation }),
+										...(full.additionalTextEdits
+											? { additionalTextEdits: full.additionalTextEdits }
+											: {}),
+										...(full.command && !item.command ? { command: full.command } : {}),
+									};
+								},
+							}
+						: {}),
 				}),
 			);
 
 		if (capabilities.hoverProvider)
 			this.disposables.push(
 				this.monaco.languages.registerHoverProvider(this.languageIds, {
-					provideHover: async (model, at) => {
+					provideHover: async (model, at, token) => {
 						const hover = await this.request<{
 							contents?: JsonValue;
 							range?: LspRange;
-						} | null>("textDocument/hover", this.documentPosition(model, at));
+						} | null>("textDocument/hover", this.documentPosition(model, at), token);
 						if (!hover) return null;
 						const contents = normalizeHoverContents(hover.contents);
 						return {
@@ -378,45 +454,36 @@ export class LspClient {
 		if (capabilities.definitionProvider)
 			this.disposables.push(
 				this.monaco.languages.registerDefinitionProvider(this.languageIds, {
-					provideDefinition: async (model, at) => {
-						const response = await this.request<LspLocation | LspLocation[] | null>(
-							"textDocument/definition",
-							this.documentPosition(model, at),
-						);
-						if (!response) return [];
-						return (Array.isArray(response) ? response : [response]).map(
-							(item) => ({
-								uri: this.monaco.Uri.parse(item.uri),
-								range: range(item.range),
-							}),
-						);
-					},
+					provideDefinition: async (model, at, token) =>
+						this.locations(
+							await this.request<
+								LspLocation | LspLocationLink | (LspLocation | LspLocationLink)[] | null
+							>("textDocument/definition", this.documentPosition(model, at), token),
+						),
 				}),
 			);
 
 		if (capabilities.referencesProvider)
 			this.disposables.push(
 				this.monaco.languages.registerReferenceProvider(this.languageIds, {
-					provideReferences: async (model, at) => {
-						const response = await this.request<LspLocation[] | null>(
-							"textDocument/references",
-							{
-								...(this.documentPosition(model, at) as object),
-								context: { includeDeclaration: true },
-							},
-						);
-						return (response ?? []).map((item) => ({
-							uri: this.monaco.Uri.parse(item.uri),
-							range: range(item.range),
-						}));
-					},
+					provideReferences: async (model, at, _context, token) =>
+						this.locations(
+							await this.request<LspLocation[] | null>(
+								"textDocument/references",
+								{
+									...(this.documentPosition(model, at) as object),
+									context: { includeDeclaration: true },
+								},
+								token,
+							),
+						),
 				}),
 			);
 
 		if (capabilities.documentFormattingProvider)
 			this.disposables.push(
 				this.monaco.languages.registerDocumentFormattingEditProvider(this.languageIds, {
-					provideDocumentFormattingEdits: async (model) =>
+					provideDocumentFormattingEdits: async (model, _options, token) =>
 						this.textEdits(
 							await this.request<LspTextEdit[] | null>(
 								"textDocument/formatting",
@@ -424,6 +491,7 @@ export class LspClient {
 									textDocument: { uri: model.uri.toString() },
 									options: { tabSize: 4, insertSpaces: true },
 								},
+								token,
 							),
 						),
 				}),
@@ -443,13 +511,15 @@ export class LspClient {
 						tokenTypes: semantic.legend?.tokenTypes ?? [],
 						tokenModifiers: semantic.legend?.tokenModifiers ?? [],
 					}),
-					provideDocumentSemanticTokens: async (model) => {
+					provideDocumentSemanticTokens: async (model, _lastResultId, token) => {
 						const response = await this.request<{
 							data: number[];
 							resultId?: string;
-						} | null>("textDocument/semanticTokens/full", {
-							textDocument: { uri: model.uri.toString() },
-						});
+						} | null>(
+							"textDocument/semanticTokens/full",
+							{ textDocument: { uri: model.uri.toString() } },
+							token,
+						);
 						if (!response) return null;
 						return {
 							data: new Uint32Array(response.data),
@@ -463,7 +533,7 @@ export class LspClient {
 		if (capabilities.inlayHintProvider)
 			this.disposables.push(
 				this.monaco.languages.registerInlayHintsProvider(this.languageIds, {
-					provideInlayHints: async (model, requestedRange) => {
+					provideInlayHints: async (model, requestedRange, token) => {
 						const hints = await this.request<
 							| {
 									position: LspPosition;
@@ -471,15 +541,19 @@ export class LspClient {
 									tooltip?: string;
 							  }[]
 							| null
-						>("textDocument/inlayHint", {
-							textDocument: { uri: model.uri.toString() },
-							range: fromMonacoBounds(
-								requestedRange.startLineNumber,
-								requestedRange.startColumn,
-								requestedRange.endLineNumber,
-								requestedRange.endColumn,
-							),
-						});
+						>(
+							"textDocument/inlayHint",
+							{
+								textDocument: { uri: model.uri.toString() },
+								range: fromMonacoBounds(
+									requestedRange.startLineNumber,
+									requestedRange.startColumn,
+									requestedRange.endLineNumber,
+									requestedRange.endColumn,
+								),
+							},
+							token,
+						);
 						return {
 							hints: (hints ?? []).map((hint) => ({
 								position: position(hint.position),
@@ -496,83 +570,263 @@ export class LspClient {
 				}),
 			);
 
-		if (capabilities.codeActionProvider)
+		// One Monaco command runs a server command; another applies an edit
+		// that reaches past the current model, which Monaco's own edit
+		// service would apply to no file it has no model for, and save none.
+		this.disposables.push(
+			this.monaco.editor.registerCommand(
+				this.executeCommandId,
+				(_accessor, command: string, args?: JsonValue[]) =>
+					void this.request("workspace/executeCommand", {
+						command,
+						...(args ? { arguments: args } : {}),
+					}),
+			),
+			this.monaco.editor.registerCommand(
+				this.applyEditCommandId,
+				(_accessor, edit: LspWorkspaceEdit) => {
+					if (!this.applyWorkspaceEdit(edit))
+						this.onStatus(`${this.serverName}: the edit could not be applied`);
+				},
+			),
+		);
+
+		const codeActionProvider = asShape<{ resolveProvider?: boolean } | boolean | undefined>(
+			capabilities.codeActionProvider,
+		);
+		if (codeActionProvider)
 			this.disposables.push(
 				this.monaco.languages.registerCodeActionProvider(this.languageIds, {
-					provideCodeActions: async (model, selectedRange, context) => {
-						const actions = await this.request<
-							| {
-									title: string;
-									kind?: string;
-									edit?: { changes?: Record<string, LspTextEdit[]> };
-									command?: {
-										title: string;
-										command: string;
-										arguments?: JsonValue[];
-									};
-							  }[]
-							| null
-						>("textDocument/codeAction", {
-							textDocument: { uri: model.uri.toString() },
-							range: fromMonacoBounds(
-								selectedRange.startLineNumber,
-								selectedRange.startColumn,
-								selectedRange.endLineNumber,
-								selectedRange.endColumn,
-							),
-							context: {
-								diagnostics: context.markers.map((marker) => ({
-									message: marker.message,
-									range: fromMonacoBounds(
-										marker.startLineNumber,
-										marker.startColumn,
-										marker.endLineNumber,
-										marker.endColumn,
-									),
-								})),
+					provideCodeActions: async (model, selectedRange, context, token) => {
+						const actions = await this.request<LspCodeAction[] | null>(
+							"textDocument/codeAction",
+							{
+								textDocument: { uri: model.uri.toString() },
+								range: fromMonacoBounds(
+									selectedRange.startLineNumber,
+									selectedRange.startColumn,
+									selectedRange.endLineNumber,
+									selectedRange.endColumn,
+								),
+								context: {
+									diagnostics: this.diagnosticsFor(model, context.markers),
+								},
 							},
-						});
+							token,
+						);
 						return {
-							actions: (actions ?? []).map(
-								(action) =>
-									({
-										title: action.title,
-										...(action.kind ? { kind: action.kind } : {}),
-										...(action.edit
-											? {
-													edit: {
-														edits: Object.entries(
-															action.edit.changes ?? {},
-														).flatMap(([uri, edits]) =>
-															edits.map((edit) => ({
-																resource: this.monaco.Uri.parse(uri),
-																textEdit: {
-																	range: range(edit.range),
-																	text: edit.newText,
-																},
-															})),
-														),
-													},
-												}
-											: {}),
-										...(action.command
-											? {
-													command: {
-														id: action.command.command,
-														title: action.command.title,
-														...(action.command.arguments
-															? { arguments: action.command.arguments }
-															: {}),
-													},
-												}
-											: {}),
-									}) as Monaco.languages.CodeAction,
-							),
+							actions: (actions ?? []).flatMap((raw) => {
+								const action = this.codeAction(model, raw);
+								if (action) {
+									this.rawItems.set(action, raw as object as JsonValue);
+									this.actionModels.set(action, model);
+								}
+								return action ? [action] : [];
+							}),
 							dispose: () => undefined,
 						};
 					},
+					// rust-analyzer computes a fix's edit only when it is picked.
+					...(typeof codeActionProvider === "object" && codeActionProvider.resolveProvider
+						? {
+								resolveCodeAction: async (action, token) => {
+									const raw = this.rawItems.get(action);
+									const model = this.actionModels.get(action);
+									if (raw === undefined || !model || action.edit) return action;
+									const resolved = await this.request<LspCodeAction | null>(
+										"codeAction/resolve",
+										asShape<object>(raw),
+										token,
+									);
+									const full = resolved ? this.codeAction(model, resolved) : undefined;
+									return full ? { ...action, ...full } : action;
+								},
+							}
+						: {}),
 				}),
 			);
+	}
+
+	/** One completion item, mapped for Monaco. */
+	private completionItem(item: LspCompletionItem): Monaco.languages.CompletionItem {
+		const documentation =
+			typeof item.documentation === "string"
+				? item.documentation
+				: item.documentation?.value;
+		const command = item.command ? this.monacoCommand(item.command) : undefined;
+		return {
+			label: item.label,
+			detail: item.detail,
+			documentation,
+			kind: completionKind(this.monaco, item.kind),
+			insertText: completionInsertText(item),
+			...(item.insertTextFormat === 2
+				? {
+						insertTextRules:
+							this.monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+					}
+				: {}),
+			...(item.textEdit ? { range: range(item.textEdit.range) } : {}),
+			// An auto-import's `import` line (gopls, pyright send it here).
+			...(item.additionalTextEdits?.length
+				? { additionalTextEdits: this.textEdits(item.additionalTextEdits) }
+				: {}),
+			...(command ? { command } : {}),
+			sortText: item.sortText,
+			filterText: item.filterText,
+		} as Monaco.languages.CompletionItem;
+	}
+
+	/**
+	 * A server's command as a Monaco one: the matching editor action for a
+	 * client-side command, the execute bridge for one the server runs, and
+	 * nothing for one neither can run — Monaco only logs "not found".
+	 */
+	private monacoCommand(command: LspCommand): Monaco.languages.Command | undefined {
+		const local = clientCommand(command.command);
+		if (local) return { id: local, title: command.title };
+		const served = asShape<{ commands?: string[] } | undefined>(
+			this.capabilities.executeCommandProvider,
+		)?.commands;
+		if (!served?.includes(command.command)) return undefined;
+		return {
+			id: this.executeCommandId,
+			title: command.title,
+			arguments: [command.command, command.arguments ?? []],
+		};
+	}
+
+	/** One code action (or bare command), mapped; undefined when it would
+	 * do nothing here. */
+	private codeAction(
+		model: Monaco.editor.ITextModel,
+		raw: LspCodeAction,
+	): Monaco.languages.CodeAction | undefined {
+		if (typeof raw.command === "string") {
+			const command = this.monacoCommand({
+				title: raw.title,
+				command: raw.command,
+				...(raw.arguments ? { arguments: raw.arguments } : {}),
+			});
+			return command ? { title: raw.title, command } : undefined;
+		}
+		const byUri = workspaceEditsByUri(raw.edit);
+		if (raw.edit && !byUri) return undefined;
+		const self = model.uri.toString();
+		const local = [...(byUri?.keys() ?? [])].every(
+			(uri) => this.monaco.Uri.parse(uri).toString() === self,
+		);
+		const command = raw.command ? this.monacoCommand(raw.command) : undefined;
+		const edit =
+			byUri && byUri.size > 0
+				? local
+					? {
+							edits: [...byUri].flatMap(([uri, edits]) =>
+								edits.map((one) => ({
+									resource: this.monaco.Uri.parse(uri),
+									textEdit: { range: range(one.range), text: one.newText },
+									versionId: undefined,
+								})),
+							),
+						}
+					: undefined
+				: undefined;
+		// An edit to other files goes through the apply bridge, which can
+		// open and save them; a command after it still runs (Monaco runs an
+		// action's edit, then its command).
+		const bridged =
+			byUri && byUri.size > 0 && !local
+				? { id: this.applyEditCommandId, title: raw.title, arguments: [raw.edit] }
+				: undefined;
+		// An action with only `data` gets its edit on resolve, which a server
+		// without resolveProvider never answers: shown, it would do nothing.
+		const resolvable =
+			raw.data !== undefined &&
+			asShape<{ resolveProvider?: boolean } | undefined>(this.capabilities.codeActionProvider)
+				?.resolveProvider === true;
+		if (!edit && !bridged && !command && !resolvable) return undefined;
+		return {
+			title: raw.title,
+			...(raw.kind ? { kind: raw.kind } : {}),
+			...(raw.isPreferred ? { isPreferred: true } : {}),
+			...(edit ? { edit } : {}),
+			...(bridged ?? command ? { command: bridged ?? command } : {}),
+		} as Monaco.languages.CodeAction;
+	}
+
+	/**
+	 * The diagnostics a code action request carries: this server's own, as
+	 * it published them. gopls and rust-analyzer find their fixes through
+	 * `code`, `source` and `data`, which Monaco markers do not keep.
+	 */
+	private diagnosticsFor(
+		model: Monaco.editor.ITextModel,
+		markers: Monaco.editor.IMarkerData[],
+	): LspDiagnostic[] {
+		const published = this.published.get(model.uri.toString()) ?? [];
+		return markers.flatMap((marker) => {
+			const owner = (marker as Monaco.editor.IMarkerData & { owner?: string }).owner;
+			if (owner !== undefined && owner !== this.serverName) return [];
+			const at = fromMonacoBounds(
+				marker.startLineNumber,
+				marker.startColumn,
+				marker.endLineNumber,
+				marker.endColumn,
+			);
+			const original = published.find(
+				(diagnostic) =>
+					diagnostic.message === marker.message &&
+					diagnostic.range.start.line === at.start.line &&
+					diagnostic.range.start.character === at.start.character &&
+					diagnostic.range.end.line === at.end.line &&
+					diagnostic.range.end.character === at.end.character,
+			);
+			return [original ?? { message: marker.message, range: at }];
+		});
+	}
+
+	/**
+	 * Locations a definition or reference answer names. Each target gets a
+	 * model first: peek reads from one, and a project file never opened in a
+	 * tab has none ("Model not found").
+	 */
+	private locations(
+		response: LspLocation | LspLocationLink | (LspLocation | LspLocationLink)[] | null,
+	): Monaco.languages.Location[] {
+		return toLocations(response).map((item) => {
+			this.workspace.ensureModel?.(item.uri);
+			return { uri: this.monaco.Uri.parse(item.uri), range: range(item.range) };
+		});
+	}
+
+	/**
+	 * Applies a workspace edit to the models it names, creating those of
+	 * project files that have none, and saves each through the owner. All
+	 * or nothing: a URI outside the project refuses the edit before any
+	 * model changes.
+	 */
+	private applyWorkspaceEdit(edit: LspWorkspaceEdit | null | undefined): boolean {
+		const byUri = workspaceEditsByUri(edit);
+		if (!byUri) return false;
+		const targets: [Monaco.editor.ITextModel, LspTextEdit[]][] = [];
+		for (const [uri, edits] of byUri) {
+			// Through the owner first: it brings a background model up to the
+			// file's current text, which the server's edit was computed on.
+			const model =
+				this.workspace.ensureModel?.(uri) ??
+				this.monaco.editor.getModel(this.monaco.Uri.parse(uri));
+			if (!model) return false;
+			targets.push([model, edits]);
+		}
+		for (const [model, edits] of targets) {
+			model.pushEditOperations(
+				[],
+				edits.map((one) => ({ range: range(one.range), text: one.newText })),
+				() => null,
+			);
+			this.workspace.modelEdited?.(model);
+		}
+		return true;
 	}
 
 	private textEdits(edits: LspTextEdit[] | null): Monaco.languages.TextEdit[] {
@@ -624,6 +878,7 @@ export class LspClient {
 			if (!model) return;
 			const diagnostics = params.diagnostics ?? [];
 			this.diagnosed.add(params.uri);
+			this.published.set(model.uri.toString(), diagnostics);
 			this.monaco.editor.setModelMarkers(
 				model,
 				this.serverName,
@@ -666,6 +921,23 @@ export class LspClient {
 			this.onStatus(`${this.serverName} restarting`);
 			void this.initialize();
 		}
+		if (message.id !== undefined && message.method === "workspace/applyEdit") {
+			// Servers that run a command then ask for its edit (gopls
+			// apply_fix, tsserver refactors) used to be refused here.
+			const applied = this.applyWorkspaceEdit(
+				asShape<{ edit?: LspWorkspaceEdit }>(message.params)?.edit,
+			);
+			this.socket?.send(
+				JSON.stringify({
+					jsonrpc: "2.0",
+					id: message.id,
+					result: applied
+						? { applied: true }
+						: { applied: false, failureReason: "The edit names a file outside the project" },
+				}),
+			);
+			return;
+		}
 		if (message.id !== undefined && message.method)
 			this.answerServerRequest(message);
 	}
@@ -685,14 +957,32 @@ export class LspClient {
 			this.socket.send(JSON.stringify({ jsonrpc: "2.0", method, params }));
 	}
 
-	private request<T>(method: string, params: object): Promise<T> {
+	/**
+	 * One request. Monaco cancels a hover when the mouse moves on, a
+	 * completion when typing goes on, inlay hints when the text changes: a
+	 * cancelled request answers null at once and the server is told with
+	 * `$/cancelRequest`, so a server that handles one request at a time
+	 * (pyright, tsserver, ZLS) does not work through stale ones first.
+	 */
+	private request<T>(
+		method: string,
+		params: object,
+		token?: Monaco.CancellationToken,
+	): Promise<T> {
 		// A dead socket answers nothing: short-circuit with the same value a
 		// transient server error resolves to, so providers degrade silently.
-		if (this.closed) return Promise.resolve(asShape<T>(null));
+		if (this.closed || token?.isCancellationRequested)
+			return Promise.resolve(asShape<T>(null));
 		const id = this.nextId++;
 		return new Promise<T>((resolve, reject) => {
+			let cancellation: Monaco.IDisposable | undefined;
+			const settle = (): void => {
+				clearTimeout(timer);
+				cancellation?.dispose();
+			};
 			const timer = setTimeout(() => {
 				if (!this.pending.delete(id)) return;
+				cancellation?.dispose();
 				if (method === "initialize")
 					reject(new Error(`${this.serverName} initialize timed out`));
 				else resolve(asShape<T>(null));
@@ -700,13 +990,19 @@ export class LspClient {
 			this.pending.set(id, {
 				method,
 				resolve: (value) => {
-					clearTimeout(timer);
+					settle();
 					resolve(asShape<T>(value));
 				},
 				reject: (reason) => {
-					clearTimeout(timer);
+					settle();
 					reject(reason);
 				},
+			});
+			cancellation = token?.onCancellationRequested(() => {
+				if (!this.pending.delete(id)) return;
+				settle();
+				this.notify("$/cancelRequest", { id });
+				resolve(asShape<T>(null));
 			});
 			this.socket?.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
 		});
@@ -747,6 +1043,7 @@ export class LspClient {
 	}
 
 	private clearDiagnostics(): void {
+		this.published.clear();
 		for (const uri of this.diagnosed) {
 			const model = this.monaco.editor.getModel(this.monaco.Uri.parse(uri));
 			if (model) this.monaco.editor.setModelMarkers(model, this.serverName, []);

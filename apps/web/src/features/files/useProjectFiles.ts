@@ -16,6 +16,7 @@ import {
 import { closeTab as computeCloseTab } from "../../shared/lib/tabs.js";
 import { confirmAction } from "../../shared/ui/confirm.js";
 import type { LogSourceLocation, ProjectFile, ProjectFilesReader } from "../../shared/types.js";
+import { projectFileUri } from "../../shared/lib/uris.js";
 
 export interface TreeDraft {
 	kind: "file" | "folder" | "rename";
@@ -174,7 +175,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 				0,
 				session.documentUri.lastIndexOf("/") + 1,
 			);
-			const file = { path, uri: new URL(path, base).href, source: "" };
+			const file = { path, uri: projectFileUri(base, path), source: "" };
 			const nextFiles = [...filesRef.current, file].toSorted(
 				(left, right) => left.path.localeCompare(right.path),
 			);
@@ -261,7 +262,7 @@ export function useProjectFiles(options: ProjectFilesOptions) {
 			const renamed = {
 				...current,
 				path: newPath,
-				uri: new URL(newPath, base).href,
+				uri: projectFileUri(base, newPath),
 			};
 			setProjectFiles((previous) =>
 				previous.map((file) => (file.path === path ? renamed : file)),

@@ -108,14 +108,31 @@ export function useSourceNavigation({
 
 	const jumpToLine = useCallback(
 		(path: string, line: number, column: number): void => {
-			selectFile(path.replace(/^src\//, ""));
-			setTimeout(() => {
+			const target = path.replace(/^src\//, "");
+			const place = (): void => {
 				editorRef.current?.setPosition({ lineNumber: line, column });
 				editorRef.current?.revealLineInCenter(line);
 				editorRef.current?.focus();
-			}, 0);
+			};
+			const editor = editorRef.current;
+			if (editor && activePathRef.current !== target) {
+				// Another tab: the editor swaps its model in and then restores
+				// where that tab's caret was left, over any position set a tick
+				// earlier. Placed once the swap is done; the timer is for a
+				// file that never comes on screen.
+				const fallback = setTimeout(() => {
+					swap.dispose();
+					place();
+				}, 500);
+				const swap = editor.onDidChangeModel(() => {
+					swap.dispose();
+					clearTimeout(fallback);
+					setTimeout(place, 0);
+				});
+			} else setTimeout(place, 0);
+			selectFile(target);
 		},
-		[editorRef, selectFile],
+		[activePathRef, editorRef, selectFile],
 	);
 
 	return { highlightLogSource, onEntryClick, jumpToLine };
