@@ -73,16 +73,20 @@ pub fn build(b: *std.Build) void {
 
     // Each group is a process with a server of its own, so they run at the same time.
     const server_step = b.step("server", "Test with the real server of Atomis");
-    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| add_group(b, server_step, with_server, group);
+    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| _ = add_group(b, server_step, with_server, group);
     const window_step = b.step("window", "Use the window with the real server of Atomis");
-    for ([_][]const u8{"window_run"}) |group| add_group(b, window_step, tests, group);
+    for ([_][]const u8{"window_run"}) |group| _ = add_group(b, window_step, tests, group);
+    const pictures_step = b.step("pictures", "Draw the window to files of pixels, to look at them");
+    const pictures = add_group(b, pictures_step, tests, "window_pictures");
+    pictures.setEnvironmentVariable("ATOMIS_PICTURES", b.option([]const u8, "pictures", "The folder of the pictures") orelse ".zig-cache/pictures");
 }
 
-fn add_group(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile, group: []const u8) void {
+fn add_group(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile, group: []const u8) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);
     run.setEnvironmentVariable("ATOMIS_TEST_GROUP", group);
     run.setName(b.fmt("server: {s}", .{group}));
     run.has_side_effects = true;
     run.setCwd(b.path("."));
     step.dependOn(&run.step);
+    return run;
 }

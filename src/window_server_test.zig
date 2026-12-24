@@ -92,3 +92,53 @@ test "a file runs, and its output, its values and its error are seen" {
     try own.press("ctrl+j");
     try own.expect_seen("Show tests");
 }
+
+const demo_rust =
+    \\fn apply_tax(price: i32, tax: i32) -> i32 {
+    \\    price + tax
+    \\}
+    \\
+    \\fn main() {
+    \\    let price: i32 = 40;
+    \\    let tax: i32 = 3;
+    \\    let total = apply_tax(price, tax);
+    \\    for i in 0..6 {
+    \\        println!("step {i} of {total}");
+    \\    }
+    \\    eprintln!("a warning of the program");
+    \\}
+    \\
+    \\// Tests run after main(): check the tests panel
+    \\#[test]
+    \\fn adds_the_tax() {
+    \\    assert_eq!(apply_tax(40, 3), 43);
+    \\}
+    \\
+    \\#[test]
+    \\fn is_wrong() {
+    \\    assert_eq!(apply_tax(40, 0), 41);
+    \\}
+    \\
+;
+
+test "pictures of the window, to look at" {
+    try places.takes("window_pictures");
+    var stage: Stage = undefined;
+    try stage.init("window-pictures");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .rust, .files = &.{
+        .{ .path = "main.rs", .source = demo_rust },
+        .{ .path = "lib/util.rs", .source = "pub fn one() -> i32 {\n    1\n}\n" },
+        .{ .path = "main.py", .source = "print(1)\n" },
+        .{ .path = "notes.md", .source = "# Notes\n" },
+    } });
+    try stage.wait(is_finished);
+    try own.press("ctrl+t");
+    try own.picture("window");
+    try own.clicks("Tree actions");
+    try own.picture("tree-menu");
+    try own.press("ctrl+k");
+    try own.write("ma");
+    try own.picture("palette");
+}

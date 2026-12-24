@@ -36,6 +36,7 @@ pub const Stage = struct {
     ui: gpuzi.Ui,
     page: gpuzi.Entity(page_zig.Page),
     app: gpuzi.testing.HeadlessApp,
+    app_size: gpuzi.Size,
     time_ns: u64,
 
     pub const Options = struct { path: []const u8 = "none", state: ?[]const u8 = null, size: gpuzi.Size = .{ .width = 1440, .height = 900 } };
@@ -44,6 +45,7 @@ pub const Stage = struct {
     pub fn init(stage: *Stage, names: std.process.Environ.Map, options: Options) !void {
         stage.names = names;
         stage.time_ns = 1;
+        stage.app_size = options.size;
         stage.arena = .init(gpa);
         stage.fonts = try .init(stage.arena.allocator(), &.{"JetBrains Mono"});
         stage.client = try .create(gpa, testing.io, &stage.names, .{ .server = .{ .path = options.path }, .state = options.state });
@@ -120,6 +122,23 @@ pub const Stage = struct {
             moment.* = .{ .time_ns = stage.time_ns };
         }
         try stage.app.run(stage.ui.view(), &moments);
+    }
+
+    /// Keeps what is on the screen as a file of pixels, if the environment has a folder for them. A real
+    /// graphics card draws it, so only the step `pictures` asks for it.
+    pub fn picture(stage: *Stage, name: []const u8) !void {
+        const folder = stage.names.get("ATOMIS_PICTURES") orelse return;
+        const app = try gpa.create(gpuzi.ImageApp);
+        defer gpa.destroy(app);
+        try app.init(gpa, .{ .size = stage.app_size }, stage.ui.view());
+        defer app.deinit(gpa);
+        // What is measured is known in the next frame.
+        for (0..3) |_| _ = try app.draw(stage.ui.view());
+        const image = try app.draw(stage.ui.view());
+        const path = try std.fmt.allocPrint(gpa, "{s}/{s}-{d}x{d}.rgba", .{ folder, name, image.width, image.height });
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().createDirPath(testing.io, folder);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = image.pixels });
     }
 
     pub fn press(stage: *Stage, comptime name: []const u8) !void {
