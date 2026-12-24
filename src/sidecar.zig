@@ -29,6 +29,7 @@ pub const Sidecar = struct {
         var own = try names.clone(gpa);
         defer own.deinit();
         try own.put("ATOMIS_PORT", "0");
+        try own.put("ATOMIS_HOST", "127.0.0.1");
         try own.put("ATOMIS_EXIT_ON_STDIN_EOF", "1");
         try own.put("NO_COLOR", "1");
         if (options.root) |root| try own.put("ATOMIS_ROOT", root);

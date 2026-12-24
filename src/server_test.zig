@@ -1,0 +1,333 @@
+//! The client with the real server of Atomis. It has preferences, workspaces, sessions and a cache of its
+//! own, in a folder of the build, so nothing here touches the ones of who uses the computer.
+const std = @import("std");
+const net = @import("net.zig");
+const wire = @import("wire.zig");
+const client_zig = @import("client.zig");
+const paths = @import("test_server");
+const Client = client_zig.Client;
+const testing = std.testing;
+const gpa = testing.allocator;
+const io = testing.io;
+
+/// The environment of this process, with the places of the test.
+pub fn environment(name: []const u8) !std.process.Environ.Map {
+    var names = try testing.environ.createMap(gpa);
+    errdefer names.deinit();
+    const here = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(here);
+    const root = try std.fs.path.join(gpa, &.{ here, paths.scratch, name });
+    defer gpa.free(root);
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const places = [_][2][]const u8{
+        .{ "TMPDIR", "tmp" },
+        .{ "ATOMIS_WORKSPACES", "workspaces" },
+        .{ "XDG_DATA_HOME", "data" },
+        .{ "ATOMIS_GPUZI_STATE", "state" },
+    };
+    for (places) |place| {
+        const path = try std.fs.path.join(gpa, &.{ root, place[1] });
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, path);
+        try names.put(place[0], path);
+    }
+    const preferences = try std.fs.path.join(gpa, &.{ root, "preferences.json" });
+    defer gpa.free(preferences);
+    try names.put("ATOMIS_PREFERENCES", preferences);
+    // The server reads its scripts from the folder of Atomis, which is not ours to write in.
+    try names.put("PYTHONDONTWRITEBYTECODE", "1");
+    // What the compilers keep stays between two tests, as it is slow to make.
+    const cache = try std.fs.path.join(gpa, &.{ here, paths.scratch, "toolchains" });
+    defer gpa.free(cache);
+    try names.put("ATOMIS_TOOLCHAIN_CACHE", cache);
+    return names;
+}
+
+/// Whether this process has the tests of a group. The build starts one for each.
+fn takes(group: []const u8) !void {
+    var names = try testing.environ.createMap(gpa);
+    defer names.deinit();
+    if (!std.mem.eql(u8, names.get("ATOMIS_TEST_GROUP") orelse group, group)) return error.SkipZigTest;
+}
+
+const Nobody = struct {
+    pub fn hear_socket(_: Nobody, _: *const net.News) void {}
+};
+
+const Stage = struct {
+    names: std.process.Environ.Map,
+    client: *Client,
+
+    fn init(stage: *Stage, name: []const u8) !void {
+        stage.names = try environment(name);
+        errdefer stage.names.deinit();
+        stage.client = try stage.open();
+    }
+
+    fn open(stage: *Stage) !*Client {
+        const client = try Client.create(gpa, io, &stage.names, .{
+            .server = .{ .path = paths.server },
+            .state = stage.names.get("ATOMIS_GPUZI_STATE").?,
+        });
+        client.start();
+        return client;
+    }
+
+    fn deinit(stage: *Stage) void {
+        stage.client.destroy();
+        stage.names.deinit();
+    }
+
+    /// Until something is true, or a failure that shows how things are.
+    fn wait(stage: *Stage, what: []const u8, is_true: *const fn (*Client) bool) !void {
+        const client = stage.client;
+        const end = client.now() + 25_000;
+        while (!is_true(client)) {
+            if (client.now() > end) {
+                std.debug.print("\nwaiting for: {s}\nphase {t}, connection {t}, run {t}\nstatus: {s}\nfailure: {s}\n", .{
+                    what, client.phase, client.connection, client.run.state, client.status, client.failure,
+                });
+                for (client.run.output.entries.items) |entry| std.debug.print("> {s}\n", .{entry.text});
+                return error.TooLate;
+            }
+            _ = std.c.poll(undefined, 0, 5);
+            client.hear_all(Nobody{});
+            try client.tick();
+        }
+    }
+
+    /// Another session, with these files.
+    fn seed(stage: *Stage, what: *const client_zig.Seed) !void {
+        try stage.wait("the first session", is_open);
+        stage.client.open_seed(what);
+        try stage.wait("the session of the seed", struct {
+            fn f(own: *Client) bool {
+                return own.sessions == 2 and is_open(own);
+            }
+        }.f);
+    }
+
+    fn says(stage: *Stage, text: []const u8) bool {
+        for (stage.client.run.output.entries.items) |entry| if (std.mem.find(u8, entry.text, text) != null) return true;
+        return false;
+    }
+};
+
+fn is_open(client: *Client) bool {
+    return client.connection == .open;
+}
+fn is_finished(client: *Client) bool {
+    return client.run.finished != null and !client.run.state.is_active() and client.run.version == client.session.?.version;
+}
+fn is_confirmed(client: *Client) bool {
+    return !client.session.?.has_work();
+}
+
+fn write_file(client: *Client, path: []const u8, source: []const u8) !void {
+    try client.edit(path, source);
+}
+
+test "python: a session, a run, its values, its output and an error" {
+    try takes("python");
+    var stage: Stage = undefined;
+    try stage.init("python");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.wait("a first session", is_open);
+    // What runs here is confined: the tests never turn it off.
+    try testing.expectEqualStrings("files+network", client.session.?.made.value.sandboxSupport);
+    try testing.expect(client.preferences.now.settings.sandbox);
+    try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = "total = 0\nfor i in range(3):\n    total += i\n    print('step', i)\nprint('ñ', total)\n" }} });
+    try stage.wait("the first run", is_finished);
+    try testing.expect(stage.says("step 2") and stage.says("ñ 3"));
+    try testing.expectEqual(.succeeded, client.run.state);
+    try testing.expect(client.run.values.items.len > 0);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const logs = try client.run.output.logs(arena.allocator(), "main.py", "main.py");
+    try testing.expectEqual(2, logs.len);
+    try testing.expectEqual(4, logs[0].line);
+    try testing.expectEqual(3, logs[0].count);
+    // The next text runs by itself, and its error is in its line.
+    try write_file(client, "main.py", "x = 1\nprint(x / 0)\n");
+    try testing.expect(client.run.is_stale);
+    try stage.wait("the run with the error", is_finished);
+    try testing.expectEqual(.runtime_error, client.run.state);
+    const problems = try client.run.all_problems(arena.allocator(), "main.py");
+    try testing.expect(problems.len > 0);
+    try testing.expectEqual(2, problems[0].own.line);
+    try stage.wait("the edit to be stored", is_confirmed);
+}
+
+test "python: tests, typed input and a run that is stopped" {
+    try takes("python");
+    var stage: Stage = undefined;
+    try stage.init("python-more");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = .py, .files = &.{ .{ .path = "main.py", .source = "print('main')\n" }, .{ .path = "test_main.py", .source = "def test_good():\n    assert 1 + 1 == 2\n\ndef test_bad():\n    assert 1 + 1 == 3\n" } } });
+    try stage.wait("the tests", is_finished);
+    try testing.expectEqual(2, client.run.all_tests().len);
+    try testing.expectEqual(1, client.run.failing_count());
+    try testing.expect(client.run.opens_tests);
+    // It asks, and somebody answers.
+    client.preferences.now.input = .terminal;
+    client.preferences.now.settings.autoRun = false;
+    client.choose(.settings);
+    try write_file(client, "main.py", "name = input('who? ')\nprint('hello', name)\nprint(len(input()))\n");
+    client.ask_run(true);
+    try stage.wait("the program to read", struct {
+        fn f(own: *Client) bool {
+            return own.is_reading() and own.run.version == own.session.?.version;
+        }
+    }.f);
+    try client.type_input("ñu\n", false);
+    try client.type_input("four\n", true);
+    try testing.expect(!client.is_reading());
+    try stage.wait("its end", is_finished);
+    try testing.expect(stage.says("hello ñu") and stage.says("4"));
+    try write_file(client, "main.py", "import time\nprint('here', flush=True)\ntime.sleep(60)\n");
+    client.preferences.now.settings.timeoutMs = 10_000;
+    client.choose(.settings);
+    client.ask_run(true);
+    try stage.wait("the long run", struct {
+        fn f(own: *Client) bool {
+            return own.run.state == .running and own.run.output.entries.items.len > 0 and own.run.version == own.session.?.version;
+        }
+    }.f);
+    client.stop_run();
+    try stage.wait("the stop", struct {
+        fn f(own: *Client) bool {
+            return own.run.state == .cancelled;
+        }
+    }.f);
+}
+
+test "rust and c: values, and an error of the compiler" {
+    try takes("compiled");
+    var stage: Stage = undefined;
+    try stage.init("compiled");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = .c, .files = &.{.{ .path = "main.c", .source = "#include <stdio.h>\nint main(void) {\n    int total = 40;\n    total += 2;\n    printf(\"%d\\n\", total);\n    return 0;\n}\n" }} });
+    try stage.wait("the run of c", is_finished);
+    try testing.expect(stage.says("42") and client.run.values.items.len > 0);
+    try write_file(client, "main.c", "int main(void) {\n    return nothing;\n}\n");
+    try stage.wait("the error of the compiler", is_finished);
+    try testing.expectEqual(.compile_error, client.run.state);
+    client.open_seed(&.{ .language = .rust, .files = &.{.{ .path = "main.rs", .source = "fn main() {\n    let total: i32 = (1..=4).sum();\n    println!(\"rust {total}\");\n}\n" }} });
+    try stage.wait("the session of rust", struct {
+        fn f(own: *Client) bool {
+            return own.sessions == 3 and is_open(own);
+        }
+    }.f);
+    try stage.wait("the run of rust", is_finished);
+    try testing.expect(stage.says("rust 10"));
+    try testing.expect(client.run.values.items.len > 0);
+}
+
+test "files: create, write, rename, delete, and what the server refuses" {
+    try takes("files");
+    var stage: Stage = undefined;
+    try stage.init("files");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = "from lib.a import one\nprint(one)\n" }} });
+    const session = &client.session.?;
+    try session.create("lib/a.py", "one = 'first'\n");
+    try write_file(client, "lib/a.py", "one = 'second'\n");
+    client.flush();
+    try stage.wait("the files to be stored", is_confirmed);
+    client.ask_run(true);
+    try stage.wait("the run with two files", is_finished);
+    try testing.expect(stage.says("second"));
+    try session.rename("lib/a.py", "lib/b.py");
+    client.flush();
+    try stage.wait("the rename", is_confirmed);
+    try testing.expect(session.find("lib/b.py") != null and session.find("lib/a.py") == null);
+    // The entry stays: the server says no, and the file comes back.
+    try session.delete("main.py");
+    client.flush();
+    try stage.wait("the refusal", is_confirmed);
+    try testing.expect(session.find("main.py") != null);
+    try session.delete("lib/b.py");
+    client.flush();
+    try stage.wait("the end of the file", is_confirmed);
+    try testing.expectEqual(1, session.files.items.len);
+}
+
+test "the connection is lost, and nothing of what was written" {
+    try takes("lost");
+    var stage: Stage = undefined;
+    try stage.init("lost");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = "print('one')\n" }} });
+    try stage.wait("the first run", is_finished);
+    // The socket falls, and somebody goes on writing.
+    client.socket.?.close();
+    client.socket = null;
+    client.session.?.disconnected();
+    client.wait_for_test();
+    try write_file(client, "main.py", "print('two')\n");
+    try client.session.?.create("b.py", "x = 1\n");
+    try stage.wait("the connection", is_open);
+    try stage.wait("the work to be stored", is_confirmed);
+    try stage.wait("the run of it", is_finished);
+    try testing.expect(stage.says("two"));
+    // The server ends, and its sessions with it.
+    const sessions = client.sessions;
+    client.start();
+    client.session.?.disconnected();
+    try write_file(client, "main.py", "print('three')\n");
+    try stage.wait("the new session", struct {
+        fn f(own: *Client) bool {
+            return own.connection == .open and !own.session.?.has_work() and std.mem.eql(u8, own.status, "Session restored");
+        }
+    }.f);
+    try testing.expectEqual(sessions, client.sessions);
+    try testing.expectEqual(2, client.session.?.files.items.len);
+    try stage.wait("the run after it", is_finished);
+    try testing.expect(stage.says("three"));
+}
+
+test "a workspace and the choices are there the next time" {
+    try takes("workspaces");
+    var stage: Stage = undefined;
+    try stage.init("workspaces");
+    defer stage.deinit();
+    try stage.wait("the first session", is_open);
+    stage.client.create_workspace("Of the test", .py);
+    const is_in = struct {
+        fn f(own: *Client) bool {
+            const session = own.session orelse return false;
+            return session.made.value.workspace != null and is_open(own);
+        }
+    }.f;
+    try stage.wait("the workspace", is_in);
+    try write_file(stage.client, "main.py", "print('kept')\n");
+    stage.client.preferences.now.format = .hex;
+    stage.client.choose(.format);
+    // It ends before the choices have their time to go.
+    stage.client.destroy();
+    stage.client = try stage.open();
+    const client = stage.client;
+    try stage.wait("the same workspace", is_in);
+    try testing.expectEqualStrings("Of the test", client.session.?.made.value.workspace.?.name);
+    try testing.expectEqualStrings("print('kept')\n", client.session.?.find("main.py").?.source);
+    try testing.expectEqual(.hex, client.preferences.now.format);
+    client.list_workspaces();
+    try stage.wait("the list", struct {
+        fn f(own: *Client) bool {
+            return own.workspaces != null;
+        }
+    }.f);
+    try testing.expectEqual(1, client.workspaces.?.value.workspaces.len);
+    // The one that is open goes away, and the window goes on with a new session.
+    client.delete_workspace(client.workspaces.?.value.workspaces[0].id);
+    try stage.wait("a session without a workspace", struct {
+        fn f(own: *Client) bool {
+            return own.session.?.made.value.workspace == null and is_open(own) and own.workspaces.?.value.workspaces.len == 0;
+        }
+    }.f);
+}

@@ -73,6 +73,30 @@ pub fn build(b: *std.Build) void {
     const core_step = b.step("core", "Test what needs no window");
     core_step.dependOn(&b.addRunArtifact(core).step);
 
+    // With the real server. It is a program of another repository, which nothing here builds.
+    const server_path = b.option([]const u8, "server", "The program atomis-server for the tests") orelse
+        "../atomis-blinky/apps/server-rs/target/debug/atomis-server";
+    const real = b.addOptions();
+    real.addOption([]const u8, "server", server_path);
+    real.addOption([]const u8, "scratch", ".zig-cache/server-test");
+    const with_server = b.addTest(.{ .name = "server", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/server_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    }) });
+    with_server.root_module.addOptions("test_server", real);
+    // Each group is a process with a server of its own, so they run at the same time.
+    const server_step = b.step("server", "Test with the real server of Atomis");
+    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| {
+        const run_group = b.addRunArtifact(with_server);
+        run_group.setEnvironmentVariable("ATOMIS_TEST_GROUP", group);
+        run_group.setName(b.fmt("server: {s}", .{group}));
+        run_group.has_side_effects = true;
+        run_group.setCwd(b.path("."));
+        server_step.dependOn(&run_group.step);
+    }
+
     const tests = b.addTest(.{ .root_module = root });
     b.step("test", "Use it without a screen").dependOn(&b.addRunArtifact(tests).step);
 }

@@ -186,6 +186,8 @@ pub fn ask(gpa: Allocator, port: u16, request: Request, is_ending: *const std.at
     });
     if (request.body.len > 0 or !std.mem.eql(u8, request.method, "GET")) {
         try out.print(gpa, "Content-Length: {d}\r\n", .{request.body.len});
+        // Without its kind, the server of Atomis takes a body for an empty one, and says nothing.
+        if (header_of(request.head, "content-type") == null) try out.appendSlice(gpa, "Content-Type: application/json\r\n");
     }
     try out.appendSlice(gpa, "\r\n");
     try out.appendSlice(gpa, request.body);
@@ -424,6 +426,12 @@ pub const Socket = struct {
                 var words: [64]u8 = undefined;
                 _ = system.read(socket.asked, &words, words.len);
             } else if (polled[0].revents & system.POLL.HUP != 0) {
+                {
+                    // The last edit may still be here.
+                    socket.lock.lock();
+                    defer socket.lock.unlock();
+                    try going.appendSlice(gpa, socket.out.items);
+                }
                 try say_goodbye(gpa, file, &going, gone);
                 return 1000;
             }
@@ -540,7 +548,8 @@ test "a request, and the ways that a server has to end its answer" {
                 const head = Pretend.read_head(file, &room);
                 const is_right = std.mem.startsWith(u8, head, "POST /api/x HTTP/1.1\r\n") and
                     std.mem.find(u8, head, "Origin: http://127.0.0.1:") != null and
-                    std.mem.find(u8, head, "Content-Length: 2\r\n") != null;
+                    std.mem.find(u8, head, "Content-Length: 2\r\n") != null and
+                    std.mem.find(u8, head, "Content-Type: application/json\r\n") != null;
                 const all = if (is_right) says else "HTTP/1.1 400 No\r\n\r\n";
                 _ = system.write(file, all.ptr, all.len);
                 _ = system.close(file);

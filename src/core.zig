@@ -9,4 +9,7 @@ test {
     _ = @import("wire.zig");
     _ = @import("output.zig");
     _ = @import("run.zig");
+    _ = @import("preferences.zig");
+    _ = @import("session.zig");
+    _ = @import("client.zig");
 }

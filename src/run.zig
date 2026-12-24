@@ -56,8 +56,8 @@ pub const Run = struct {
     was_failing: bool = false,
     /// The tests started to fail. Whoever opens their panel sets it back.
     opens_tests: bool = false,
-    /// The program waits for what somebody types.
-    is_reading: bool = false,
+    /// The run whose program takes what somebody types. The server says it before that run starts.
+    reading_id: std.ArrayList(u8) = .empty,
     dependencies: ?Parsed(wire.Dependencies) = null,
     dependency_state: ?Parsed(wire.DependencyState) = null,
     dependency_lines: std.ArrayList([]u8) = .empty,
@@ -75,6 +75,7 @@ pub const Run = struct {
         run.outcomes.deinit(run.gpa);
         run.output.deinit();
         run.id.deinit(run.gpa);
+        run.reading_id.deinit(run.gpa);
         if (run.probes) |one| one.deinit();
         if (run.tests) |one| one.deinit();
         if (run.dependencies) |one| one.deinit();
@@ -96,7 +97,6 @@ pub const Run = struct {
         run.summary = null;
         if (run.finished) |one| one.deinit();
         run.finished = null;
-        run.is_reading = false;
     }
 
     fn start(run: *Run, id: []const u8, version: u64, now_ms: u64) !void {
@@ -163,7 +163,6 @@ pub const Run = struct {
                 run.state = state;
                 if (state == .instrumenting) try run.start(head.runId orelse "", version, now_ms);
                 if (state == .succeeded and version == now) run.is_stale = false;
-                if (!state.is_active()) run.is_reading = false;
             },
             .output => {
                 if (!try run.follows(head, now, now_ms)) return true;
@@ -223,13 +222,16 @@ pub const Run = struct {
                 if (run.summary) |old| old.deinit();
                 run.summary = event;
             },
-            .@"stdin.open" => run.is_reading = run.is_current(head.runId) or version == now,
+            .@"stdin.open" => {
+                if (version != now) return true;
+                run.reading_id.clearRetainingCapacity();
+                try run.reading_id.appendSlice(gpa, head.runId orelse "");
+            },
             .@"run.finished" => {
                 if (!run.is_current(head.runId)) return true;
                 const event = try wire.parse(wire.Finished, gpa, bytes);
                 if (run.finished) |old| old.deinit();
                 run.finished = event;
-                run.is_reading = false;
                 run.finish(&event.value.result);
             },
             .@"deps.catalog" => {
@@ -299,7 +301,6 @@ pub const Run = struct {
     /// Nothing will say how the run ended.
     pub fn lose(run: *Run) void {
         if (run.state.is_active() or run.state == .debouncing) run.state = .cancelled;
-        run.is_reading = false;
         if (run.dependency_state) |*one| one.value.state = .idle;
     }
 
@@ -314,6 +315,10 @@ pub const Run = struct {
         const probes = run.probes orelse return null;
         for (probes.value.probes) |*one| if (std.mem.eql(u8, one.probeId, probe_id)) return one;
         return null;
+    }
+
+    pub fn is_reading(run: *const Run) bool {
+        return run.state.is_active() and run.reading_id.items.len > 0 and run.is_current(run.reading_id.items);
     }
 
     pub fn result(run: *const Run) ?*const wire.Result {
@@ -469,6 +474,22 @@ test "a run from its start to its end" {
         \\{"type":"probe.catalog","documentVersion":2,"probes":[{"probeId":"q"}]}
     );
     try testing.expectEqual(0, run.values.items.len);
+}
+
+test "a program that reads: the server says it before the run starts" {
+    var run: Run = .init(testing.allocator);
+    defer run.deinit();
+    for ([_][]const u8{ "a", "b" }) |id| {
+        var room: [256]u8 = undefined;
+        try say(&run, 1, try std.fmt.bufPrint(&room, "{{\"type\":\"stdin.open\",\"documentVersion\":1,\"runId\":\"{s}\"}}", .{id}));
+        try testing.expect(!run.is_reading());
+        for ([_][]const u8{ "instrumenting", "running" }) |state| {
+            try say(&run, 1, try std.fmt.bufPrint(&room, "{{\"type\":\"run.state\",\"documentVersion\":1,\"runId\":\"{s}\",\"state\":\"{s}\"}}", .{ id, state }));
+            try testing.expect(run.is_reading());
+        }
+        try say(&run, 1, try std.fmt.bufPrint(&room, "{{\"type\":\"run.state\",\"documentVersion\":1,\"runId\":\"{s}\",\"state\":\"succeeded\"}}", .{id}));
+        try testing.expect(!run.is_reading());
+    }
 }
 
 test "problems: a run takes its own away, and each one is seen once" {

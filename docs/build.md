@@ -24,8 +24,10 @@ Nobody changes what is in `deps/`. What they lack is in `gaps.md`.
 
 ```sh
 zig build               # zig-out/bin/atomis
-zig build test          # every test that needs no server
-zig build -Drelease=true
+zig build core          # the tests of what needs no window: seconds
+zig build test          # the window, without a screen
+zig build server        # the real server of Atomis, with `-Dserver=<path>` if it is in another place
+zig build -Doptimize=ReleaseFast
 ```
 
 The computer is shared, so a heavy command goes with a limit:
