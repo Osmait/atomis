@@ -108,6 +108,8 @@ pub const Model = struct {
     /// Of `vim.zig`, or zero while its keys are the usual ones.
     vim_window: u32 = 0,
     uses_tabs: bool = false,
+    extension_room: [12]u8 = undefined,
+    extension_count: u8 = 0,
     /// The next reserve, if undo needs it.
     room: u64 = room_bytes,
     view: ?*c.blk_view = null,
@@ -138,8 +140,18 @@ pub const Model = struct {
     /// The room of `guides_of`.
     guides: [guides_max]c.blk_guide = undefined,
 
+    /// Without its dot. Empty if it is too long to be one that is known.
+    pub fn extension(model: *const Model) []const u8 {
+        return model.extension_room[0..model.extension_count];
+    }
+
     /// It has to be closed also if this fails.
     pub fn open(model: *Model, path: []const u8, text: []const u8) !void {
+        const dotted = std.fs.path.extension(path);
+        if (dotted.len > 1 and dotted.len - 1 <= model.extension_room.len) {
+            model.extension_count = @intCast(dotted.len - 1);
+            @memcpy(model.extension_room[0..model.extension_count], dotted[1..]);
+        }
         var document = sized(c.blk_document_options);
         document.flags = c.BLK_DOCUMENT_REPLACES_INVALID;
         document.allocator = allocator;
@@ -636,11 +648,27 @@ pub const Model = struct {
         return @ceil(24 + digits * letter + 26);
     }
 
+    pub fn lines_count(model: *const Model) u64 {
+        return c.blk_text_end(c.blk_document_text(model.document)).line + 1;
+    }
+
     pub fn end_of_line(model: *const Model, line: u64) u64 {
         var place: u64 = 0;
         const position: c.blk_position = .{ .line = line, .column = std.math.maxInt(u32) };
         _ = c.blk_text_position_find(c.blk_document_text(model.document), position, c.BLK_ENCODING_UTF8, &place);
         return place;
+    }
+
+    /// Its start, if it is longer than the room.
+    pub fn line_text(model: *const Model, line: u64, room: []u8) []const u8 {
+        const text = c.blk_document_text(model.document);
+        var start: u64 = 0;
+        const position: c.blk_position = .{ .line = line, .column = 0 };
+        if (c.blk_text_position_find(text, position, c.BLK_ENCODING_UTF8, &start) != c.BLK_OK) return "";
+        const bytes = @min(model.end_of_line(line) -| start, room.len);
+        var size: u64 = 0;
+        if (c.blk_text_read(text, start, room.ptr, bytes, &size) != c.BLK_OK) return "";
+        return room[0..size];
     }
 
     /// How wide the longest line that was seen is, in pixels.

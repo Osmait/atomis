@@ -11,6 +11,8 @@ const Files = @import("files.zig").Files;
 const model_zig = @import("model.zig");
 const Model = model_zig.Model;
 const Popup = @import("popup.zig").Popup;
+const peek_zig = @import("peek.zig");
+const settings = @import("settings.zig");
 const vim_zig = @import("vim.zig");
 const Vim = vim_zig.Vim;
 const overlay_zig = @import("overlay.zig");
@@ -56,6 +58,10 @@ pub const Code = struct {
         model: *Model,
         /// Of `Files`. Null with the usual keys.
         vim: ?*Vim = null,
+        /// The value that is looked at inside, and whether it is of this file. Of the page.
+        peek: ?*const peek_zig.Peek = null,
+        /// Of the page.
+        leader: ?*const vim_zig.Leader = null,
         /// What the last run and the servers say of each line. It is of the page.
         overlay: *const Overlay,
     },
@@ -95,6 +101,12 @@ pub const Code = struct {
         on_glyph: ?gpuzi.HandlerOf(u32) = null,
         /// A click on a note: the line and which one.
         on_note: ?gpuzi.HandlerOf(Pressed) = null,
+        /// `peek_zig.press_close` and the others.
+        on_peek: ?gpuzi.HandlerOf(u32) = null,
+        /// The line of the value that is looked at inside, from 1. Zero is none in this file.
+        peek_line: u32 = 0,
+        /// The leader, or a key after it. Zero is a leader that is not a letter.
+        on_leader: ?gpuzi.HandlerOf(u32) = null,
     };
 
     pub const Pressed = packed struct(u64) { line: u32, note: u32 };
@@ -207,7 +219,7 @@ pub const Code = struct {
             if (help.is_open()) c.blk_completion_cancel(help.completion);
             if (help.arguments.state().count > 0) c.blk_signatures_cancel(help.arguments.signatures);
             const is_normal = if (vim.state(code.data.model)) |now| now.mode == c.BLK_VIM_NORMAL and now.keys.text_bytes == 0 else true;
-            if (is_normal and (help.is_telling or code.data.model.find.is_open)) return false;
+            if (is_normal and (help.is_telling or code.data.model.find.is_open or code.state.peek_line > 0)) return false;
         }
         if (code.press_vim(context, vim, key) == .used) return true;
         // Out of Insert mode nothing else writes.
@@ -219,7 +231,25 @@ pub const Code = struct {
 
     fn write_in_vim(code: *Code, context: *Context, vim: *Vim, text: []const u8) void {
         var letters = (std.unicode.Utf8View.init(text) catch return).iterator();
-        while (letters.nextCodepoint()) |letter| _ = code.press_vim(context, vim, letter);
+        while (letters.nextCodepoint()) |letter| {
+            if (code.data.leader) |leader| if (leader.takes(letter) and vim.is_at_rest(code.data.model)) {
+                if (code.state.on_leader) |handler| context.tell(handler.with(@as(u32, letter)));
+                continue;
+            };
+            _ = code.press_vim(context, vim, letter);
+        }
+    }
+
+    /// The leader may be a key that writes nothing, as F5.
+    pub fn hear_key(code: *Code, context: *Context, struck: gpuzi.Struck) void {
+        const leader = code.data.leader orelse return;
+        const vim = code.data.vim orelse return;
+        if (struck.what != .press or code.state.box != null or leader.name.len < 2) return;
+        if (struck.modifiers.ctrl or struck.modifiers.alt or !vim.is_at_rest(code.data.model)) return;
+        var room: [12]u8 = undefined;
+        const name = settings.name_of_key(struck, &room) orelse return;
+        if (!std.mem.eql(u8, name, leader.name)) return;
+        if (code.state.on_leader) |handler| context.tell(handler.with(@as(u32, 0)));
     }
 
     /// The cursor is seen. After a long jump it is in the middle, with what is around it.
@@ -416,6 +446,8 @@ pub const Code = struct {
         } else if (model.help.arguments.state().count > 0) {
             c.blk_signatures_cancel(model.help.arguments.signatures);
             code.redraw(context);
+        } else if (code.state.peek_line > 0) {
+            code.press_peek(context, peek_zig.press_close);
         } else if (model.find.is_open) {
             if (code.state.on_escape) |handler| context.tell(handler);
         } else if (model.selected().len > 1) {
@@ -584,6 +616,11 @@ pub const Code = struct {
         if (code.state.on_note) |handler| context.tell(handler.with(pressed));
     }
 
+    pub fn press_peek(code: *Code, context: *Context, what: u32) void {
+        if (what == std.math.maxInt(u32)) return;
+        if (code.state.on_peek) |handler| context.tell(handler.with(what));
+    }
+
     pub fn tick_hover(code: *Code, context: *Context, turn: u32) void {
         const model = code.data.model;
         if (turn != code.state.hover_turn or model.help.is_open() or code.state.is_covered) return;
@@ -663,6 +700,7 @@ pub const Code = struct {
                 .takes_focus = true,
                 .measures_size = true,
                 .on_text = context.on(.write),
+                .on_key = context.on(.hear_key),
                 .on_drag = context.on(.point),
                 .on_wheel = context.on(.wheel),
                 .wheel_modifiers = null,
@@ -672,6 +710,7 @@ pub const Code = struct {
         }, .{ .count = count, .row_height = row_high() });
         var marks_room: [vim_zig.matches_max]vim_zig.Mark = undefined;
         const caret = code.caret_of_vim();
+        const sought = if (code.data.vim) |vim| vim.letter_sought(model) else 0;
         const marks = code.marks_of_vim(@intCast(range.first), @intCast(range.end), &marks_room);
         // The list describes some rows more than the ones that are seen. All of them are in one frame
         // unless they are too many for it.
@@ -690,6 +729,7 @@ pub const Code = struct {
             row.hover_row = code.state.hover_row;
             row.caret = caret;
             row.marks = marks;
+            row.sought = sought;
             const start = next;
             for (frame.rows[0..frame.rows_count], 0..) |*one, index| {
                 if (one.row < start or one.row != next or one.row >= range.end) continue;
@@ -712,6 +752,7 @@ pub const Code = struct {
         }
         builder.close();
         if (is_ready) try code.add_sticky(context, builder);
+        if (is_ready) try code.add_peek(context, builder, size);
         if (is_ready) try code.add_popup(context, builder, size);
         if (is_ready) try code.add_arguments(context, builder);
         builder.close();
@@ -787,6 +828,29 @@ pub const Code = struct {
         const position: c.blk_position = .{ .line = line, .column = 0 };
         _ = c.blk_text_position_find(text, position, c.BLK_ENCODING_UTF8, &start);
         code.go_to(context, start);
+    }
+
+    /// Under the line of its value, or over it if there is no room below.
+    fn add_peek(code: *const Code, context: *const Context, builder: *gpuzi.Builder, size: [2]f32) !void {
+        const peek = code.data.peek orelse return;
+        const model = code.data.model;
+        if (code.state.peek_line == 0 or code.state.peek_line > model.lines_count()) return;
+        const scroll = context.scroll_of(code.list_key()) orelse return;
+        const end = model.end_of_line(code.state.peek_line - 1);
+        const top: f32 = @floatCast(@as(f64, @floatFromInt(model.box_of(end).top)) - scroll[1]);
+        if (top < -row_high() or top >= size[1]) return;
+        const high = if (context.size_of(peek_zig.box_key)) |own| own[1] else 200;
+        const below = top + row_high() + 2;
+        const is_above = below + high > size[1] and top - high - 2 >= 0;
+        var room: [1024]u8 = undefined;
+        try peek_zig.describe(peek, model.line_text(code.state.peek_line - 1, &room), context, builder, .{
+            .position = .absolute,
+            .inset = .{
+                .left = .{ .points = model.gutter() },
+                .top = .{ .points = top_space + if (is_above) top - high - 2 else @min(below, @max(size[1] - high, 0)) },
+            },
+            .width = .{ .points = @max(280, size[0] - model.gutter() - 30) },
+        });
     }
 
     /// Below the cursor, or above it if it does not fit there.
@@ -885,6 +949,8 @@ const Row = struct {
     hover_row: ?u32 = null,
     caret: ?Caret = null,
     marks: []const vim_zig.Mark = &.{},
+    /// The letter of `f` and the others, which is seen wherever it is.
+    sought: u21 = 0,
     /// How far the text is moved to the left, and how much of it is seen.
     left: f32 = 0,
     room: f32 = 0,
@@ -934,6 +1000,7 @@ const Row = struct {
         try row.add_marks_of_vim(builder);
         try row.add_selections(builder);
         try row.add_letters(builder);
+        if (row.sought != 0) try row.add_sought(builder);
         try row.add_problems(builder);
         try row.add_caret(builder);
         for (row.frame.cursors[0..row.frame.cursors_count]) |cursor| {
@@ -1197,6 +1264,24 @@ const Row = struct {
                 try row.add_run(builder, row.x_of(run_start), run_start, end, &piece, &parts);
             }
             run_start = end;
+        }
+    }
+
+    /// Each letter that `;` could go to, over itself with another colour. The one of the cursor is seen
+    /// already.
+    fn add_sought(row: *const Row, builder: *gpuzi.Builder) !void {
+        var room: [4]u8 = undefined;
+        const letter = room[0 .. std.unicode.utf8Encode(row.sought, &room) catch return];
+        if (letter[0] <= ' ') return;
+        const text_of = row.text();
+        var at, const last = row.bytes_seen();
+        while (std.mem.findPos(u8, text_of[0..last], at, letter)) |found| {
+            at = @intCast(found + letter.len);
+            const x = row.x_of(@intCast(found));
+            if (row.caret) |caret| if (caret.box.row == row.own().row and @as(f32, @floatFromInt(caret.box.left)) == x) continue;
+            const part: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(letter.len), .is_underlined = true, .family = look.family(.bold) };
+            try row.add_box(builder, x, row.x_of(at) - x, look.now.editor);
+            try add_text(builder, x - row.left, letter, &.{part}, text_style(look.now.p.yellow));
         }
     }
 

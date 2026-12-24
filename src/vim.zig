@@ -25,8 +25,7 @@ pub fn slice_of(piece: c.blk_piece) []const u8 {
     return if (piece.text_bytes == 0) "" else piece.text[0..piece.text_bytes];
 }
 
-/// What a name after `<Plug>` runs, and the keys that have it: the ones of Neovim, and `gd`, `gh` and
-/// the ones of folds and of tabs.
+/// What a name after `<Plug>` runs, and the keys that have it: the ones of Atomis, and some of Neovim.
 const Plug = struct { name: [:0]const u8, keys: []const []const u8, run: commands.Run };
 
 fn fold(name: [:0]const u8, keys: []const []const u8, kind: u32) Plug {
@@ -36,9 +35,9 @@ fn fold(name: [:0]const u8, keys: []const []const u8, kind: u32) Plug {
 const plugs = [_]Plug{
     .{ .name = "definition", .keys = &.{ "gd", "<C-]>" }, .run = .{ .action = .definition } },
     .{ .name = "words", .keys = &.{ "K", "gh" }, .run = .{ .action = .show_words } },
-    .{ .name = "references", .keys = &.{"grr"}, .run = .{ .order = .references } },
-    .{ .name = "rename", .keys = &.{"grn"}, .run = .{ .order = .rename } },
-    .{ .name = "fixes", .keys = &.{"gra"}, .run = .{ .order = .fixes } },
+    // The ones of Neovim after `gr` would make it wait, and here it is of Atomis.
+    .{ .name = "references", .keys = &.{"gr"}, .run = .{ .order = .references } },
+    .{ .name = "run", .keys = &.{"ZZ"}, .run = .{ .order = .run } },
     .{ .name = "symbols", .keys = &.{"gO"}, .run = .{ .order = .quick_symbol } },
     .{ .name = "problem-next", .keys = &.{"]d"}, .run = .{ .action = .problem_next } },
     .{ .name = "problem-previous", .keys = &.{"[d"}, .run = .{ .action = .problem_previous } },
@@ -51,6 +50,38 @@ const plugs = [_]Plug{
     fold("fold-close-all", &.{"zM"}, c.BLK_FOLDS_DO_FOLD_ALL),
     fold("fold-next", &.{"zj"}, c.BLK_FOLDS_DO_GO_NEXT),
     fold("fold-previous", &.{"zk"}, c.BLK_FOLDS_DO_GO_PREVIOUS),
+};
+
+/// What Blinky has for the pairs and for the comments, with the keys of Atomis. `gc` is also an
+/// operator, as in Neovim.
+const owned = [_]struct { u32, []const u8, []const u8 }{
+    .{ c.BLK_VIM_MAP_NORMAL, "gsw", "<Plug>(surround-add)iw" },
+    .{ c.BLK_VIM_MAP_NORMAL, "gss", "<Plug>(surround-line)" },
+    .{ c.BLK_VIM_MAP_NORMAL, "gsd", "<Plug>(surround-delete)" },
+    .{ c.BLK_VIM_MAP_NORMAL, "gsc", "<Plug>(surround-change)" },
+    .{ c.BLK_VIM_MAP_VISUAL, "gs", "<Plug>(surround-visual)" },
+    .{ c.BLK_VIM_MAP_NORMAL, "gcc", "<Plug>(comment-line)" },
+    .{ c.BLK_VIM_MAP_NORMAL | c.BLK_VIM_MAP_VISUAL, "gc", "<Plug>(comment)" },
+};
+/// Keys that are of the editor in any mode: select all, copy, paste and cut.
+const keys_of_editor = [_][]const u8{ "<C-a>", "<C-c>", "<C-v>", "<C-x>" };
+
+/// The key before others, that Atomis calls the leader. The page writes it, and the text reads it
+/// before each letter.
+pub const Leader = struct {
+    name: []const u8 = " ",
+    /// It was pressed, and the next key is for the page.
+    is_waiting: bool = false,
+    /// With one file only, `H` and `L` are the ones of Vim.
+    has_tabs: bool = false,
+
+    pub fn takes(leader: *const Leader, letter: u21) bool {
+        if (leader.is_waiting) return true;
+        if (leader.has_tabs and (letter == 'H' or letter == 'L')) return true;
+        var room: [4]u8 = undefined;
+        const count = std.unicode.utf8Encode(letter, &room) catch return false;
+        return std.mem.eql(u8, leader.name, room[0..count]);
+    }
 };
 
 pub fn plug_of(name: []const u8) ?commands.Run {
@@ -134,6 +165,8 @@ pub const Vim = struct {
     /// The last key was CTRL-O in Normal mode, and whether the file had no place before.
     is_back: bool = false,
     is_out: bool = false,
+    /// The letter that `f`, `t` and the others went to, while only `;` and `,` came after it.
+    sought: u21 = 0,
 
     pub fn start() !Vim {
         var options = sized(c.blk_vim_options);
@@ -151,6 +184,11 @@ pub const Vim = struct {
                 try model_zig.check(c.blk_vim_map(engine, modes, piece_of(keys), piece_of(name)));
             }
         }
+        for (owned) |one| try model_zig.check(c.blk_vim_map(engine, one[0], piece_of(one[1]), piece_of(one[2])));
+        for (keys_of_editor) |keys| {
+            try model_zig.check(c.blk_vim_unmap(engine, modes | c.BLK_VIM_MAP_OWN, piece_of(keys)));
+        }
+        try model_zig.check(c.blk_vim_unmap(engine, c.BLK_VIM_MAP_INSERT | c.BLK_VIM_MAP_OWN, piece_of("<C-c>")));
         return .{ .engine = engine.? };
     }
 
@@ -181,8 +219,14 @@ pub const Vim = struct {
     fn window_of(vim: *Vim, model: *Model) ?u32 {
         if (model.vim_window != 0) return model.vim_window;
         const result = c.blk_vim_window_open(vim.engine, model.document, model.editor, model.view, &model.vim_window);
-        if (result != c.BLK_OK) model.vim_window = 0;
-        return if (result == c.BLK_OK) model.vim_window else null;
+        if (result != c.BLK_OK) {
+            model.vim_window = 0;
+            return null;
+        }
+        var room: [80]u8 = undefined;
+        const line = std.fmt.bufPrint(&room, "setlocal commentstring={s}", .{comment_of(model.extension())}) catch unreachable;
+        _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+        return model.vim_window;
     }
 
     /// Before the file closes, or the keys are the usual ones again.
@@ -199,6 +243,7 @@ pub const Vim = struct {
         vim.is_back = which == c.BLK_VIM_CONTROL | 'o' and
             if (vim.state(model)) |now| now.mode == c.BLK_VIM_NORMAL else false;
         var is_unused: u32 = 0;
+        if (which != ';' and which != ',') vim.sought = 0;
         _ = c.blk_vim_key(vim.engine, window, which, now_ms, &is_unused);
         return if (is_unused == 1) .unused else .used;
     }
@@ -215,6 +260,19 @@ pub const Vim = struct {
         var found = sized(c.blk_vim_state);
         const result = c.blk_vim_state_get(vim.engine, model.vim_window, &found);
         return if (result == c.BLK_OK) found else null;
+    }
+
+    /// The letter that is marked in the text, or zero.
+    pub fn letter_sought(vim: *Vim, model: *const Model) u21 {
+        if (vim.sought == 0) return 0;
+        const now = vim.state(model) orelse return 0;
+        return if (now.mode == c.BLK_VIM_NORMAL) vim.sought else 0;
+    }
+
+    /// Whether a key is on its own: Normal mode, with no other one before it that waits.
+    pub fn is_at_rest(vim: *Vim, model: *const Model) bool {
+        const now = vim.state(model) orelse return false;
+        return now.mode == c.BLK_VIM_NORMAL and now.keys.text_bytes == 0;
     }
 
     pub fn is_inserting(vim: *Vim, model: *const Model) bool {
@@ -237,6 +295,7 @@ pub const Vim = struct {
         var event = sized(c.blk_vim_event);
         while (c.blk_vim_event_next(vim.engine, &event) == c.BLK_OK) {
             if (event.kind == c.BLK_VIM_EVENT_REQUEST) return event;
+            if (event.kind == c.BLK_VIM_EVENT_FIND) vim.sought = @truncate(event.letter);
             if (event.kind == c.BLK_VIM_EVENT_BELL and vim.is_back) vim.is_out = true;
         }
         return null;
@@ -293,6 +352,21 @@ pub const Vim = struct {
         return room[0..@min(count, matches_max)];
     }
 };
+
+/// How a comment is written in the files with an extension, as Vim wants it in its option.
+fn comment_of(extension: []const u8) []const u8 {
+    const Family = struct { []const u8, []const []const u8 };
+    const families = [_]Family{
+        .{ "#\\ %s", &.{ "py", "toml", "yaml", "yml", "sh", "rb", "txt", "cfg", "ini", "env", "mk", "cmake" } },
+        .{ "<!--\\ %s\\ -->", &.{ "html", "md", "xml", "svg" } },
+        .{ "/*\\ %s\\ */", &.{"css"} },
+        .{ "--\\ %s", &.{ "sql", "lua" } },
+    };
+    for (families) |family| for (family[1]) |one| {
+        if (std.ascii.eqlIgnoreCase(one, extension)) return family[0];
+    };
+    return "//\\ %s";
+}
 
 pub fn mode_name(mode: u32) []const u8 {
     return switch (mode) {

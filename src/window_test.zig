@@ -98,6 +98,15 @@ pub const Stage = struct {
         try stage.waits(1);
     }
 
+    /// Something that the server would say of a run.
+    pub fn tells(stage: *Stage, event: []const u8) !void {
+        const head = try wire.parse(wire.Head, gpa, event);
+        defer head.deinit();
+        const session = &stage.client.session.?;
+        try testing.expect(try stage.client.run.hear(&head.value, event, session.version, stage.client.now()));
+        stage.client.news += 1;
+    }
+
     /// Each run is a window of its own, which has the focus only after `focus_gained`. In one of the
     /// empty moments after each input it draws what changed.
     pub fn run(stage: *Stage, inputs: []const Input) !void {
@@ -255,4 +264,163 @@ test "a file of the tree opens in a tab, and the last one that closes is the ent
     // A folder hides its files.
     try stage.clicks("lib");
     try testing.expect(!stage.sees("lib/util.rs"));
+}
+
+/// With the keys of Vim, which are the ones of Atomis.
+fn with_vim(stage: *Stage, files: []const [2][]const u8) !void {
+    try stage.offline("py", files);
+    stage.client.preferences.now.vim = true;
+    try stage.hears();
+    try stage.expect_seen("NORMAL");
+}
+
+test "the leader goes to the tree and to the terminal, and hides them" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 2\n" } });
+    defer stage.deinit();
+    try stage.write(" ");
+    try stage.expect_seen("LEADER");
+    try stage.write("e");
+    try stage.expect_seen("TREE");
+    try stage.write(" e");
+    try testing.expect(!stage.sees("b.py"));
+    try stage.expect_seen("NORMAL");
+    try stage.write(" h");
+    try stage.expect_seen("b.py");
+    try stage.expect_seen("TREE");
+    // Down is by the name, and Enter goes to its text.
+    try stage.write("kj");
+    try stage.write(" l");
+    try stage.expect_seen("NORMAL");
+    try stage.write(" l");
+    try stage.expect_seen("TERMINAL");
+    try stage.write(" t");
+    try testing.expect(!stage.client.local.layout.termOpen);
+    try stage.write(" ");
+    try stage.waits(1_600);
+    try testing.expect(!stage.sees("LEADER"));
+    // Another key after it does nothing, and in Insert mode it is a letter.
+    try stage.write(" x");
+    try expect_text(stage.model(), "one = 1\n");
+    try stage.write("i ");
+    try expect_text(stage.model(), " one = 1\n");
+}
+
+test "a leader may be another key, and one that writes nothing" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "one = 1\n" }});
+    defer stage.deinit();
+    stage.client.preferences.now.appearance.leader = .of(",");
+    try stage.hears();
+    try stage.write(",e");
+    try stage.expect_seen("TREE");
+    try stage.press("escape");
+    stage.client.preferences.now.appearance.leader = .of("F5");
+    try stage.hears();
+    try stage.press("f5");
+    try stage.expect_seen("LEADER");
+    try stage.write("e");
+    try stage.expect_seen("TREE");
+}
+
+test "H and L go to the tab beside, and leader o leaves only one" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 2\n" }, .{ "c.py", "c = 3\n" } });
+    defer stage.deinit();
+    try stage.clicks("b.py");
+    try stage.clicks("c.py");
+    try testing.expectEqual(3, stage.files.list.items.len);
+    try stage.write("H");
+    try testing.expectEqualStrings("b.py", stage.files.current().path);
+    try stage.write("LL");
+    try testing.expectEqualStrings("main.py", stage.files.current().path);
+    try stage.write(" o");
+    try testing.expectEqual(1, stage.files.list.items.len);
+    try testing.expectEqualStrings("main.py", stage.files.current().path);
+    try expect_text(stage.model(), "one = 1\n");
+}
+
+test "pairs go around a word, a line and a selection, and change and go away" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "  one two\n" }});
+    defer stage.deinit();
+    try stage.write("wgsw\"");
+    try expect_text(stage.model(), "  \"one\" two\n");
+    try stage.write("gsc\"(");
+    try expect_text(stage.model(), "  ( one ) two\n");
+    try stage.write("u");
+    try expect_text(stage.model(), "  \"one\" two\n");
+    try stage.write("gsd\"");
+    try expect_text(stage.model(), "  one two\n");
+    try stage.write("gssb");
+    try expect_text(stage.model(), "  (one two)\n");
+    try stage.write("ugg0wvegs]");
+    try expect_text(stage.model(), "  [one] two\n");
+}
+
+test "the other keys of Atomis for Vim" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "a = 'xaxa'\nb = 2\n" }});
+    defer stage.deinit();
+    try stage.write("gcc");
+    try expect_text(stage.model(), "# a = 'xaxa'\nb = 2\n");
+    try stage.write("gcc");
+    try stage.write("Vjgc");
+    try expect_text(stage.model(), "# a = 'xaxa'\n# b = 2\n");
+    try stage.write("u");
+    try stage.write("gg0fx");
+    const vim = &stage.files.vim.?;
+    try testing.expectEqual('x', vim.letter_sought(stage.model()));
+    try stage.write(";");
+    try testing.expectEqual('x', vim.letter_sought(stage.model()));
+    try stage.write("l");
+    try testing.expectEqual(0, vim.letter_sought(stage.model()));
+    // Select all is of the editor in every mode.
+    try stage.press("ctrl+a");
+    try testing.expectEqual("a = 'xaxa'\nb = 2\n".len, stage.model().selected()[0].cursor);
+    try stage.expect_seen("VISUAL");
+    try stage.press("escape");
+    // Without a server that formats, it still leaves Insert mode.
+    try stage.write("i");
+    try stage.expect_seen("INSERT");
+    try stage.press("ctrl+s");
+    try stage.expect_seen("NORMAL");
+}
+
+test "a value opens to its bits, and they can be flipped without the program" {
+    var stage: Stage = undefined;
+    try stage.offline("c", &.{.{ "main.c", "int main(void) {\n    unsigned x = 5;\n    x <<= 1;\n    return 0;\n}\n" }});
+    defer stage.deinit();
+    const run = &stage.client.run;
+    for ([_][]const u8{
+        \\{"type":"run.state","runId":"r1","state":"instrumenting"}
+        ,
+        \\{"type":"probe.catalog","probes":[{"probeId":"p1","insertionByte":1},{"probeId":"p2","insertionByte":2}]}
+        ,
+        \\{"type":"probe_value","runId":"r1","probeId":"p1","path":"main.c","name":"x","line":2,"typeName":"unsigned","preview":"5","sequence":1,"count":1,"bits":8,"sizeBytes":1,"alignBytes":1}
+        ,
+        \\{"type":"probe_value","runId":"r1","probeId":"p2","path":"main.c","name":"x","line":3,"typeName":"unsigned","preview":"10","sequence":2,"count":1,"bits":8,"sizeBytes":1,"alignBytes":1}
+        ,
+    }) |event| try stage.tells(event);
+    try stage.hears();
+    try testing.expectEqual(2, run.values.items.len);
+    try stage.clicks("10 : unsigned");
+    try stage.expect_seen("inside x");
+    try stage.expect_seen("unsigned · 8 bits");
+    try stage.expect_seen("0x0A");
+    try stage.expect_seen("<<");
+    try stage.expect_seen("+0");
+    try stage.clicks("bit 0");
+    try stage.expect_seen("0x0B");
+    try stage.expect_seen("Restore the real value");
+    try testing.expect(!stage.sees("<<"));
+    try stage.clicks("Restore the real value");
+    try stage.expect_seen("0x0A");
+    try stage.press("escape");
+    try testing.expect(!stage.sees("inside x"));
+    // It closes when the text changes, as its line may be another one.
+    try stage.clicks("10 : unsigned");
+    try stage.expect_seen("inside x");
+    try stage.write("a");
+    try testing.expect(!stage.sees("inside x"));
 }

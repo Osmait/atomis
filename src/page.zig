@@ -14,6 +14,7 @@ const look = @import("look.zig");
 const panel = @import("panel.zig");
 const paths = @import("paths.zig");
 const quick_zig = @import("quick.zig");
+const peek_zig = @import("peek.zig");
 const settings = @import("settings.zig");
 const tree = @import("tree.zig");
 const ui_zig = @import("ui.zig");
@@ -225,7 +226,7 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     }
     const page = try ui.create(Page, .{
         .state = .{ .code = code, .fields = fields },
-        .data = .{ .files = files, .shown = shown, .fonts = fonts },
+        .data = .{ .files = files, .shown = shown, .fonts = fonts, .peek = .{ .run = &files.client.run } },
     });
     // They are made before the page, so each one hears of it here.
     {
@@ -241,6 +242,9 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
         state.on_escape = page.on(.close_find);
         state.on_press = page.on(.leave_quick);
         state.on_glyph = page.on(.press_glyph);
+        state.on_leader = page.on(.hear_leader);
+        state.on_note = page.on(.press_note);
+        state.on_peek = page.on(.press_peek);
         if (files.vim) |*vim| lease.value.data.vim = vim;
     }
     try hear_field(ui, fields.find, page.on(.written), page.on(.submit));
@@ -256,6 +260,14 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     try hear_field(ui, fields.input, page.on(.write_input), null);
     try hear_field(ui, fields.headers, page.on(.redraw), null);
     ui.show(page);
+    {
+        var own = ui.lease(page).?;
+        defer own.release();
+        var text = ui.lease(code).?;
+        defer text.release();
+        text.value.data.leader = &own.value.data.leader;
+        text.value.data.peek = &own.value.data.peek;
+    }
     ui.ask_focus(code, Code.key_of(model));
     var lease = ui.lease(page).?;
     defer lease.release();
@@ -305,6 +317,7 @@ pub const Page = struct {
         /// The entry whose place stays marked in the text.
         pinned_entry: ?u32 = null,
         has_leader: bool = false,
+        leader_timer: gpuzi.Timer = .none,
         /// What the pointer rests over.
         tip: u32 = 0,
         is_tip_shown: bool = false,
@@ -324,6 +337,8 @@ pub const Page = struct {
         /// The words that a field shows while it is empty, when they are not always the same.
         hint: []u8 = &.{},
         /// The theme and the letters that the fields have.
+        leader: vim_zig.Leader = .{},
+        peek: peek_zig.Peek,
         dressed: struct { palette: []const u8 = "", size: f32 = 0, font: u8 = 0 } = .{},
         /// The window was asked to close, which nobody can stop. A macro may go on until the next frame.
         is_leaving: bool = false,
@@ -335,6 +350,7 @@ pub const Page = struct {
         gpa.free(page.data.target);
         gpa.free(page.data.draft.base);
         gpa.free(page.data.hint);
+        gpa.free(page.data.peek.probe);
         // The files belong to `main`.
     }
 
@@ -384,6 +400,12 @@ pub const Page = struct {
         }
         page.follow_reading(context);
         page.follow_packages(context);
+        page.follow_peek(context);
+        page.data.leader = .{
+            .name = client.preferences.now.appearance.leader.slice(),
+            .is_waiting = page.state.has_leader,
+            .has_tabs = files.list.items.len > 1,
+        };
         const time = client.now();
         var wait = client.wait_ms();
         if (files.send_ms) |at| wait = @min(wait orelse std.math.maxInt(u64), at -| time);
@@ -525,7 +547,15 @@ pub const Page = struct {
             .references => page.open_quick(context, .references),
             .fixes => page.open_quick(context, .fixes),
             .rename => page.open_quick(context, .name),
-            .format => page.format(context),
+            .format => {
+                // From Insert mode the cursor would be left where nobody put it.
+                if (page.data.files.vim) |*vim| if (vim.state(page.model_of())) |now| if (now.mode != c.BLK_VIM_NORMAL) {
+                    var code = context.lease(page.state.code) orelse return;
+                    defer code.release();
+                    _ = code.value.press_vim(&code.context, vim, c.BLK_VIM_KEY_ESCAPE);
+                };
+                page.format(context);
+            },
             .next_file, .previous_file => {
                 page.data.files.step(order == .next_file);
                 page.show_file(context);
@@ -1054,6 +1084,56 @@ pub const Page = struct {
         page.settle(context);
     }
 
+    // The inside of a value -----------------------------------------------------------------------
+
+    /// The one that is open closes with a second press.
+    pub fn press_note(page: *Page, context: *Context, pressed: Code.Pressed) void {
+        defer page.settle(context);
+        const noted = page.data.shown.overlay.at(pressed.line) orelse return;
+        if (pressed.note >= noted.notes.items.len) return;
+        const probe = noted.notes.items[pressed.note].probe;
+        const peek = &page.data.peek;
+        const is_same = std.mem.eql(u8, probe, peek.probe);
+        page.close_peek();
+        if (is_same or probe.len == 0) return;
+        peek.probe = page.data.files.gpa.dupe(u8, probe) catch return;
+    }
+
+    pub fn press_peek(page: *Page, context: *Context, what: u32) void {
+        switch (what) {
+            peek_zig.press_close => page.close_peek(),
+            peek_zig.press_reset => page.data.peek.changed = null,
+            else => page.data.peek.flip(@intCast(what - peek_zig.press_bit)),
+        }
+        page.settle(context);
+    }
+
+    fn close_peek(page: *Page) void {
+        const peek = &page.data.peek;
+        page.data.files.gpa.free(peek.probe);
+        peek.probe = &.{};
+        peek.changed = null;
+    }
+
+    /// It goes away with its value, and when the text changes, as its line may be another one.
+    fn follow_peek(page: *Page, context: *Context) void {
+        const files = page.data.files;
+        const client = files.client;
+        const peek = &page.data.peek;
+        peek.format = client.preferences.now.format;
+        peek.language = client.active_language orelse client.language();
+        if (peek.probe.len > 0 and (client.run.is_stale or peek.value() == null)) page.close_peek();
+        const line = if (peek.value()) |value| line: {
+            const path = wire.path_of(value.path orelse files.entry(), files.entry());
+            break :line if (!files.is_empty() and std.mem.eql(u8, path, files.current().path)) value.line else 0;
+        } else 0;
+        var code = context.lease(page.state.code) orelse return;
+        defer code.release();
+        if (line == code.value.state.peek_line and line == 0) return;
+        code.value.state.peek_line = line;
+        code.context.notify();
+    }
+
     /// The text of something that is about to go away.
     fn keep_text(page: *Page, text: []const u8) ?[]const u8 {
         page.set_target(text);
@@ -1339,6 +1419,7 @@ pub const Page = struct {
     pub fn key_in_tree(page: *Page, context: *Context, struck: gpuzi.Struck) void {
         if (struck.what == .release or page.data.draft.kind != .none) return;
         if (struck.modifiers.ctrl or struck.modifiers.alt) return;
+        if (page.lead_with(context, struck)) return;
         const rows = page.data.shown.tree;
         const at = page.state.tree_at;
         const Known = enum { none, down, up, open, look, fold, leave };
@@ -1370,7 +1451,8 @@ pub const Page = struct {
     }
 
     pub fn key_in_panel(page: *Page, context: *Context, struck: gpuzi.Struck) void {
-        if (struck.what == .release) return;
+        if (struck.what == .release or struck.modifiers.ctrl or struck.modifiers.alt) return;
+        if (page.lead_with(context, struck)) return;
         const size = context.size_of(panel.list_key) orelse return;
         const scroll = context.scroll_of(panel.list_key) orelse return;
         const by: f64 = if (struck.is("j") or struck.is("down"))
@@ -1381,6 +1463,118 @@ pub const Page = struct {
         };
         context.scroll_to(panel.list_key, .{ 0, @max(scroll[1] + by, 0) });
         context.notify();
+    }
+
+    // The leader, and the parts of the window that have the keyboard -------------------------------
+
+    const leader_wait_ns = 1_500 * std.time.ns_per_ms;
+    const Zone = enum { text, tree, panel };
+
+    fn zone_of(context: *const Context) Zone {
+        const focus = context.focus() orelse return .text;
+        return if (focus.key == tree_key) .tree else if (focus.key == panel_key) .panel else .text;
+    }
+
+    /// From the text: the leader, a key after it, or `H` and `L`. Zero is a leader with a long name.
+    pub fn hear_leader(page: *Page, context: *Context, letter: u32) void {
+        defer page.settle(context);
+        var room: [4]u8 = undefined;
+        const name = if (letter == 0) page.data.leader.name else room[0 .. std.unicode.utf8Encode(@intCast(letter), &room) catch return];
+        _ = page.lead(context, name, .text);
+    }
+
+    /// The same from the tree or from the panel. False if the key is of them.
+    fn lead_with(page: *Page, context: *Context, struck: gpuzi.Struck) bool {
+        if (struck.what != .press) return false;
+        var room: [12]u8 = undefined;
+        const name = settings.name_of_key(struck, &room) orelse {
+            page.end_leader(context);
+            return false;
+        };
+        if (!page.lead(context, name, zone_of(context))) return false;
+        page.settle(context);
+        return true;
+    }
+
+    fn end_leader(page: *Page, context: *Context) void {
+        _ = context.timers().cancel(page.state.leader_timer);
+        page.state.leader_timer = .none;
+        page.state.has_leader = false;
+    }
+
+    pub fn forget_leader(page: *Page, context: *Context) void {
+        page.end_leader(context);
+        page.settle(context);
+    }
+
+    fn lead(page: *Page, context: *Context, name: []const u8, zone: Zone) bool {
+        const files = page.data.files;
+        const layout = &files.client.local.layout;
+        if (page.state.has_leader) {
+            page.end_leader(context);
+            if (name.len != 1) return false;
+            switch (std.ascii.toLower(name[0])) {
+                'e' => if (zone == .tree) page.hide_zone(context, "treeOpen") else page.go_to_tree(context),
+                't' => if (zone == .panel and layout.termOpen) page.hide_zone(context, "termOpen") else page.go_to_panel(context),
+                'h' => switch (zone) {
+                    .panel => page.go_to_text(context),
+                    .text => page.go_to_tree(context),
+                    .tree => {},
+                },
+                'l' => switch (zone) {
+                    .tree => page.go_to_text(context),
+                    .text => page.go_to_panel(context),
+                    .panel => {},
+                },
+                'o' => page.close_others(context),
+                else => return false,
+            }
+            return true;
+        }
+        if (std.mem.eql(u8, name, files.client.preferences.now.appearance.leader.slice())) {
+            page.state.has_leader = true;
+            page.state.leader_timer = context.timers().after(context.on(.forget_leader), leader_wait_ns) catch .none;
+            return true;
+        }
+        const is_next = std.mem.eql(u8, name, "L");
+        if ((!is_next and !std.mem.eql(u8, name, "H")) or files.list.items.len < 2) return false;
+        files.send(false);
+        files.step(is_next);
+        page.show_file(context);
+        if (zone != .text) context.ask_focus(if (zone == .tree) tree_key else panel_key);
+        return true;
+    }
+
+    fn hide_zone(page: *Page, context: *Context, comptime name: []const u8) void {
+        const client = page.data.files.client;
+        @field(client.local.layout, name) = false;
+        client.save_local();
+        page.go_to_text(context);
+    }
+
+    fn open_zone(page: *Page, comptime name: []const u8) void {
+        const client = page.data.files.client;
+        const layout = &client.local.layout;
+        if (@field(layout, name) and !layout.zen) return;
+        @field(layout, name) = true;
+        layout.zen = false;
+        client.save_local();
+    }
+
+    fn go_to_tree(page: *Page, context: *Context) void {
+        page.open_zone("treeOpen");
+        const path = page.data.files.current().path;
+        page.state.tree_at = for (page.data.shown.tree, 0..) |row, at| {
+            if (!row.is_folder and std.mem.eql(u8, row.path, path)) break @intCast(at);
+        } else 0;
+        page.set_box(context, null);
+        context.ask_focus(tree_key);
+    }
+
+    fn go_to_panel(page: *Page, context: *Context) void {
+        page.open_zone("termOpen");
+        page.set_box(context, null);
+        context.ask_focus(panel_key);
     }
 
     // The keys of Vim -----------------------------------------------------------------------------
