@@ -12,15 +12,18 @@ const Client = @import("client.zig").Client;
 const Files = @import("files.zig").Files;
 const Shown = @import("shown.zig").Shown;
 
+/// Out of the function, as a list that is made in it goes away with it.
+const entities = [_]std.meta.Elem(@FieldType(gpuzi.Ui.Options, "entities")){
+    .of(page_zig.Page, 1),
+    .of(@import("code.zig").Code, 1),
+    .of(@import("popup.zig").Popup, 1),
+    .of(gpuzi.TextField, page_zig.fields_count),
+    .of(gpuzi.TextArea, page_zig.areas_count),
+};
+
 pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
     return .{
-        .entities = &.{
-            .of(page_zig.Page, 1),
-            .of(@import("code.zig").Code, 1),
-            .of(@import("popup.zig").Popup, 1),
-            .of(gpuzi.TextField, page_zig.fields_count),
-            .of(gpuzi.TextArea, page_zig.areas_count),
-        },
+        .entities = &entities,
         // The threads only say that there is something, and one channel is enough for that.
         .sources = .{ .channels = &.{16} },
         .fonts = .{ .families = fonts.families },

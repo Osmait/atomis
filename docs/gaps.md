@@ -4,3 +4,29 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 
 | Library | What is missing | Where | Meanwhile |
 | --- | --- | --- | --- |
+| gpuzi | The families of fonts are given when the interface starts, and cannot change later | Settings, for a font that was just installed | All the fonts of Atomis are given at start, and a new one is seen the next time |
+| gpuzi | The rows of a list have one height | The inside of a value, which Atomis puts between two lines | It floats over the lines |
+| gpuzi | A list of rows does not scroll sideways | Long lines in the text and in the output | The text moves its own rows, and the output wraps its lines |
+| gpuzi | `Context.tell` stops the program when no handler is running | An entity that wants to tell another one while it draws | It waits for a timer of a moment |
+| gpuzi | An entity cannot be leased while one of its handlers runs | A dialog that changes the field that has the focus | The page changes it, and not the field |
+| gpuzi | There are 4 channels and 64 timers | Each socket and each process would have its channel | One channel says that there are news, and one inbox has them |
+| gpuzi | `on_key` hears a key, and cannot stop its shortcut | A leader that is also a key of the text, as Tab | The key does both things |
+| gpuzi | A dialog does not keep the focus inside | Settings, workspaces and the questions | `Escape` closes them, and a press outside too |
+| gpuzi | The hover of an element ends just before a press on it is heard | The menu of the right button over a value | The text remembers the last value under the mouse |
+| gpuzi | `HeadlessApp` gives what is drawn, and not its pixels | Tests that look at a picture | `ImageApp` draws it with the graphics card, in a step of its own |
+| Blinky | `gs` and `gc` are actions without keys | The pairs and the comments of the Vim of Atomis | `vim.zig` gives keys to the actions |
+| Blinky | `commentstring` is empty for every language | `gcc` | `vim.zig` sets it when a file opens |
+| Blinky | `hlsearch` and `incsearch` are off, while the Vim of Atomis has them on | A search | `vim.zig` turns them on |
+| Blinky | A column is counted in bytes, UTF-16 or UTF-32, and the compilers of Atomis have their own ways | The places of errors and tests | `language.zig` has the table of each language |
+| Blinky | The window example waits for one answer of a server, and forgets a question that is refused | rust-analyzer while it loads | `help.zig` asks again |
+
+## The server of Atomis
+
+It was not changed. What was seen, and what this app does:
+
+- **Zig sessions do not run here.** The server wants Zig 0.16 and this computer has 0.17.1. The app says it, and lets
+  somebody edit.
+- **Inside a session rust-analyzer does not know the macros of the library**, such as `vec!`, so what they give has no
+  hints. The same program outside of the session has them. Everything else that was asked works.
+- **Go, TypeScript and Python have no language server here**: `gopls`, `typescript-language-server` and `pyright` are
+  not installed. Their files have no help, and the app says it once.

@@ -9,3 +9,56 @@ Each one says what was chosen and why. The newest is at the end.
 3. **The network is written here, over the sockets of the system.** `net.zig` has the requests and `frames.zig` the
    WebSocket. Each one has a thread that leaves what it hears in one inbox and wakes the window with one channel, as
    gpuzi has four channels at most.
+
+## Shape of the program
+
+4. **One entity is the window, and one is the text.** `page.zig` hears everything, and the files around it (`tree`,
+   `bars`, `panel`, `drawer`, `views`, `dialogs`, `settings`) are functions that draw a part of it. A click is one
+   packed number, `Press`, as a handler of gpuzi carries 8 bytes.
+5. **The open files are `Files`, over `Client`.** `Client` talks with the server and knows no window, so it is tested
+   alone with the real server.
+6. **The app starts the server and finds it by itself**, beside the program or in the folder of Atomis next to this
+   one. `--server` and `--root` change that. If it does not start, the window says why and has a button to try again.
+7. **What only this window knows is in a folder of its own**: `$XDG_STATE_HOME/atomis-gpuzi/window.json` has the
+   layout and the last workspace. The preferences go to the server, in the keys that the web client uses.
+
+## Different from Atomis on purpose
+
+8. **The inside of a value floats under its line**, or over it if there is no room. Atomis makes room between two
+   lines. The rows of a list of gpuzi have one height, and this way the text does not move either.
+9. **The shortcuts say `Ctrl`** and not `⌘`, as this is for Linux.
+10. **The rows of the tree and of the workspaces always show their buttons.** Atomis shows them under the mouse, and
+    then somebody with the keyboard does not find them.
+11. **The caret does not blink**, so a window that nobody touches draws nothing.
+12. **What the state line says goes away after 6 seconds.**
+13. **When another device changed a file that has work of here, one button keeps the work of here.** Until then nothing
+    is lost: the text on the screen is the one of here.
+14. **A demo and a clean workspace are asked about first**, as in Atomis. The dialogs close when the session changes.
+15. **The bar of touch keys of a phone is not here.** This is a program for a computer, which has a keyboard. The
+    layout for a thin window is.
+16. **The minimap is not here**, as Atomis has it off. The first lines of a function stay at the top, which Blinky
+    gives for nothing.
+
+## Vim
+
+17. `gr` alone lists the references, as in Atomis, so `grr`, `grn` and `gra` of Neovim are not here. The rename is `F2`
+    and the fixes are `Alt+Enter`.
+18. The leader, and `Shift+H` and `Shift+L`, are only heard when Vim waits for nothing. In Atomis `f` and then a space
+    goes to the leader.
+19. `gc` works over a motion too, and `=` changes only the indentation. Formatting the file is `Ctrl+S`.
+20. `:q` closes the tab and `:qa` the window.
+21. The marks after `f` are only in the rows on the screen.
+
+## The network
+
+22. **What the server refuses while it is busy is asked again.** rust-analyzer answers with an error, or with null,
+    while it still reads its libraries. The app asks again every 300 ms for some seconds, and then says so.
+23. **The hints are asked again when a server ends some work**, as not every one says that they are others.
+24. **A request of the HTTP panel cannot leave its server**: a path with `.` or `..` is not sent, and the headers that
+    say how the message goes (`host`, `connection`, `content-length`, `transfer-encoding`) are written by the app.
+
+## What was copied
+
+25. The icons of Lucide and of the languages, and the programs of the demos, are copies of the ones of Atomis, with
+    their licences beside them.
+26. All the fonts that Atomis offers are given to gpuzi when it starts, and Settings says which ones are missing here.
