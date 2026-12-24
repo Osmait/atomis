@@ -692,9 +692,9 @@ pub const Page = struct {
             },
             .problem => {
                 if (what.at >= page.data.shown.problems.len) return;
-                const own = page.data.shown.problems[what.at].own;
-                const path = page.keep_text(wire.path_of(own.path, files.entry())) orelse return;
-                page.go_to_line(context, path, own.line, own.column);
+                const place = files.place_of(&page.data.shown.problems[what.at]);
+                const path = page.keep_text(place.path) orelse return;
+                page.go_to_line(context, path, place.line, place.column, place.encoding);
             },
             .confirm => page.answer_question(context),
             .refuse => page.state.question = .none,
@@ -705,7 +705,7 @@ pub const Page = struct {
                 if (what.at >= tests.len) return;
                 const one = &tests[what.at];
                 const path = page.keep_text(wire.path_of(one.path, files.entry())) orelse return;
-                page.go_to_line(context, path, page.line_now(path, one.line) orelse one.line, 1);
+                page.go_to_line(context, path, page.line_now(path, one.line) orelse one.line, 1, c.BLK_ENCODING_UTF8);
             },
             else => page.press_view(context, what) orelse page.press_dialog(context, what),
         }
@@ -856,7 +856,7 @@ pub const Page = struct {
             .route_source => {
                 if (what.at >= page.data.shown.routes.len) return;
                 const route = page.data.shown.routes[what.at];
-                page.go_to_line(context, page.keep_text(route.file) orelse return, route.line, 1);
+                page.go_to_line(context, page.keep_text(route.file) orelse return, route.line, 1, c.BLK_ENCODING_UTF8);
             },
             .send_http => client.send_http(.{
                 .path = context.read(page.state.fields.path).?.text(),
@@ -1207,16 +1207,16 @@ pub const Page = struct {
         const place = entries[at].place orelse return;
         page.state.pinned_entry = at;
         const path = page.keep_text(wire.path_of(place.path, files.entry())) orelse return;
-        page.go_to_line(context, path, page.line_now(path, place.line) orelse place.line, place.column);
+        page.go_to_line(context, path, page.line_now(path, place.line) orelse place.line, place.column, files.encoding_of(path, .probe));
         page.mark_entry(context, at);
     }
 
     /// The line and the column go from 1, as the server says them.
-    fn go_to_line(page: *Page, context: *Context, path: []const u8, line: u32, column: u32) void {
+    fn go_to_line(page: *Page, context: *Context, path: []const u8, line: u32, column: u32, encoding: u32) void {
         const files = page.data.files;
         files.leave_mark();
         files.open(path) catch return page.say("{s} is not in the workspace", .{path});
-        files.go_to_position(line -| 1, column -| 1, c.BLK_ENCODING_UTF16);
+        files.go_to_position(line -| 1, column -| 1, encoding);
         if (files.client.local.layout.termMax) {
             files.client.local.layout.termMax = false;
             files.client.save_local();

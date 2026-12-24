@@ -133,6 +133,17 @@ pub const Stage = struct {
         try stage.app.run(stage.ui.view(), &moments);
     }
 
+    /// The pointer goes to a place and stays there for a while.
+    pub fn rests(stage: *Stage, x: f32, y: f32, ms: u64) !void {
+        var moments: [10]gpuzi.testing.Moment = undefined;
+        for (&moments, 0..) |*moment, index| {
+            stage.time_ns += if (index == 5) ms * std.time.ns_per_ms else std.time.ns_per_ms;
+            moment.* = .{ .time_ns = stage.time_ns };
+            if (index == 1) moment.event = .{ .input = .{ .pointer_entered = .{ .x = x, .y = y } } };
+        }
+        try stage.app.run(stage.ui.view(), &moments);
+    }
+
     /// Keeps what is on the screen as a file of pixels, if the environment has a folder for them. A real
     /// graphics card draws it, so only the step `pictures` asks for it.
     pub fn picture(stage: *Stage, name: []const u8) !void {

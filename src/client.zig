@@ -705,7 +705,7 @@ pub const Client = struct {
         session.out.clearRetainingCapacity();
     }
 
-    fn hear_event(client: *Client, bytes: []const u8) !void {
+    pub fn hear_event(client: *Client, bytes: []const u8) !void {
         const gpa = client.gpa;
         const parsed = try wire.parse(wire.Head, gpa, bytes);
         defer parsed.deinit();

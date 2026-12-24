@@ -33,6 +33,8 @@ pub const File = struct {
     sent_content: u32 = 0,
     /// What `session.File.outside` was when the text was taken.
     outside: u32 = 0,
+    /// What `client.run.problems_news` was when its faults were marked.
+    faults_seen: ?u32 = null,
     /// Of the language servers, or null if none knows it.
     language: ?Language = null,
 
@@ -266,6 +268,7 @@ pub const Files = struct {
             one.sent_content = one.model.document_info().content;
         }
         files.send_ms = if (!waits) null else files.send_ms orelse time + large_wait_ms;
+        files.mark_faults();
         // A server that rested starts again with the next edit.
         files.help();
     }
@@ -334,6 +337,56 @@ pub const Files = struct {
             }
         }
         return all.items;
+    }
+
+    /// How a part of the server counts the letters of a line, for Blinky.
+    pub fn encoding_of(files: *const Files, path: []const u8, source: language_zig.Source) u32 {
+        const own = Language.of_path(path) orelse files.client.run_language orelse files.client.language();
+        return switch (language_zig.unit_of(own, source)) {
+            .bytes => c.BLK_ENCODING_UTF8,
+            .utf16 => c.BLK_ENCODING_UTF16,
+            .code_points => c.BLK_ENCODING_UTF32,
+        };
+    }
+
+    /// Where a problem starts now. Its line may have moved since the run that says it.
+    pub fn place_of(files: *const Files, problem: *const run_zig.Problem) struct { path: []const u8, line: u32, column: u32, encoding: u32 } {
+        const path = wire.path_of(problem.own.path, files.entry());
+        const file = if (files.client.session) |*session| session.find(path) else null;
+        const line = if (file) |one| one.moves.now_of(problem.version, problem.own.line) orelse problem.own.line else problem.own.line;
+        return .{ .path = path, .line = line, .column = problem.own.column, .encoding = files.encoding_of(path, .{ .diagnostic = problem.owner }) };
+    }
+
+    /// A wave under what the compiler and the program say, in the files that are open.
+    fn mark_faults(files: *Files) void {
+        const run = &files.client.run;
+        for (files.list.items) |one| {
+            if (one.faults_seen == run.problems_news) continue;
+            one.faults_seen = run.problems_news;
+            const model = &one.model;
+            model.help.forget_faults();
+            const text = c.blk_document_text(model.document);
+            for (run.problems.items) |*group| for (group.own.value.diagnostics) |*own| {
+                const place = files.place_of(&.{ .owner = group.own.value.owner, .version = group.version, .own = own });
+                if (!std.mem.eql(u8, place.path, one.path)) continue;
+                const start = byte_at(text, place.line, place.column, place.encoding) orelse continue;
+                const end = if (own.endColumn) |column| byte_at(text, place.line + (own.endLine orelse own.line) -| own.line, column, place.encoding) else null;
+                model.help.add_fault(model, start, end, switch (own.severity) {
+                    .@"error" => 4,
+                    .warning => 3,
+                    .information => 2,
+                    .hint => 1,
+                }) catch return;
+            };
+        }
+    }
+
+    /// The line and the column go from 1.
+    fn byte_at(text: ?*const c.blk_text, line: u32, column: u32, encoding: u32) ?u64 {
+        var place: u64 = 0;
+        const position: c.blk_position = .{ .line = line -| 1, .column = column -| 1 };
+        const result = c.blk_text_position_find(text, position, encoding, &place);
+        return if (result == c.BLK_OK) place else null;
     }
 
     fn code_of(arena: Allocator, json: []const u8) ?std.json.Value {

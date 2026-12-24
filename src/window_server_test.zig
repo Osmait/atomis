@@ -1,6 +1,7 @@
 //! The whole window with the real server of Atomis, without a screen.
 const std = @import("std");
 const gpuzi = @import("gpuzi");
+const c = @import("blinky");
 const places = @import("test_places.zig");
 const client_zig = @import("client.zig");
 const window = @import("window_test.zig");
@@ -328,6 +329,59 @@ test "clangd: what a name is, where it is, its other names, proposals, hints, fi
     try wait_text(&stage, "int total = add(1, 2);");
 }
 
+fn has_arguments(stage: *Stage) bool {
+    return help_of(stage).arguments.state().count > 0;
+}
+
+test "clangd: F12 and ctrl with a press, the arguments of a call, and a proposal with stops" {
+    try places.takes("window_clangd");
+    var stage: Stage = undefined;
+    try stage.init("window-clangd-more");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .c, .files = &.{.{ .path = "main.c", .source =
+        \\static int add(int first, int second) { return first + second; }
+        \\
+        \\int main(void) {
+        \\    return add(1, 2);
+        \\}
+        \\
+    }} });
+    try wait_server(&stage, has_server);
+    try own.write("4Gfa");
+    try own.press("f12");
+    while (line_now(&stage) != 1) try stage.step();
+    // The first letter of `add` in the fourth line.
+    const model = own.model();
+    const x = 238 + model.gutter() + 11.5 * model.letter;
+    const y = 39 + @import("code.zig").top_space + 3.5 * @as(f32, @floatFromInt(@import("look.zig").now.row));
+    try own.run(&.{ .{ .modifiers_changed = .{ .ctrl = true } }, .{ .pointer_entered = .{ .x = x, .y = y } }, .{ .button_pressed = .left }, .{ .button_released = .left }, .{ .modifiers_changed = .{} } });
+    try testing.expectEqual(1, model.selected().len);
+    const end = own.client.now() + 20_000;
+    while (line_now(&stage) != 1) {
+        if (own.client.now() > end) return error.TooLate;
+        try stage.step();
+    }
+    try own.write("4GOadd(");
+    try wait_server(&stage, has_arguments);
+    try own.press("escape");
+    try own.press("escape");
+    try testing.expect(!has_arguments(&stage));
+    try own.write("ccad");
+    try own.press("ctrl+space");
+    try wait_server(&stage, has_proposals);
+    try own.press("enter");
+    try wait_text(&stage, "add(int first, int second)\n    return");
+    // The first stop is selected: what is written takes its place, and Tab goes to the next one.
+    try own.write("7");
+    try own.press("tab");
+    try own.write("8");
+    try wait_text(&stage, "add(7, 8)\n    return");
+    try own.press("tab");
+    try own.write(";");
+    try wait_text(&stage, "add(7, 8);\n    return");
+}
+
 // The confined rust-analyzer of a session does not know the macros of the library, such as `vec!`.
 test "rust-analyzer: hints, what a name is, proposals and format" {
     try places.takes("window_rust");
@@ -452,6 +506,46 @@ test "pictures of the window, to look at" {
     try own.write("demo");
     try own.press("enter");
     try own.picture("demos");
+}
+
+test "an error of Python is where its letter is, after an accent and a face" {
+    try places.takes("window_run");
+    var stage: Stage = undefined;
+    try stage.init("window-columns");
+    defer stage.deinit();
+    const own = &stage.own;
+    const source = "x = 1\ns = 'é😀' $\n";
+    try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = source }} });
+    const end = own.client.now() + 20_000;
+    while (help_of(&stage).faults.items.len == 0) {
+        if (own.client.now() > end) return error.TooLate;
+        try stage.step();
+    }
+    const place = std.mem.find(u8, source, "$").?;
+    try testing.expectEqual(place, help_of(&stage).problem_from(0, true).?);
+    try own.press("ctrl+shift+m");
+    try own.press("enter");
+    try testing.expectEqual(place, own.model().selected()[0].cursor);
+    // The bar counts in UTF-16, as the one of Atomis: the face is two.
+    try own.expect_seen("2:11");
+    // The compilers too, which count in bytes and in characters.
+    const cases = [_]struct { @import("language.zig").Language, []const u8, []const u8 }{
+        .{ .c, "main.c", "int main(void) {\n    const char *s = \"é😀\"; int x = nothere;\n    return x + !s;\n}\n" },
+        .{ .rust, "main.rs", "fn main() {\n    let s = \"é😀\"; let x = nothere;\n    println!(\"{s}{x}\");\n}\n" },
+    };
+    for (cases) |case| {
+        try stage.seed(&.{ .language = case[0], .files = &.{.{ .path = case[1], .source = case[2] }} });
+        const last = own.client.now() + 20_000;
+        while (help_of(&stage).faults.items.len == 0) {
+            if (own.client.now() > last) return error.TooLate;
+            try stage.step();
+        }
+        const mark = help_of(&stage).faults.items[0];
+        var where = std.mem.zeroes(c.blk_decoration_options);
+        where.size = @sizeOf(c.blk_decoration_options);
+        try testing.expectEqual(c.BLK_OK, c.blk_decorations_get(help_of(&stage).marks, mark, &where));
+        try testing.expectEqual(std.mem.find(u8, case[2], "nothere").?, where.start);
+    }
 }
 
 test "a language server that cannot start is not started for ever" {

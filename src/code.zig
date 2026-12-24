@@ -144,7 +144,8 @@ pub const Code = struct {
 
     /// Something changed the text, the cursors or the folds.
     pub fn changed(code: *Code, context: *Context) void {
-        if (code.data.vim) |vim| vim.follow(code.data.model, false);
+        // The stop of a snippet is selected to be written over, and Vim would go to Visual with it.
+        if (code.data.vim) |vim| if (!code.is_at_stop(vim)) vim.follow(code.data.model, false);
         code.follow(context);
         code.reveal(context);
         code.redraw(context);
@@ -198,11 +199,36 @@ pub const Code = struct {
     pub fn press_vim(code: *Code, context: *Context, vim: *Vim, key: u32) Vim.Done {
         const model = code.data.model;
         const content = model.document_info().content;
+        if (code.is_at_stop(vim)) {
+            const is_deleting = key == c.BLK_VIM_KEY_BACKSPACE or key == c.BLK_VIM_KEY_DELETE;
+            if (is_deleting or key < c.BLK_VIM_KEY_ESCAPE or key == c.BLK_VIM_KEY_ENTER) {
+                _ = model.run(c.BLK_DO_DELETE_LEFT, .{});
+            } else _ = model.run(c.BLK_DO_MOVE_TO, .{ .place = model.selected()[0].cursor });
+            vim.follow(model, false);
+            if (is_deleting) {
+                code.changed(context);
+                return .used;
+            }
+        }
+        if (key == c.BLK_VIM_KEY_ESCAPE and code.snippet().is_open == 1) _ = model.run(c.BLK_DO_SNIPPET_LEAVE, .{});
         const first = code.row_first(context);
         model.show_from(first);
         const done = vim.key(model, key, now_ms(context));
         code.after_vim(context, vim, first, content);
         return done;
+    }
+
+    fn snippet(code: *const Code) c.blk_snippet_state {
+        var found = std.mem.zeroes(c.blk_snippet_state);
+        found.size = @sizeOf(c.blk_snippet_state);
+        _ = c.blk_editor_snippet_state(code.data.model.editor, &found);
+        return found;
+    }
+
+    /// Whether what is selected is a stop of a snippet, in Insert mode.
+    fn is_at_stop(code: *const Code, vim: *Vim) bool {
+        const selected = code.data.model.selected()[0];
+        return selected.anchor != selected.cursor and vim.is_inserting(code.data.model) and code.snippet().is_open == 1;
     }
 
     fn after_vim(code: *Code, context: *Context, vim: *Vim, first: u32, content: u32) void {
@@ -424,12 +450,10 @@ pub const Code = struct {
             return true;
         }
         if (action != .tab and action != .outdent) return false;
-        var snippet = std.mem.zeroes(c.blk_snippet_state);
-        snippet.size = @sizeOf(c.blk_snippet_state);
-        _ = c.blk_editor_snippet_state(model.editor, &snippet);
-        if (action == .tab and snippet.has_next == 1) {
+        const stops = code.snippet();
+        if (action == .tab and stops.has_next == 1) {
             code.do(context, c.BLK_DO_SNIPPET_NEXT, .{});
-        } else if (action == .outdent and snippet.has_previous == 1) {
+        } else if (action == .outdent and stops.has_previous == 1) {
             code.do(context, c.BLK_DO_SNIPPET_PREVIOUS, .{});
         } else return false;
         return true;
@@ -1208,6 +1232,12 @@ const Row = struct {
                 .paint = if (note.probe.len > 0) &.{ .hovered_color = p.mauve } else null,
                 .text = .{ .bytes = note.text, .style = style, .parts = if (note.is_old) struck else &.{} },
             });
+            // In a text that is written, a label would be a part of it, and nobody would hear it.
+            const role: gpuzi.Role = switch (note.tone) {
+                .wrong, .bad_test, .wrong_log => .alert,
+                else => .status,
+            };
+            if (note.probe.len == 0) try builder.say(.{ .role = role, .name = note.text });
             builder.close();
         }
         builder.close();

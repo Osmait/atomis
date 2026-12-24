@@ -133,8 +133,9 @@ pub fn id_of(path: []const u8, language: Language) []const u8 {
 
 // Columns -----------------------------------------------------------------------------------------
 
-/// Columns start at 1, and each part of the server counts them in its own way. The table was made for
-/// the earlier native version, by reading and running each one.
+/// Columns start at 1, and each part of the server counts them in its own way. The earlier native version
+/// has a table of them, and the server has changed since then: now it gives the ones of the compilers, and
+/// the ones of the parser of Python, in UTF-16.
 pub const Unit = enum { bytes, code_points, utf16 };
 
 pub const Source = union(enum) {
@@ -155,12 +156,13 @@ pub fn unit_of(language: Language, source: Source) Unit {
         },
         .diagnostic => |owner| {
             const Owner = enum { compiler, runtime, @"atomis-instrumenter" };
-            // Any other one is a language server.
+            // Any other one is a language server. The server counts again what each compiler says.
             const known = std.meta.stringToEnum(Owner, owner) orelse return .utf16;
+            if (known == .compiler) return .utf16;
             return switch (language) {
                 .ts => .utf16,
-                .rust => if (known == .runtime) .bytes else .code_points,
-                .zig, .py => if (known == .@"atomis-instrumenter") .code_points else .bytes,
+                .rust, .zig => if (known == .runtime) .bytes else .code_points,
+                .py => if (known == .runtime) .bytes else .utf16,
                 .go, .c, .cpp => .bytes,
             };
         },
@@ -218,10 +220,10 @@ test "one place in every unit" {
 
 test "the unit of each part of the server" {
     try testing.expectEqual(.bytes, unit_of(.py, .probe));
-    try testing.expectEqual(.code_points, unit_of(.py, .{ .diagnostic = "atomis-instrumenter" }));
+    try testing.expectEqual(.code_points, unit_of(.zig, .{ .diagnostic = "atomis-instrumenter" }));
     try testing.expectEqual(.code_points, unit_of(.zig, .probe));
-    try testing.expectEqual(.bytes, unit_of(.zig, .{ .diagnostic = "compiler" }));
-    try testing.expectEqual(.code_points, unit_of(.rust, .{ .diagnostic = "compiler" }));
+    try testing.expectEqual(.utf16, unit_of(.zig, .{ .diagnostic = "compiler" }));
+    try testing.expectEqual(.utf16, unit_of(.py, .{ .diagnostic = "atomis-instrumenter" }));
     try testing.expectEqual(.bytes, unit_of(.rust, .{ .diagnostic = "runtime" }));
     try testing.expectEqual(.utf16, unit_of(.ts, .{ .diagnostic = "compiler" }));
     try testing.expectEqual(.utf16, unit_of(.zig, .{ .diagnostic = "zls" }));

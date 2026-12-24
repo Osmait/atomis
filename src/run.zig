@@ -45,6 +45,8 @@ pub const Run = struct {
     probes: ?Parsed(struct { probes: []wire.Probe }) = null,
     probes_version: u64 = 0,
     problems: std.ArrayList(struct { own: Parsed(wire.Problems), version: u64 }) = .empty,
+    /// It grows when `problems` changes.
+    problems_news: u32 = 0,
     tests: ?Parsed(struct { tests: []wire.Test }) = null,
     tests_version: u64 = 0,
     outcomes: std.ArrayList(Parsed(wire.Outcome)) = .empty,
@@ -113,6 +115,7 @@ pub const Run = struct {
     fn drop_problems(run: *Run, owner: []const u8) void {
         for (run.problems.items, 0..) |one, index| {
             if (!std.mem.eql(u8, one.own.value.owner, owner)) continue;
+            run.problems_news += 1;
             one.own.deinit();
             _ = run.problems.orderedRemove(index);
             return;
@@ -196,6 +199,7 @@ pub const Run = struct {
                 errdefer event.deinit();
                 run.drop_problems(event.value.owner);
                 try run.problems.append(gpa, .{ .own = event, .version = version });
+                run.problems_news += 1;
             },
             .@"test.catalog" => {
                 if (version != now and version != run.version) return true;

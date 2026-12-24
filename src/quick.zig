@@ -149,11 +149,12 @@ pub const Quick = struct {
             },
             .problems => for (shown.problems) |*problem| {
                 const own = problem.own;
-                const path = try memory.dupe(u8, wire.path_of(own.path, files.entry()));
+                const place = files.place_of(problem);
+                const path = try memory.dupe(u8, place.path);
                 try quick.rows.append(memory, .{
                     .label = try memory.dupe(u8, std.mem.sliceTo(own.message, '\n')),
-                    .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ path, own.line }),
-                    .goes = .{ .spot = .{ .path = path, .line = own.line -| 1, .column = own.column -| 1, .encoding = c.BLK_ENCODING_UTF16 } },
+                    .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ path, place.line }),
+                    .goes = .{ .spot = .{ .path = path, .line = place.line -| 1, .column = place.column -| 1, .encoding = place.encoding } },
                 });
             },
             .commands => for (commands.list) |one| {

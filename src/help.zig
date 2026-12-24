@@ -65,6 +65,8 @@ pub const Help = struct {
     is_refused: bool = false,
     refused: ?Asked = null,
     problems: std.ArrayList(Problem) = .empty,
+    /// Where the compiler and the program say that something is wrong.
+    faults: std.ArrayList(c.blk_mark) = .empty,
     extras: std.ArrayList(Extra) = .empty,
     extras_text: std.ArrayList(u8) = .empty,
     /// What the name under the mouse is, as Markdown, and where that name is.
@@ -114,6 +116,7 @@ pub const Help = struct {
         if (help.marks) |marks| c.blk_decorations_destroy(marks);
         help.forget_problems();
         help.problems.deinit(gpa);
+        help.faults.deinit(gpa);
         help.extras.deinit(gpa);
         help.extras_text.deinit(gpa);
         help.words.deinit(gpa);
@@ -143,7 +146,6 @@ pub const Help = struct {
         help.arguments.request = 0;
         help.hints.forget();
         help.stop_telling();
-        c.blk_decorations_clear(help.marks, 0);
         help.forget_problems();
     }
 
@@ -438,6 +440,7 @@ pub const Help = struct {
 
     fn forget_problems(help: *Help) void {
         for (help.problems.items) |one| {
+            _ = c.blk_decorations_remove(help.marks, one.mark);
             gpa.free(one.message);
             gpa.free(one.json);
         }
@@ -454,24 +457,12 @@ pub const Help = struct {
         from.value = c.blk_lsp_value_of(from.lsp, event.value, "diagnostics");
         var count: u32 = 0;
         _ = c.blk_lsp_problems_get(&from, 0, &room, room.len, &count);
-        c.blk_decorations_clear(help.marks, 0);
         help.forget_problems();
         for (room[0..@min(count, room.len)]) |found| {
             var one = found;
             // One without letters is the next letter, to see it.
             if (one.start == one.end) _ = c.blk_text_grapheme_after(from.text, one.start, &one.end);
-            var options = sized(c.blk_decoration_options);
-            options.marks = c.BLK_MARK_START_AFTER;
-            options.start = one.start;
-            options.end = one.end;
-            options.decoration = .{
-                .look = if (one.severity == 4) look_error else look_warning,
-                .order = @intCast(one.severity),
-                .paint = c.BLK_PAINT_TEXT,
-                .flags = c.BLK_DECORATION_IS_PROBLEM,
-            };
-            var mark: c.blk_mark = undefined;
-            try check(c.blk_decorations_add(help.marks, &options, &mark));
+            const mark = try help.mark_wrong(one.start, one.end, one.severity);
             var message = sized(c.blk_lsp_value);
             _ = c.blk_lsp_value_get(from.lsp, c.blk_lsp_value_of(from.lsp, one.id, "message"), &message);
             const text = try gpa.dupe(u8, text_of(message.text));
@@ -485,6 +476,38 @@ pub const Help = struct {
                 .json = json,
             });
         }
+    }
+
+    fn mark_wrong(help: *Help, start: u64, end: u64, severity: u32) !c.blk_mark {
+        var options = sized(c.blk_decoration_options);
+        options.marks = c.BLK_MARK_START_AFTER;
+        options.start = start;
+        options.end = end;
+        options.decoration = .{
+            .look = if (severity == 4) look_error else look_warning,
+            .order = @intCast(severity),
+            .paint = c.BLK_PAINT_TEXT,
+            .flags = c.BLK_DECORATION_IS_PROBLEM,
+        };
+        var mark: c.blk_mark = undefined;
+        try check(c.blk_decorations_add(help.marks, &options, &mark));
+        return mark;
+    }
+
+    pub fn forget_faults(help: *Help) void {
+        for (help.faults.items) |mark| _ = c.blk_decorations_remove(help.marks, mark);
+        help.faults.clearRetainingCapacity();
+    }
+
+    /// What is wrong for the compiler or the program, from 1, the least, to 4. Without an end it is one
+    /// letter.
+    pub fn add_fault(help: *Help, model: *const Model, start: u64, end: ?u64, severity: u32) !void {
+        const text = c.blk_document_text(model.document);
+        var last = end orelse start;
+        if (last <= start and c.blk_text_grapheme_after(text, start, &last) != c.BLK_OK) last = start;
+        // At the end of a line there is no letter to put it under.
+        try help.faults.ensureUnusedCapacity(gpa, 1);
+        help.faults.appendAssumeCapacity(try help.mark_wrong(start, last, severity));
     }
 
     fn json_of(lsp: ?*const c.blk_lsp, value: u32) ![]u8 {
@@ -510,8 +533,12 @@ pub const Help = struct {
 
     /// Where a problem is now. Null if its text is gone.
     pub fn range_of(help: *const Help, problem: *const Problem) ?c.blk_range {
+        return help.range_of_mark(problem.mark);
+    }
+
+    fn range_of_mark(help: *const Help, mark: c.blk_mark) ?c.blk_range {
         var where = sized(c.blk_decoration_options);
-        if (c.blk_decorations_get(help.marks, problem.mark, &where) != c.BLK_OK) return null;
+        if (c.blk_decorations_get(help.marks, mark, &where) != c.BLK_OK) return null;
         return .{ .start = where.start, .end = where.end };
     }
 
@@ -530,8 +557,9 @@ pub const Help = struct {
     pub fn problem_from(help: *const Help, place: u64, is_next: bool) ?u64 {
         var closest: ?u64 = null;
         var farthest: ?u64 = null;
-        for (help.problems.items) |*one| {
-            const at = (help.range_of(one) orelse continue).start;
+        for (0..help.problems.items.len + help.faults.items.len) |index| {
+            const mark = if (index < help.problems.items.len) help.problems.items[index].mark else help.faults.items[index - help.problems.items.len];
+            const at = (help.range_of_mark(mark) orelse continue).start;
             const is_ahead = if (is_next) at > place else at < place;
             const is_first = if (is_next) at < farthest orelse at + 1 else at > farthest orelse 0;
             if (is_first or farthest == null) farthest = at;
