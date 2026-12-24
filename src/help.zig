@@ -4,6 +4,8 @@ const std = @import("std");
 const c = @import("blinky");
 const model_zig = @import("model.zig");
 const server_zig = @import("server.zig");
+const hints_zig = @import("hints.zig");
+const Hints = hints_zig.Hints;
 const Arguments = @import("arguments.zig").Arguments;
 const Model = model_zig.Model;
 const Server = server_zig.Server;
@@ -20,6 +22,10 @@ const problems_max = 1_000;
 const proposals_max = 4_000;
 /// Of what the server said of a problem, to give it back.
 const problem_json_max = 1 << 14;
+/// Of the protocol.
+const content_modified = c.BLK_LSP_CODE_CONTENT_CHANGED;
+const server_cancelled = -32802;
+const tries_max = 60;
 const colour_lines_waited = @import("model.zig").colour_lines_waited;
 
 const Asked = enum(u64) { proposals = 1, definition, words };
@@ -50,6 +56,14 @@ pub const Help = struct {
     /// The text that the proposals are about.
     snapshot: ?*c.blk_snapshot = null,
     question: u32 = 0,
+    /// What `question` is about, to ask it again.
+    name_method: u32 = 0,
+    name_place: u64 = 0,
+    tries: u8 = 0,
+    /// What the server refused, which `ask_again` asks some moments later: the proposals, and what a
+    /// name is.
+    is_refused: bool = false,
+    refused: ?Asked = null,
     problems: std.ArrayList(Problem) = .empty,
     extras: std.ArrayList(Extra) = .empty,
     extras_text: std.ArrayList(u8) = .empty,
@@ -65,6 +79,7 @@ pub const Help = struct {
     proposals: std.ArrayList(c.blk_proposal) = .empty,
     arguments: Arguments = .{},
     formatting: ?*c.blk_formatting = null,
+    hints: Hints = .{},
 
     pub fn create(help: *Help, model: *Model) !void {
         var picks = sized(c.blk_picks_options);
@@ -93,6 +108,7 @@ pub const Help = struct {
         if (help.completion) |completion| c.blk_completion_destroy(completion);
         if (help.formatting) |formatting| c.blk_formatting_destroy(formatting);
         help.arguments.destroy();
+        help.hints.deinit();
         if (help.picks) |picks| c.blk_picks_destroy(picks);
         if (model.view) |view| _ = c.blk_view_decorations_set(view, null);
         if (help.marks) |marks| c.blk_decorations_destroy(marks);
@@ -122,7 +138,10 @@ pub const Help = struct {
             help.give(&.{}, false);
         }
         help.question = 0;
+        help.refused = null;
+        help.is_refused = false;
         help.arguments.request = 0;
+        help.hints.forget();
         help.stop_telling();
         c.blk_decorations_clear(help.marks, 0);
         help.forget_problems();
@@ -146,6 +165,7 @@ pub const Help = struct {
         const version = model.document_info().version;
         if (help.document != 0 and version != help.version) {
             _ = c.blk_lsp_document_changed(help.server.?.link.lsp, help.document);
+            help.hints.edited_ns = model_zig.now_ns();
         }
         help.version = version;
         help.ask_all(model);
@@ -184,6 +204,10 @@ pub const Help = struct {
 
     fn ask_name(help: *Help, method: u32, place: u64, tag: Asked) bool {
         help.cancel(help.question);
+        help.name_method = method;
+        help.name_place = place;
+        help.tries = 0;
+        help.refused = null;
         help.question = help.ask(method, place, tag, "");
         return help.question != 0;
     }
@@ -219,6 +243,7 @@ pub const Help = struct {
     pub fn ask_all(help: *Help, model: *Model) void {
         help.ask_proposals(model);
         help.arguments.ask(model);
+        help.hints.ask(model);
     }
 
     /// Asks for what the core wants after anything that the editor did.
@@ -227,6 +252,8 @@ pub const Help = struct {
         if (state.request == 0 or state.request == help.asked) return;
         help.cancel(help.request);
         help.forget_proposals();
+        if (!help.is_refused) help.tries = 0;
+        help.is_refused = false;
         help.asked = state.request;
         var room: [96]u8 = undefined;
         const json = context_of(&state, &room);
@@ -520,6 +547,7 @@ pub const Help = struct {
     /// What any server event says about this file.
     pub fn hear(help: *Help, model: *Model, event: *const c.blk_lsp_event) !void {
         const is_answer = event.kind == c.BLK_LSP_ANSWERED;
+        if (try help.hints.hear(model, event)) return;
         switch (event.kind) {
             c.BLK_LSP_LOST => {
                 help.message = "The language server ended";
@@ -532,20 +560,62 @@ pub const Help = struct {
         }
         if ((!is_answer and event.kind != c.BLK_LSP_FAILED) or event.request == 0) return;
         if (event.request == help.request) {
-            if (is_answer) return help.read_proposals(event.value);
+            const is_null = is_answer and hints_zig.is_null(help.server.?.link.lsp, event.value);
+            if (is_answer and !is_null) {
+                help.tries = 0;
+                return help.read_proposals(event.value);
+            }
             help.forget_proposals();
+            // The core still waits for them.
+            if (if (is_null) help.is_null_worth_again() else help.is_worth_again(event)) {
+                help.asked = 0;
+                help.is_refused = true;
+                return;
+            }
             help.give(&.{}, false);
         } else if (event.request == help.arguments.request) {
             if (!is_answer) return help.arguments.close();
             try help.arguments.read(help.server.?.link.lsp, event.value);
         } else if (event.request == help.question) {
             help.question = 0;
+            if (!is_answer and help.is_worth_again(event)) {
+                help.refused = @fromBackingInt(event.tag);
+                return;
+            }
+            if (!is_answer) help.message = "The language server is busy: try again" else help.tries = 0;
             if (!is_answer or event.is_old == 1) return;
             // It is too late for it.
             if (event.tag == @backingInt(Asked.words) and !help.is_telling) return;
             if (event.tag == @backingInt(Asked.definition)) try help.read_definition(model, event.value);
             if (event.tag == @backingInt(Asked.words)) try help.read_words(event.value);
         }
+    }
+
+    /// A server that is still reading the libraries refuses what it is asked, and it goes well some
+    /// moments later.
+    fn is_worth_again(help: *Help, event: *const c.blk_lsp_event) bool {
+        if (event.code != content_modified and event.code != server_cancelled) return false;
+        help.tries +|= 1;
+        return help.tries <= tries_max;
+    }
+
+    /// rust-analyzer says null, and not a list without anything, while it is busy. Others may mean
+    /// that there is nothing, so it is asked for a few seconds only.
+    fn is_null_worth_again(help: *Help) bool {
+        help.tries +|= 1;
+        return help.tries <= tries_max / 4;
+    }
+
+    pub fn has_refused(help: *const Help) bool {
+        return help.is_refused or help.refused != null;
+    }
+
+    pub fn ask_again(help: *Help, model: *Model) void {
+        if (help.is_refused) help.ask_proposals(model);
+        const tag = help.refused orelse return;
+        help.refused = null;
+        if (tag == .words and !help.is_telling) return;
+        help.question = help.ask(help.name_method, help.name_place, tag, "");
     }
 
     fn read_definition(help: *Help, model: *Model, value: u32) !void {

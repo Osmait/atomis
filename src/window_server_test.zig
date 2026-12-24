@@ -1,17 +1,23 @@
 //! The whole window with the real server of Atomis, without a screen.
 const std = @import("std");
+const gpuzi = @import("gpuzi");
 const places = @import("test_places.zig");
 const client_zig = @import("client.zig");
 const window = @import("window_test.zig");
 const Client = client_zig.Client;
 const testing = std.testing;
+const gpa = testing.allocator;
 
 const Stage = struct {
     own: window.Stage,
 
     fn init(stage: *Stage, name: []const u8) !void {
+        return stage.init_sized(name, .{ .width = 1440, .height = 900 });
+    }
+
+    fn init_sized(stage: *Stage, name: []const u8, size: gpuzi.Size) !void {
         const names = try places.environment(name);
-        try stage.own.init(names, .{ .path = places.server, .state = names.get("ATOMIS_GPUZI_STATE").? });
+        try stage.own.init(names, .{ .path = places.server, .state = names.get("ATOMIS_GPUZI_STATE").?, .size = size });
         stage.own.client.start();
     }
 
@@ -192,6 +198,178 @@ test "a workspace is made, gets another name, and goes away" {
     try stage.wait_for("Scratch session");
 }
 
+/// Waits longer than for anything else: a language server reads its whole library first.
+fn wait_server(stage: *Stage, is_good: *const fn (*Stage) bool) !void {
+    const end = stage.own.client.now() + 25_000;
+    while (!is_good(stage)) {
+        if (stage.own.client.now() > end) {
+            const text = try stage.own.model().whole_text(gpa);
+            defer gpa.free(text);
+            std.debug.print("{s}\n", .{text});
+            for (help_of(stage).problems.items) |*one| std.debug.print("problem: {s}\n", .{one.message});
+            stage.own.tell_seen();
+            return error.TooLate;
+        }
+        try stage.step();
+    }
+}
+
+fn help_of(stage: *Stage) *const @import("help.zig").Help {
+    return &stage.own.model().help;
+}
+fn has_server(stage: *Stage) bool {
+    const server = help_of(stage).server orelse return false;
+    return server.link.is_ready;
+}
+fn has_hints(stage: *Stage) bool {
+    return help_of(stage).hints.marks.items.len > 0;
+}
+fn has_problems(stage: *Stage) bool {
+    return help_of(stage).problems.items.len > 0;
+}
+fn has_no_problems(stage: *Stage) bool {
+    return !has_problems(stage);
+}
+fn is_told(stage: *Stage) bool {
+    return help_of(stage).words.items.len > 0 and help_of(stage).is_telling;
+}
+fn has_proposals(stage: *Stage) bool {
+    return help_of(stage).is_open();
+}
+fn has_rows(stage: *Stage) bool {
+    var page = stage.own.ui.lease(stage.own.page).?;
+    defer page.release();
+    const quick = &page.value.data.quick;
+    return quick.is_open and !quick.is_waiting and quick.rows.items.len > 0;
+}
+
+fn has_text(stage: *Stage, words: []const u8) !bool {
+    const text = try stage.own.model().whole_text(gpa);
+    defer gpa.free(text);
+    return std.mem.find(u8, text, words) != null;
+}
+
+/// The text changes when the server answers.
+fn wait_text(stage: *Stage, words: []const u8) !void {
+    const end = stage.own.client.now() + 20_000;
+    while (!try has_text(stage, words)) {
+        if (stage.own.client.now() > end) {
+            const text = try stage.own.model().whole_text(gpa);
+            defer gpa.free(text);
+            std.debug.print("no \"{s}\" in:\n{s}\n", .{ words, text });
+            stage.own.tell_seen();
+            return error.TooLate;
+        }
+        try stage.step();
+    }
+}
+
+fn line_now(stage: *Stage) u64 {
+    return stage.own.model().cursor_position().line + 1;
+}
+
+test "clangd: what a name is, where it is, its other names, proposals, hints, fixes and format" {
+    try places.takes("window_clangd");
+    var stage: Stage = undefined;
+    try stage.init("window-clangd");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .c, .files = &.{.{ .path = "main.c", .source =
+        \\#include <stdio.h>
+        \\static int add(int first, int second) { return first + second; }
+        \\int main(void) {
+        \\    int total = add(1, 2);
+        \\    printf("%d\n", total);
+        \\    return 0;
+        \\}
+        \\
+    }} });
+    try wait_server(&stage, has_server);
+    try wait_server(&stage, has_hints);
+    try own.write("4Gf=wK");
+    try wait_server(&stage, is_told);
+    try testing.expect(std.mem.find(u8, help_of(&stage).words.items, "add") != null);
+    try own.press("escape");
+    try own.write("gd");
+    while (line_now(&stage) != 2) try stage.step();
+    try own.write("gr");
+    try wait_server(&stage, has_rows);
+    try own.press("escape");
+    try own.press("f2");
+    try own.press("ctrl+a");
+    try own.write("plus");
+    try own.press("enter");
+    try wait_text(&stage, "= plus(1, 2)");
+    try testing.expect(try has_text(&stage, "int plus(int first"));
+    // One step takes all of it back.
+    try own.write("u");
+    try testing.expect(try has_text(&stage, "= add(1, 2)"));
+    try own.write("5Goputch");
+    try own.press("ctrl+space");
+    try wait_server(&stage, has_proposals);
+    try own.press("enter");
+    try wait_text(&stage, "putchar");
+    try own.press("escape");
+    // The proposal is one step, and what was written before it another.
+    try own.write("uu");
+    try testing.expect(!try has_text(&stage, "putch"));
+    // An error is seen, and it has a way out.
+    try own.write("5G$F,wx");
+    try wait_text(&stage, ", otal);");
+    try wait_server(&stage, has_problems);
+    try own.press("alt+enter");
+    try wait_server(&stage, has_rows);
+    try own.press("enter");
+    try wait_text(&stage, ", total);");
+    try wait_server(&stage, has_no_problems);
+    try own.write("4Gcc  int   total=add( 1,2 );");
+    try own.press("ctrl+s");
+    try own.expect_seen("NORMAL");
+    try wait_text(&stage, "int total = add(1, 2);");
+}
+
+// The confined rust-analyzer of a session does not know the macros of the library, such as `vec!`.
+test "rust-analyzer: hints, what a name is, proposals and format" {
+    try places.takes("window_rust");
+    var stage: Stage = undefined;
+    try stage.init("window-rust");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .rust, .files = &.{.{ .path = "main.rs", .source = "fn main() {\n    let total = 40 + 2;\n    println!(\"{}\", total);\n}\n" }} });
+    try wait_server(&stage, has_server);
+    try wait_server(&stage, has_hints);
+    // It refuses while it still reads the library, and then somebody tries again.
+    try own.write("2Gww");
+    const end = own.client.now() + 25_000;
+    while (!is_told(&stage)) {
+        if (own.client.now() > end) return error.TooLate;
+        try own.write("K");
+        for (0..50) |_| if (!is_told(&stage)) try stage.step();
+    }
+    try testing.expect(std.mem.find(u8, help_of(&stage).words.items, "let total: i32") != null);
+    try own.press("escape");
+    try own.write("3Golet more = tota");
+    try own.press("ctrl+space");
+    try wait_server(&stage, has_proposals);
+    try own.press("enter");
+    try wait_text(&stage, "let more = total");
+    try own.press("escape");
+    try own.write("uu2Gcclet  total=40+2;");
+    try own.press("ctrl+s");
+    try wait_text(&stage, "    let total = 40 + 2;");
+}
+
+test "pictures of a thin window" {
+    try places.takes("window_pictures");
+    var stage: Stage = undefined;
+    try stage.init_sized("window-thin", .{ .width = 430, .height = 932 });
+    defer stage.deinit();
+    try stage.seed(&.{ .language = .rust, .files = &.{.{ .path = "main.rs", .source = demo_rust }} });
+    try stage.wait(is_finished);
+    try stage.own.press("ctrl+t");
+    try stage.own.picture("thin");
+}
+
 fn is_in_workspace(client: *Client) bool {
     return client.connection == .open and client.session.?.made.value.workspace != null;
 }
@@ -240,7 +418,11 @@ test "pictures of the window, to look at" {
         .{ .path = "notes.md", .source = "# Notes\n" },
     } });
     try stage.wait(is_finished);
+    try wait_server(&stage, has_hints);
     try own.picture("window");
+    try own.clicks("43 : i32");
+    try own.picture("peek");
+    try own.press("escape");
     try own.press("ctrl+t");
     try own.clicks("Tree actions");
     try own.picture("tree-menu");

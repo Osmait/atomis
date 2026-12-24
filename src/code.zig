@@ -11,6 +11,7 @@ const Files = @import("files.zig").Files;
 const model_zig = @import("model.zig");
 const Model = model_zig.Model;
 const Popup = @import("popup.zig").Popup;
+const hints_zig = @import("hints.zig");
 const peek_zig = @import("peek.zig");
 const settings = @import("settings.zig");
 const vim_zig = @import("vim.zig");
@@ -103,6 +104,7 @@ pub const Code = struct {
         on_note: ?gpuzi.HandlerOf(Pressed) = null,
         /// `peek_zig.press_close` and the others.
         on_peek: ?gpuzi.HandlerOf(u32) = null,
+        waits_hints: bool = false,
         /// The line of the value that is looked at inside, from 1. Zero is none in this file.
         peek_line: u32 = 0,
         /// The leader, or a key after it. Zero is a leader that is not a letter.
@@ -144,12 +146,30 @@ pub const Code = struct {
             // Without a timer free, somebody asks with the keys.
             _ = context.timers().after(context.on(.tick), quick_ns) catch {};
         }
+        code.tend_hints(context);
         const arguments = code.data.model.help.arguments.state();
         if (arguments.is_waiting == 1 and arguments.turn != code.state.arguments_turn) {
             code.state.arguments_turn = arguments.turn;
             const handler = context.on_with(.tick_arguments, arguments.turn);
             _ = context.timers().after(handler, arguments_ns) catch {};
         }
+    }
+
+    /// The hints of the server are asked when nobody writes for a moment, and again what it refused.
+    fn tend_hints(code: *Code, context: *Context) void {
+        const model = code.data.model;
+        if (code.state.waits_hints or !(model.help.hints.is_late(model) or model.help.has_refused())) return;
+        _ = context.timers().after(context.on(.tick_hints), hints_zig.wait_ns) catch return;
+        code.state.waits_hints = true;
+    }
+
+    pub fn tick_hints(code: *Code, context: *Context) void {
+        const model = code.data.model;
+        code.state.waits_hints = false;
+        model.help.hints.ask(model);
+        model.help.ask_again(model);
+        if (model.help.server) |server| server.again();
+        code.tend_hints(context);
     }
 
     // The keys of Vim -----------------------------------------------------------------------------
@@ -351,6 +371,7 @@ pub const Code = struct {
     /// The servers said something. `before` is the main selection of then: it may have gone to a
     /// definition.
     pub fn heard(code: *Code, before: c.blk_selection, context: *Context) void {
+        code.tend_hints(context);
         if (std.meta.eql(before, code.data.model.selected()[0])) return code.redraw(context);
         if (code.data.vim) |vim| vim.follow(code.data.model, true);
         code.changed(context);
@@ -1334,6 +1355,8 @@ const Row = struct {
             if (from < to) {
                 const own_ink = row.ink_of(one);
                 room[count] = .{ .start = from - start, .end = to - start, .color = own_ink.color };
+                // What is not in the text has something behind it.
+                if (own_ink.is_hint) try row.add_box(builder, row.x_of(from), row.x_of(to) - row.x_of(from), look.now.surface0_dim);
                 if (own_ink.face != .plain) room[count].family = look.family(own_ink.face);
                 count += 1;
             }
@@ -1346,6 +1369,7 @@ const Row = struct {
 
     fn ink_of(row: *const Row, piece: c.blk_row_piece) look.Ink {
         for (row.frame.looks[piece.looks..][0..piece.looks_count]) |one| {
+            if (one == hints_zig.look_hint) return .{ .color = look.now.p.overlay, .face = .plain, .is_hint = true };
             if (one >= model_zig.look_pair and one - model_zig.look_pair < look.pairs_count) {
                 return .{ .color = look.now.pairs[one - model_zig.look_pair], .face = .plain };
             }

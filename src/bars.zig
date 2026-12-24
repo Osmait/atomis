@@ -192,7 +192,9 @@ pub fn add_state(page: *const Page, context: *const Context, builder: *gpuzi.Bui
         else => "connecting",
     };
     try add_part(builder, state_label, if (client.connection == .open) color else p.yellow);
-    if (!files.is_empty()) try add_part(builder, std.fmt.bufPrint(&room, "src/{s}", .{one.path}) catch one.path, p.overlay);
+    // A thin window has room for little more than the state.
+    const is_tight = page.is_tight(context);
+    if (!files.is_empty() and !is_tight) try add_part(builder, std.fmt.bufPrint(&room, "src/{s}", .{one.path}) catch one.path, p.overlay);
     const said = page.words_below(context);
     var fills = ui.fills;
     fills.min_height = .auto;
@@ -202,7 +204,7 @@ pub fn add_state(page: *const Page, context: *const Context, builder: *gpuzi.Bui
         const keys = vim_zig.slice_of(state.keys);
         if (keys.len > 0) try add_part(builder, keys, p.dim);
     }
-    if (run.result()) |result| {
+    if (is_tight) {} else if (run.result()) |result| {
         try add_part(builder, std.fmt.bufPrint(&room, "run {d:.0}ms · compile {d:.0}ms", .{ result.executionMs, result.compilationMs }) catch "", p.overlay);
     } else try add_part(builder, std.fmt.bufPrint(&room, "{t} · utf-8", .{client.active_language orelse client.language()}) catch "", p.overlay);
     var at = one.model.cursor_position();

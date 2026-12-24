@@ -1562,6 +1562,8 @@ pub const Page = struct {
     }
 
     fn go_to_tree(page: *Page, context: *Context) void {
+        // A thin window has no room for it.
+        if (page.is_tight(context)) return page.go_to_text(context);
         page.open_zone("treeOpen");
         const path = page.data.files.current().path;
         page.state.tree_at = for (page.data.shown.tree, 0..) |row, at| {

@@ -232,6 +232,10 @@ pub const Server = struct {
     }
 
     fn take(server: *Server, files: *Files, event: *const c.blk_lsp_event) void {
+        // The hints of a server that was still reading the code are few, or none.
+        if (event.kind != c.BLK_LSP_ANSWERED and server.has_other_hints(event)) {
+            for (server.models.items) |model| model.help.hints.version = null;
+        }
         switch (event.kind) {
             c.BLK_LSP_READY => {
                 server.link.is_ready = true;
@@ -244,6 +248,16 @@ pub const Server = struct {
         // Without memory for an answer, it is as if nobody had asked.
         for (server.models.items) |model| model.help.hear(model, event) catch {};
         files.work.hear(files, server, event);
+    }
+
+    /// It says so, or it ended some work. Not every server says it.
+    fn has_other_hints(server: *const Server, event: *const c.blk_lsp_event) bool {
+        if (event.method == c.BLK_LSP_WORKSPACE_INLAY_HINT_REFRESH) return true;
+        if (event.method != c.BLK_LSP_PROGRESS) return false;
+        const lsp = server.link.lsp;
+        var kind = sized(c.blk_lsp_value);
+        const value = c.blk_lsp_value_of(lsp, c.blk_lsp_value_of(lsp, event.value, "value"), "kind");
+        return c.blk_lsp_value_get(lsp, value, &kind) == c.BLK_OK and std.mem.eql(u8, text_of(kind.text), "end");
     }
 
     /// What a server may ask any app: its settings, which this one does not have, and little more.

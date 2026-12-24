@@ -1,10 +1,10 @@
-//! How long Blinky works for each frame of the window [G6.2]: the same calls that the window does for
+//! How long Blinky works for each frame of the window: the same calls that the window does for
 //! a key or for a scroll, without gpuzi, over a file of the repository that is repeated.
 //!
-//! blinky_window_bench FILE LINES
+//! atomis_bench FILE LINES
 const std = @import("std");
 const c = @import("blinky");
-const file = @import("file.zig");
+const look = @import("look.zig");
 const model_zig = @import("model.zig");
 const Model = model_zig.Model;
 
@@ -41,7 +41,7 @@ fn draw(model: *Model, first: u32) void {
             next += 1;
         }
     }
-    const sticky = model.sticky_frame(@as(u64, first) * model_zig.row_height) orelse return;
+    const sticky = model.sticky_frame(@as(u64, first) * look.now.row) orelse return;
     for (sticky.rows[0..sticky.rows_count]) |row| _ = model.sticky_letters_of(row);
 }
 
@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 3) return error.WrongArguments;
     const wanted = try std.fmt.parseInt(usize, arguments[2], 10);
-    const piece = try file.read(init.io, init.gpa, arguments[1]);
+    const piece = try std.Io.Dir.cwd().readFileAlloc(init.io, arguments[1], init.gpa, .limited(1 << 28));
     defer init.gpa.free(piece);
     const lines = std.mem.countScalar(u8, piece, '\n');
     const times_of = (wanted + lines - 1) / lines;

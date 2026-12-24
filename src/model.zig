@@ -55,7 +55,7 @@ fn tell_failure(_: ?*anyopaque, condition: [*c]const u8, path: [*c]const u8, lin
     std.debug.print("Blinky stopped at {s}:{d}: {s}\n", .{ path, line, condition });
 }
 
-fn now_ns() u64 {
+pub fn now_ns() u64 {
     var time: std.c.timespec = undefined;
     if (std.c.clock_gettime(.MONOTONIC, &time) != 0) unreachable;
     return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));

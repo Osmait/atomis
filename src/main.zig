@@ -129,6 +129,7 @@ test {
     _ = @import("icons.zig");
     _ = @import("files.zig");
     _ = @import("server.zig");
+    _ = @import("hints.zig");
 }
 
 test "the arguments" {

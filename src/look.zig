@@ -170,7 +170,7 @@ const kinds = [_]Kind{
     .{ "predefined", .peach, .plain },      .{ "invalid", .red, .plain },
 };
 
-pub const Ink = struct { color: Color, face: Face };
+pub const Ink = struct { color: Color, face: Face, is_hint: bool = false };
 
 pub fn ink_of(name: []const u8) Ink {
     var found: Ink = .{ .color = now.p.text, .face = .plain };
