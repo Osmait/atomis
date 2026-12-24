@@ -1,0 +1,11 @@
+.{
+    .name = .atomis_gpuzi,
+    .version = "0.0.0",
+    .fingerprint = 0x174cdc8973a510c1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .blinky = .{ .path = "deps/blinky" },
+        .gpuzi = .{ .path = "deps/gpuzi" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

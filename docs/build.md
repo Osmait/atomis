@@ -1,0 +1,35 @@
+# How to build it
+
+It needs Zig 0.17.1, `glslc`, and the libraries of Wayland and Vulkan. Nothing is downloaded: the three packages
+that gpuzi asks for must already be in the cache of Zig.
+
+## The two dependencies
+
+They are copies in `deps/`, which git ignores. Each one is a commit of a repository beside this one:
+
+| Folder | Commit | Version |
+| --- | --- | --- |
+| `deps/gpuzi` | `b6ca7cd` of `../gpuzi` | 0.6.0 |
+| `deps/blinky` | `791b61a2f0b10ec7648543b7f280b56ff2b13093`, `main` of `../editor-core` | 0.8.0 |
+
+```sh
+mkdir -p deps/gpuzi deps/blinky
+git -C ../gpuzi archive b6ca7cd | tar -x -C deps/gpuzi
+git -C ../editor-core archive 791b61a2f0b10ec7648543b7f280b56ff2b13093 | tar -x -C deps/blinky
+```
+
+Nobody changes what is in `deps/`. What they lack is in `gaps.md`.
+
+## Commands
+
+```sh
+zig build               # zig-out/bin/atomis
+zig build test          # every test that needs no server
+zig build -Drelease=true
+```
+
+The computer is shared, so a heavy command goes with a limit:
+
+```sh
+systemd-run --user --scope -q -p MemoryMax=6G nice -n 15 zig build test -j3
+```

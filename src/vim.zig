@@ -1,0 +1,317 @@
+//! The keys of Vim over the files of the window. `blinky_vim` does it all: here are its keys, what it
+//! asks of the window, and how its state is seen.
+const std = @import("std");
+const c = @import("blinky");
+const action_zig = @import("action.zig");
+const commands = @import("commands.zig");
+const model_zig = @import("model.zig");
+const Action = action_zig.Action;
+const Order = action_zig.Order;
+const Model = model_zig.Model;
+const sized = model_zig.sized;
+
+/// Of all the files that are open. With more, the others have the usual keys.
+const windows_max = 64;
+/// Matches of the search that are painted, which are only the ones on the screen.
+pub const matches_max = 256;
+
+pub const Modifiers = struct { shift: bool = false, ctrl: bool = false, alt: bool = false };
+
+fn piece_of(text: []const u8) c.blk_piece {
+    return .{ .text = text.ptr, .text_bytes = text.len };
+}
+
+pub fn slice_of(piece: c.blk_piece) []const u8 {
+    return if (piece.text_bytes == 0) "" else piece.text[0..piece.text_bytes];
+}
+
+/// What a name after `<Plug>` runs, and the keys that have it: the ones of Neovim, and `gd`, `gh` and
+/// the ones of folds and of tabs.
+const Plug = struct { name: [:0]const u8, keys: []const []const u8, run: commands.Run };
+
+fn fold(name: [:0]const u8, keys: []const []const u8, kind: u32) Plug {
+    return .{ .name = name, .keys = keys, .run = .{ .fold = kind } };
+}
+
+const plugs = [_]Plug{
+    .{ .name = "definition", .keys = &.{ "gd", "<C-]>" }, .run = .{ .action = .definition } },
+    .{ .name = "words", .keys = &.{ "K", "gh" }, .run = .{ .action = .show_words } },
+    .{ .name = "references", .keys = &.{"grr"}, .run = .{ .order = .references } },
+    .{ .name = "rename", .keys = &.{"grn"}, .run = .{ .order = .rename } },
+    .{ .name = "fixes", .keys = &.{"gra"}, .run = .{ .order = .fixes } },
+    .{ .name = "symbols", .keys = &.{"gO"}, .run = .{ .order = .quick_symbol } },
+    .{ .name = "problem-next", .keys = &.{"]d"}, .run = .{ .action = .problem_next } },
+    .{ .name = "problem-previous", .keys = &.{"[d"}, .run = .{ .action = .problem_previous } },
+    .{ .name = "file-next", .keys = &.{"gt"}, .run = .{ .order = .next_file } },
+    .{ .name = "file-previous", .keys = &.{"gT"}, .run = .{ .order = .previous_file } },
+    fold("fold-open", &.{ "zo", "zO" }, c.BLK_FOLDS_DO_UNFOLD),
+    fold("fold-close", &.{ "zc", "zC" }, c.BLK_FOLDS_DO_FOLD),
+    fold("fold-toggle", &.{ "za", "zA" }, c.BLK_FOLDS_DO_TOGGLE),
+    fold("fold-open-all", &.{"zR"}, c.BLK_FOLDS_DO_UNFOLD_ALL),
+    fold("fold-close-all", &.{"zM"}, c.BLK_FOLDS_DO_FOLD_ALL),
+    fold("fold-next", &.{"zj"}, c.BLK_FOLDS_DO_GO_NEXT),
+    fold("fold-previous", &.{"zk"}, c.BLK_FOLDS_DO_GO_PREVIOUS),
+};
+
+pub fn plug_of(name: []const u8) ?commands.Run {
+    for (plugs) |one| if (std.mem.eql(u8, one.name, name)) return one.run;
+    return null;
+}
+
+/// The key that an action came from, or null if Vim has none. Somebody may have several keys for one
+/// action, and only one of them is of Vim.
+pub fn key_of(action: Action, held: Modifiers) ?u32 {
+    const letter: ?u8 = switch (action) {
+        .select_all => 'a',
+        .copy => 'c',
+        .cut => 'x',
+        .paste => 'v',
+        .next_match => 'd',
+        .cursor_undo => 'u',
+        .redo => 'y',
+        .undo => 'z',
+        .vim_b => 'b',
+        .vim_e => 'e',
+        .vim_i => 'i',
+        .vim_n => 'n',
+        .vim_o => 'o',
+        .vim_r => 'r',
+        .vim_bracket => '[',
+        .vim_bracket_end => ']',
+        else => null,
+    };
+    if (letter) |one| {
+        if (!held.ctrl or held.shift or held.alt) return null;
+        return c.BLK_VIM_CONTROL | @as(u32, one);
+    }
+    const key: u32 = switch (action) {
+        .left, .word_left => c.BLK_VIM_KEY_LEFT,
+        .right, .word_right => c.BLK_VIM_KEY_RIGHT,
+        .up => c.BLK_VIM_KEY_UP,
+        .down => c.BLK_VIM_KEY_DOWN,
+        .home, .top => c.BLK_VIM_KEY_HOME,
+        .end, .bottom => c.BLK_VIM_KEY_END,
+        .page_up => c.BLK_VIM_KEY_PAGE_UP,
+        .page_down => c.BLK_VIM_KEY_PAGE_DOWN,
+        .delete_left, .delete_word_left => c.BLK_VIM_KEY_BACKSPACE,
+        .delete_right => c.BLK_VIM_KEY_DELETE,
+        .enter => c.BLK_VIM_KEY_ENTER,
+        .tab, .outdent => c.BLK_VIM_KEY_TAB,
+        .escape => c.BLK_VIM_KEY_ESCAPE,
+        else => return null,
+    };
+    var modifiers: u32 = 0;
+    if (held.shift) modifiers |= c.BLK_VIM_SHIFT;
+    if (held.ctrl) modifiers |= c.BLK_VIM_CONTROL;
+    if (held.alt) modifiers |= c.BLK_VIM_ALT;
+    return key | modifiers;
+}
+
+/// The same for what the window does. `ctrl+p` and `ctrl+s` stay with the window.
+pub fn key_of_order(order: Order, held: Modifiers) ?u32 {
+    const letter: u8 = switch (order) {
+        .find => 'f',
+        .replace => 'h',
+        .quick_line => 'g',
+        .project_symbol => 't',
+        .close_file => 'w',
+        else => return null,
+    };
+    if (!held.ctrl or held.shift or held.alt) return null;
+    return c.BLK_VIM_CONTROL | @as(u32, letter);
+}
+
+/// Some letters of the text between two places of the screen.
+pub const Mark = struct { row_first: u32, row_last: u32, left: f32, right: f32, is_current: bool };
+
+pub const Vim = struct {
+    engine: *c.blk_vim,
+    /// What was copied last and how, as the clipboard has only the text.
+    copied: std.ArrayList(u8) = .empty,
+    copied_kind: u32 = c.BLK_VIM_CHARS,
+    /// The request that waits for the clipboard.
+    paste: u32 = 0,
+    /// The last key was CTRL-O in Normal mode, and whether the file had no place before.
+    is_back: bool = false,
+    is_out: bool = false,
+
+    pub fn start() !Vim {
+        var options = sized(c.blk_vim_options);
+        options.windows_max = windows_max;
+        options.allocator = model_zig.allocator;
+        var engine: ?*c.blk_vim = null;
+        try model_zig.check(c.blk_vim_create(&options, &engine));
+        errdefer c.blk_vim_destroy(engine);
+        const modes = c.BLK_VIM_MAP_NORMAL | c.BLK_VIM_MAP_VISUAL;
+        for (plugs) |plug| {
+            try model_zig.check(c.blk_vim_action_define(engine, piece_of(plug.name), 0, piece_of("")));
+            var room: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&room, "<Plug>({s})", .{plug.name});
+            for (plug.keys) |keys| {
+                try model_zig.check(c.blk_vim_map(engine, modes, piece_of(keys), piece_of(name)));
+            }
+        }
+        return .{ .engine = engine.? };
+    }
+
+    /// After `forget` of each file.
+    pub fn stop(vim: *Vim) void {
+        c.blk_vim_destroy(vim.engine);
+        vim.copied.deinit(std.heap.c_allocator);
+        vim.* = undefined;
+    }
+
+    /// The lines of a file of the person, as after `:`. The first one that is wrong, from one.
+    pub fn read_settings(vim: *Vim, model: *Model, text: []const u8) ?u32 {
+        const window = vim.window_of(model) orelse return null;
+        var wrong: ?u32 = null;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var number: u32 = 0;
+        while (lines.next()) |whole| {
+            number += 1;
+            const line = std.mem.trim(u8, whole, " \t\r:");
+            if (line.len == 0 or line[0] == '"') continue;
+            const result = c.blk_vim_command(vim.engine, window, piece_of(line), 0);
+            if (result != c.BLK_OK and wrong == null) wrong = number;
+        }
+        return wrong;
+    }
+
+    /// Null if there are too many.
+    fn window_of(vim: *Vim, model: *Model) ?u32 {
+        if (model.vim_window != 0) return model.vim_window;
+        const result = c.blk_vim_window_open(vim.engine, model.document, model.editor, model.view, &model.vim_window);
+        if (result != c.BLK_OK) model.vim_window = 0;
+        return if (result == c.BLK_OK) model.vim_window else null;
+    }
+
+    /// Before the file closes, or the keys are the usual ones again.
+    pub fn forget(vim: *Vim, model: *Model) void {
+        if (model.vim_window == 0) return;
+        std.debug.assert(c.blk_vim_window_close(vim.engine, model.vim_window) == c.BLK_OK);
+        model.vim_window = 0;
+    }
+
+    pub const Done = enum { used, unused };
+
+    pub fn key(vim: *Vim, model: *Model, which: u32, now_ms: u64) Done {
+        const window = vim.window_of(model) orelse return .unused;
+        vim.is_back = which == c.BLK_VIM_CONTROL | 'o' and
+            if (vim.state(model)) |now| now.mode == c.BLK_VIM_NORMAL else false;
+        var is_unused: u32 = 0;
+        _ = c.blk_vim_key(vim.engine, window, which, now_ms, &is_unused);
+        return if (is_unused == 1) .unused else .used;
+    }
+
+    /// The window changed the text or the cursors by itself.
+    pub fn follow(vim: *Vim, model: *Model, is_jump: bool) void {
+        const window = vim.window_of(model) orelse return;
+        _ = c.blk_vim_window_follow(vim.engine, window, @intFromBool(is_jump));
+    }
+
+    /// Its texts are there until the next key. Null for a file with the usual keys.
+    pub fn state(vim: *Vim, model: *const Model) ?c.blk_vim_state {
+        if (model.vim_window == 0) return null;
+        var found = sized(c.blk_vim_state);
+        const result = c.blk_vim_state_get(vim.engine, model.vim_window, &found);
+        return if (result == c.BLK_OK) found else null;
+    }
+
+    pub fn is_inserting(vim: *Vim, model: *const Model) bool {
+        const now = vim.state(model) orelse return true;
+        return now.mode == c.BLK_VIM_INSERT or now.mode == c.BLK_VIM_REPLACE;
+    }
+
+    /// In how long a key that may be the start of another one is on its own. Null if none waits.
+    pub fn wait_ms(vim: *const Vim, now_ms: u64) ?u64 {
+        const until = c.blk_vim_wait_until(vim.engine);
+        return if (until == std.math.maxInt(u64)) null else until -| now_ms;
+    }
+
+    pub fn wait_end(vim: *Vim, now_ms: u64) bool {
+        return c.blk_vim_wait_end(vim.engine, now_ms) != c.BLK_NOTHING_TO_DO;
+    }
+
+    /// Something that it asks for. What only tells how it is, is in `state`.
+    pub fn next(vim: *Vim) ?c.blk_vim_event {
+        var event = sized(c.blk_vim_event);
+        while (c.blk_vim_event_next(vim.engine, &event) == c.BLK_OK) {
+            if (event.kind == c.BLK_VIM_EVENT_REQUEST) return event;
+            if (event.kind == c.BLK_VIM_EVENT_BELL and vim.is_back) vim.is_out = true;
+        }
+        return null;
+    }
+
+    /// True once if CTRL-O has to go on in the file before: the engine knows the places of each one,
+    /// and only the window knows the order of the files.
+    pub fn leaves(vim: *Vim) bool {
+        defer vim.is_out = false;
+        return vim.is_out;
+    }
+
+    pub fn answer(vim: *Vim, request: u32, message: []const u8, is_failed: bool, now_ms: u64) void {
+        var reply = sized(c.blk_vim_reply);
+        reply.is_failed = @intFromBool(is_failed);
+        reply.message = piece_of(message);
+        _ = c.blk_vim_answer(vim.engine, request, &reply, now_ms);
+    }
+
+    pub fn keep_copied(vim: *Vim, text: []const u8, kind: u32) void {
+        vim.copied.clearRetainingCapacity();
+        // Without memory it is pasted as the text of any other program.
+        vim.copied.appendSlice(std.heap.c_allocator, text) catch return;
+        vim.copied_kind = kind;
+    }
+
+    /// The clipboard, for the request that waits. Null if there was no text.
+    pub fn give_pasted(vim: *Vim, text: ?[]const u8, now_ms: u64) void {
+        const request = vim.paste;
+        vim.paste = 0;
+        if (request == 0) return;
+        const given = text orelse return vim.answer(request, "Nothing to paste", true, now_ms);
+        const gpa = std.heap.c_allocator;
+        // In a document each line ends with one byte.
+        const own = std.mem.replaceOwned(u8, gpa, given, "\r\n", "\n") catch
+            return vim.answer(request, "No memory", true, now_ms);
+        defer gpa.free(own);
+        var reply = sized(c.blk_vim_reply);
+        reply.text = piece_of(own);
+        const is_ours = std.mem.eql(u8, own, vim.copied.items);
+        const is_lines = std.mem.endsWith(u8, own, "\n");
+        reply.text_kind = if (is_ours) vim.copied_kind else if (is_lines) c.BLK_VIM_LINES else c.BLK_VIM_CHARS;
+        if (c.blk_vim_answer(vim.engine, request, &reply, now_ms) == c.BLK_INVALID) {
+            vim.answer(request, "The clipboard is too long", true, now_ms);
+        }
+    }
+
+    /// The matches of the search between two places, if they are shown.
+    pub fn matches(vim: *Vim, model: *const Model, start_at: u64, end: u64, room: *[matches_max]c.blk_vim_match) []const c.blk_vim_match {
+        const now = vim.state(model) orelse return &.{};
+        const is_typing = now.mode == c.BLK_VIM_COMMAND_LINE;
+        if (now.flags & c.BLK_VIM_STATE_MATCHES == 0 and !is_typing) return &.{};
+        const count = c.blk_vim_matches(vim.engine, model.vim_window, start_at, end, room, matches_max);
+        return room[0..@min(count, matches_max)];
+    }
+};
+
+pub fn mode_name(mode: u32) []const u8 {
+    return switch (mode) {
+        c.BLK_VIM_INSERT => "INSERT",
+        c.BLK_VIM_REPLACE => "REPLACE",
+        c.BLK_VIM_VISUAL => "VISUAL",
+        c.BLK_VIM_VISUAL_LINE => "V-LINE",
+        c.BLK_VIM_VISUAL_BLOCK => "V-BLOCK",
+        c.BLK_VIM_COMMAND_LINE => "COMMAND",
+        else => "NORMAL",
+    };
+}
+
+test "each key of the window has the one of Vim" {
+    try std.testing.expectEqual(c.BLK_VIM_CONTROL | 'd', key_of(.next_match, .{ .ctrl = true }).?);
+    try std.testing.expectEqual(c.BLK_VIM_SHIFT | c.BLK_VIM_KEY_TAB, key_of(.outdent, .{ .shift = true }).?);
+    // `ctrl+shift+z` is redo too, and Vim has no such key.
+    try std.testing.expectEqual(null, key_of(.redo, .{ .ctrl = true, .shift = true }));
+    try std.testing.expectEqual(null, key_of(.comment, .{ .ctrl = true }));
+    try std.testing.expectEqual(c.BLK_VIM_CONTROL | 'f', key_of_order(.find, .{ .ctrl = true }).?);
+    try std.testing.expectEqual(null, key_of_order(.save, .{ .ctrl = true }));
+}
