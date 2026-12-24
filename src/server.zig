@@ -80,6 +80,8 @@ pub const Server = struct {
     news: enum { none, ready, lost, paused, restarted } = .none,
     /// The letters that open the proposals of this server, once it is ready.
     letters: std.ArrayList(u8) = .empty,
+    /// What it wants somebody to read, for the line of the state.
+    said: std.ArrayList(u8) = .empty,
     /// The ones that open the arguments of a function, and the ones that only ask again.
     signature_letters: std.ArrayList(u8) = .empty,
     signature_again: std.ArrayList(u8) = .empty,
@@ -126,6 +128,7 @@ pub const Server = struct {
         if (server.link.lsp) |lsp| c.blk_lsp_destroy(lsp);
         server.framing.out.deinit(gpa);
         server.letters.deinit(gpa);
+        server.said.deinit(gpa);
         server.signature_letters.deinit(gpa);
         server.signature_again.deinit(gpa);
         server.models.deinit(gpa);
@@ -242,6 +245,14 @@ pub const Server = struct {
                 server.news = .ready;
                 server.read_letters(event.value) catch {};
             },
+            c.BLK_LSP_TOLD => if (event.method == c.BLK_LSP_WINDOW_SHOW_MESSAGE) {
+                var message = sized(c.blk_lsp_value);
+                const lsp = server.link.lsp;
+                if (c.blk_lsp_value_get(lsp, c.blk_lsp_value_of(lsp, event.value, "message"), &message) != c.BLK_OK) return;
+                server.said.clearRetainingCapacity();
+                server.said.appendSlice(gpa, text_of(message.text)) catch {};
+                return;
+            },
             c.BLK_LSP_ASKED => if (event.method != c.BLK_LSP_WORKSPACE_APPLY_EDIT) return server.answer(event),
             else => {},
         }
@@ -339,4 +350,25 @@ test "a server that is lost says it once, and the window goes on" {
     defer server.framing.out.deinit(gpa_test);
     c.blk_lsp_lose(server.link.lsp);
     server.read(&files, "");
+}
+
+test "what a server wants somebody to read" {
+    const gpa_test = std.testing.allocator;
+    var names = try std.testing.environ.createMap(gpa_test);
+    defer names.deinit();
+    const client: *Client = try .create(gpa_test, std.testing.io, &names, .{ .server = .{ .path = "none" } });
+    defer client.destroy();
+    var files: Files = try .init(gpa_test, client);
+    defer files.deinit();
+    var server: Server = .{ .language = .rust, .folder = &.{} };
+    try std.testing.expect(server.open_client());
+    defer c.blk_lsp_destroy(server.link.lsp);
+    defer server.framing.out.deinit(gpa_test);
+    defer server.said.deinit(gpa);
+    const body =
+        \\{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":1,"message":"No toolchain"}}
+    ;
+    var room: [200]u8 = undefined;
+    server.read(&files, try std.fmt.bufPrint(&room, "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    try std.testing.expectEqualStrings("No toolchain", server.said.items);
 }

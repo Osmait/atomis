@@ -274,6 +274,25 @@ fn with_vim(stage: *Stage, files: []const [2][]const u8) !void {
     try stage.expect_seen("NORMAL");
 }
 
+test "nothing is written while another workspace is on its way" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one\n" }});
+    defer stage.deinit();
+    stage.client.opening = .{ .body = try gpa.dupe(u8, "{}"), .workspace = try gpa.dupe(u8, "w"), .is_recovery = false, .serves = false };
+    stage.client.news += 1;
+    try stage.hears();
+    try stage.write("x");
+    try expect_text(stage.model(), "one\n");
+    // It did not open: the session of before goes on.
+    gpa.free(stage.client.opening.?.body);
+    gpa.free(stage.client.opening.?.workspace);
+    stage.client.opening = null;
+    stage.client.news += 1;
+    try stage.hears();
+    try stage.write("x");
+    try expect_text(stage.model(), "xone\n");
+}
+
 test "the leader goes to the tree and to the terminal, and hides them" {
     var stage: Stage = undefined;
     try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 2\n" } });

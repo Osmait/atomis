@@ -108,6 +108,7 @@ pub const Model = struct {
     /// Of `vim.zig`, or zero while its keys are the usual ones.
     vim_window: u32 = 0,
     uses_tabs: bool = false,
+    is_read_only: bool = false,
     extension_room: [12]u8 = undefined,
     extension_count: u8 = 0,
     /// The next reserve, if undo needs it.
@@ -408,6 +409,16 @@ pub const Model = struct {
         if (model.colours == null) return;
         model.close_colours();
         model.open_colours(model.language) catch {};
+    }
+
+    pub fn set_read_only(model: *Model, is_so: bool) void {
+        if (model.is_read_only == is_so) return;
+        var settings = std.mem.zeroes(c.blk_editor_settings);
+        settings.size = @sizeOf(c.blk_editor_settings);
+        settings.tab_size = model.tab_size;
+        if (model.uses_tabs) settings.flags |= c.BLK_SETTING_TABS;
+        if (is_so) settings.flags |= c.BLK_SETTING_READ_ONLY;
+        if (c.blk_editor_settings_set(model.editor, &settings) == c.BLK_OK) model.is_read_only = is_so;
     }
 
     pub fn close(model: *Model) void {

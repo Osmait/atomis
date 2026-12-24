@@ -442,6 +442,12 @@ pub const Client = struct {
         client.ask_session();
     }
 
+    /// Another session was asked for, and the one of now is still here.
+    pub fn is_switching(client: *const Client) bool {
+        const opening = client.opening orelse return false;
+        return client.session != null and !opening.is_recovery;
+    }
+
     fn ask_session(client: *Client) void {
         const opening = &(client.opening orelse return);
         client.opening_ms = null;

@@ -231,6 +231,8 @@ pub const Files = struct {
             one.model.help.follow(&one.model);
         }
         if (files.list.items.len == 0) try files.open(session.entry);
+        // What is written while another workspace is on its way would be lost.
+        for (files.list.items) |one| one.model.set_read_only(client.is_switching());
         files.help();
     }
 
@@ -376,6 +378,8 @@ pub const Files = struct {
             if (!server.is_of(news.id)) continue;
             files.news += 1;
             server.hear(files, news);
+            if (server.said.items.len > 0) files.client.say_status("{s}", .{server.said.items});
+            server.said.clearRetainingCapacity();
             const name = server.language.pack().server;
             switch (server.news) {
                 .none => return,
