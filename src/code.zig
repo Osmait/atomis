@@ -13,20 +13,25 @@ const Model = model_zig.Model;
 const Popup = @import("popup.zig").Popup;
 const vim_zig = @import("vim.zig");
 const Vim = vim_zig.Vim;
-const row_height = model_zig.row_height;
-const ink = look.ink;
-const quiet = look.quiet;
+const overlay_zig = @import("overlay.zig");
+const Overlay = overlay_zig.Overlay;
 const text_style = look.text_style;
 
-pub const gutter = 80;
-/// Where the arrow of a fold is, before the letters.
-const arrow_left = 64;
+/// Where a click chooses a value to follow, before the numbers.
+const glyph_width = 24;
+/// Where the arrow of a fold is, after the numbers.
+const arrow_width = 26;
+/// Above the first line, as in Atomis.
+pub const top_space = 14;
+/// What stays at each side of the cursor when the text goes sideways, in pixels.
+const reveal_margin = 30;
 const ruler_letters = 100;
 const ruler: [ruler_letters]u8 = @splat('0');
 const parts_max = 256;
 /// Of a row, that say what they are under the mouse.
 const names_max = 64;
 const name_key: u64 = 1 << 60;
+const note_key: u64 = 1 << 61;
 /// Between the presses of a double click.
 const click_ns = 500 * std.time.ns_per_ms;
 /// After a letter, before asking for proposals, and for the arguments: as Monaco.
@@ -51,6 +56,8 @@ pub const Code = struct {
         model: *Model,
         /// Of `Files`. Null with the usual keys.
         vim: ?*Vim = null,
+        /// What the last run and the servers say of each line. It is of the page.
+        overlay: *const Overlay,
     },
 
     const State = struct {
@@ -78,7 +85,19 @@ pub const Code = struct {
         hover_turn: u32 = 0,
         /// The box with a list is over the text, and what comes from the mouse would be over it.
         is_covered: bool = false,
+        /// How far the text is moved to the left, in pixels.
+        left: f32 = 0,
+        /// The note under the mouse: its line, and which one it is of that line.
+        hover_note: ?[2]u32 = null,
+        /// The line that wrote what is under the mouse in the output, and the one of its loop, from 1.
+        marked: [2]u32 = .{ 0, 0 },
+        /// A click before the number of a line, which goes from 1.
+        on_glyph: ?gpuzi.HandlerOf(u32) = null,
+        /// A click on a note: the line and which one.
+        on_note: ?gpuzi.HandlerOf(Pressed) = null,
     };
+
+    pub const Pressed = packed struct(u64) { line: u32, note: u32 };
 
     pub fn list_key(code: *const Code) u64 {
         return key_of(code.data.model);
@@ -130,7 +149,7 @@ pub const Code = struct {
     /// The first row that is seen whole.
     fn row_first(code: *const Code, context: *const Context) u32 {
         const scroll = context.scroll_of(code.list_key()) orelse return 0;
-        return @intFromFloat(@ceil(@max(scroll[1], 0) / row_height));
+        return @intFromFloat(@ceil(@max(scroll[1], 0) / row_high()));
     }
 
     /// One key for Vim. Unused if it has nothing for it, and the window may do something else.
@@ -160,7 +179,7 @@ pub const Code = struct {
             code.reveal(context);
         } else {
             // gpuzi scrolls as little as it can, so the last row says where the first one is.
-            const rows = model.settings.height / row_height;
+            const rows = model.settings.height / look.now.row;
             const wanted = if (shown < first) shown else shown + rows - 1;
             model.is_revealed = true;
             context.reveal_row(code.list_key(), @min(wanted, model.rows_count() -| 1));
@@ -209,8 +228,8 @@ pub const Code = struct {
         const row = model.cursor_row();
         const size = context.size_of(code.list_key()) orelse model.size_known();
         const scroll = context.scroll_of(code.list_key()) orelse .{ 0, 0 };
-        const first: u32 = @intFromFloat(@max(scroll[1], 0) / row_height);
-        const rows: u32 = @intFromFloat(size[1] / row_height);
+        const first: u32 = @intFromFloat(@max(scroll[1], 0) / row_high());
+        const rows: u32 = @intFromFloat(size[1] / row_high());
         const half = rows / 2;
         const last = model.rows_count() -| 1;
         // The lines that stay at the top would hide it.
@@ -220,6 +239,33 @@ pub const Code = struct {
         else if (row > first + rows + half) row + half else if (row < first + covered) row -| covered else row;
         model.is_revealed = true;
         context.reveal_row(code.list_key(), @min(wanted, last));
+        code.reveal_sideways(size[0]);
+    }
+
+    /// The cursor is not out of a side. In a line that fits, the text goes back to its start.
+    fn reveal_sideways(code: *Code, width: f32) void {
+        const model = code.data.model;
+        const place = if (code.data.vim) |vim| if (vim.state(model)) |now| now.cursor else model.selected()[0].cursor else model.selected()[0].cursor;
+        const x: f32 = @floatFromInt(model.box_of(place).left);
+        const room = width - model.gutter();
+        if (room <= 2 * reveal_margin) return;
+        if (x + reveal_margin > code.state.left + room) code.state.left = x + reveal_margin - room;
+        if (x < code.state.left + reveal_margin) code.state.left = @max(x - reveal_margin, 0);
+        if (x + reveal_margin <= room) code.state.left = 0;
+    }
+
+    /// The wheel to a side, or with shift.
+    pub fn wheel(code: *Code, context: *Context, wheeled: gpuzi.Wheeled) void {
+        const by = if (context.modifiers().shift and wheeled.x == 0) wheeled.y else wheeled.x;
+        if (by == 0) return;
+        const size = context.size_of(code.list_key()) orelse return;
+        const model = code.data.model;
+        const room = size[0] - model.gutter();
+        const most = @max(model.text_width() + 4 * model.letter - room, 0);
+        const left = std.math.clamp(code.state.left + by, 0, most);
+        if (left == code.state.left) return;
+        code.state.left = left;
+        context.notify();
     }
 
     pub fn tick(code: *Code, context: *Context) void {
@@ -239,24 +285,42 @@ pub const Code = struct {
         code.redraw(context);
     }
 
-    /// Another file.
-    pub fn show(code: *Code, model: *Model, context: *Context) void {
+    /// Another file, or the same one after `rest_on`.
+    pub fn show(code: *Code, model: *Model, context: *Context, is_same: bool) void {
         // Without the size of the window nobody knows in which row its cursor is.
-        model.resize_as(code.data.model);
+        if (model != code.data.model) model.resize_as(code.data.model);
         code.data.model = model;
+        if (is_same) return code.look_at(model, context);
         code.state.presses = 0;
-        if (context.lease(code.state.popup)) |lease| {
-            defer lease.release();
-            lease.value.data.model = model;
-        }
+        code.state.left = 0;
+        code.state.hover_note = null;
+        code.look_at(model, context);
         code.changed(context);
     }
 
-    /// The servers said something.
-    pub fn hear(code: *Code, listen_to: *Files, context: *Context) void {
-        const before = code.data.model.selected()[0];
-        listen_to.listen();
-        // It may have gone to a definition.
+    /// The file may go away, so the text of another one is here until `show`.
+    pub fn rest_on(code: *Code, model: *Model, context: *Context) void {
+        if (model != code.data.model) model.resize_as(code.data.model);
+        code.data.model = model;
+        code.look_at(model, context);
+    }
+
+    fn look_at(code: *Code, model: *Model, context: *Context) void {
+        const lease = context.lease(code.state.popup) orelse return;
+        defer lease.release();
+        lease.value.data.model = model;
+    }
+
+    /// The line that wrote something, and the one of its loop. Zero is none.
+    pub fn mark_lines(code: *Code, lines: [2]u32, context: *Context) void {
+        if (std.meta.eql(code.state.marked, lines)) return;
+        code.state.marked = lines;
+        context.notify();
+    }
+
+    /// The servers said something. `before` is the main selection of then: it may have gone to a
+    /// definition.
+    pub fn heard(code: *Code, before: c.blk_selection, context: *Context) void {
         if (std.meta.eql(before, code.data.model.selected()[0])) return code.redraw(context);
         if (code.data.vim) |vim| vim.follow(code.data.model, true);
         code.changed(context);
@@ -456,11 +520,16 @@ pub const Code = struct {
         const scroll = context.scroll_of(code.list_key()) orelse return;
         const x = dragged.fraction_x() * size[0];
         const y = scroll[1] + dragged.fraction_y() * size[1];
-        const hit = code.data.model.hit(x - gutter, y);
+        const gutter = code.data.model.gutter();
+        const hit = code.data.model.hit(x - gutter + code.state.left, y);
         const is_drag = dragged.what == .drag;
         code.state.box = null;
         if (!is_drag) if (code.state.on_press) |handler| context.tell(handler);
         if (!is_drag) {
+            if (x < glyph_width) if (code.state.on_glyph) |handler| {
+                return context.tell(handler.with(hit.line + 1));
+            };
+            const arrow_left = gutter - arrow_width;
             if (x >= arrow_left and x < gutter and code.data.model.press_fold(hit.line)) {
                 return code.redraw(context);
             }
@@ -505,13 +574,29 @@ pub const Code = struct {
         _ = context.timers().after(handler, hover_ns) catch {};
     }
 
+    /// The tag is the line of the note, from 1, and which one it is of it.
+    pub fn over_note(code: *Code, context: *Context, hovered: gpuzi.Hovered) void {
+        code.over_word(context, hovered);
+        code.state.hover_note = if (hovered.is_over) .{ hovered.tag >> 4, hovered.tag & 15 } else null;
+    }
+
+    pub fn press_note(code: *Code, context: *Context, pressed: Pressed) void {
+        if (code.state.on_note) |handler| context.tell(handler.with(pressed));
+    }
+
     pub fn tick_hover(code: *Code, context: *Context, turn: u32) void {
         const model = code.data.model;
         if (turn != code.state.hover_turn or model.help.is_open() or code.state.is_covered) return;
+        if (code.state.hover_note) |found| {
+            const line = code.data.overlay.at(found[0]) orelse return;
+            if (found[1] >= line.notes.items.len or line.notes.items[found[1]].more.len == 0) return;
+            model.help.tell(line.notes.items[found[1]].more, model.end_of_line(found[0] - 1));
+            return code.draw_help(context);
+        }
         const row = code.state.hover_row orelse return;
         if (row >= model.rows_count()) return;
         const x = @as(f32, @floatFromInt(code.state.hover_x)) + model.letter / 4;
-        const hit = model.hit(x, @as(f64, @floatFromInt(row)) * row_height + row_height / 2);
+        const hit = model.hit(x, (@as(f64, @floatFromInt(row)) + 0.5) * row_high());
         _ = model.help.ask_words(hit.place);
         model.help.is_by_mouse = true;
         code.draw_help(context);
@@ -539,20 +624,21 @@ pub const Code = struct {
     pub fn describe(code: *const Code, context: *const Context, builder: *gpuzi.Builder) !void {
         const model = code.data.model;
         const size = context.size_of(code.list_key()) orelse model.size_known();
-        try builder.open(.{ .fill = look.base, .clips = true, .style = .{
+        try builder.open(.{ .fill = look.now.editor, .clips = true, .style = .{
             .grow = 1,
             .basis = .{ .points = 0 },
             .min_height = .{ .points = 0 },
+            .padding = .{ .top = top_space },
         } });
+        // The font may be another one at any time, so it is always measured.
         if (context.size_of(ruler_key)) |measured| model.letter = measured[0] / ruler_letters;
-        // Until the font is measured nobody knows where a letter goes.
-        if (model.letter == 0) try add_ruler(builder);
+        try add_ruler(builder);
         // Rows that are counted for another size would be the guess for this one.
         const is_ready = size[0] > 0 and model.letter > 0;
         if (!is_ready) context.next_frame();
-        const letter = if (model.letter > 0) model.letter else 0.6 * look.font_size;
-        const width: u32 = @intFromFloat(@max(size[0] - gutter, 1));
-        if (is_ready) model.resize(width, @intFromFloat(@floor(size[1] / row_height)), letter);
+        const letter = if (model.letter > 0) model.letter else 0.6 * look.now.size;
+        const width: u32 = @intFromFloat(@max(size[0] - model.gutter(), 1));
+        if (is_ready) model.resize(width, @intFromFloat(@floor(size[1] / row_high())), letter);
         const count = if (is_ready) model.rows_count() else 0;
         // The rows that nobody saw are counted between frames.
         if (is_ready and !model.count_rows()) context.next_frame();
@@ -578,10 +664,12 @@ pub const Code = struct {
                 .measures_size = true,
                 .on_text = context.on(.write),
                 .on_drag = context.on(.point),
+                .on_wheel = context.on(.wheel),
+                .wheel_modifiers = null,
                 .answers = answers,
             },
-            .scroll = &.{ .thumb = quiet },
-        }, .{ .count = count, .row_height = row_height });
+            .scroll = &.{ .thumb = look.now.p.surface1 },
+        }, .{ .count = count, .row_height = row_high() });
         var marks_room: [vim_zig.matches_max]vim_zig.Mark = undefined;
         const caret = code.caret_of_vim();
         const marks = code.marks_of_vim(@intCast(range.first), @intCast(range.end), &marks_room);
@@ -593,6 +681,10 @@ pub const Code = struct {
             const frame = model.frame(next, @intCast(range.end)) orelse break;
             const guides = model.guides_of(&frame);
             var row: Row = .{ .model = model, .frame = &frame, .letter = letter, .guides = guides };
+            row.left = code.state.left;
+            row.room = @max(size[0] - model.gutter(), 1);
+            row.overlay = code.data.overlay;
+            row.marked = code.state.marked;
             row.composed = builder.composed(code.list_key());
             row.context = context;
             row.hover_row = code.state.hover_row;
@@ -615,7 +707,7 @@ pub const Code = struct {
         }
         // The rows that are gone since the list was asked.
         while (next < range.end) : (next += 1) {
-            try builder.leaf(.{ .key = rows_key + next, .style = .{ .height = .{ .points = row_height } } });
+            try builder.leaf(.{ .key = rows_key + next, .style = .{ .height = .{ .points = row_high() } } });
             context.next_frame();
         }
         builder.close();
@@ -636,8 +728,8 @@ pub const Code = struct {
         const vim = code.data.vim orelse return &.{};
         const model = code.data.model;
         if (first >= end) return &.{};
-        const place_first = model.hit(0, @floatFromInt(first * row_height)).place;
-        const place_last = model.hit(@floatFromInt(model.settings.width), @floatFromInt((end - 1) * row_height)).place;
+        const place_first = model.hit(0, @floatFromInt(first * look.now.row)).place;
+        const place_last = model.hit(1 << 30, @floatFromInt((end - 1) * look.now.row)).place;
         var found_room: [vim_zig.matches_max]c.blk_vim_match = undefined;
         var count: usize = 0;
         for (vim.matches(model, place_first, place_last + 1, &found_room)) |one| {
@@ -663,6 +755,8 @@ pub const Code = struct {
         const top: u64 = @intFromFloat(@max(scroll[1], 0));
         const frame = model.sticky_frame(top) orelse return;
         var row: Row = .{ .model = model, .frame = &frame, .letter = model.letter };
+        row.left = code.state.left;
+        row.room = @floatFromInt(model.settings.width);
         var index = frame.rows_count;
         while (index > 0) {
             index -= 1;
@@ -672,14 +766,14 @@ pub const Code = struct {
             const y: f32 = @floatFromInt(@as(i64, @intCast(one.top)) - @as(i64, @intCast(frame.scroll_top)));
             try builder.open(.{
                 .key = sticky_key + one.line,
-                .fill = look.panel,
+                .fill = look.now.editor,
                 .clips = true,
                 .pointer = .pointer,
                 .on_click = context.on_with(.go_to_line, one.line),
                 .style = .{ .position = .absolute, .inset = .{
                     .left = .{ .points = 0 },
                     .right = .{ .points = 0 },
-                    .top = .{ .points = y },
+                    .top = .{ .points = top_space + y },
                 } },
             });
             try row.add(builder, sticky_row_key + one.line);
@@ -705,12 +799,13 @@ pub const Code = struct {
         const box = model.box_of(if (is_words) model.help.words_place else model.selected()[0].cursor);
         const top: f32 = @floatCast(@as(f64, @floatFromInt(box.top)) - scroll[1]);
         if (top < 0 or top >= size[1]) return;
-        const below = top + row_height;
+        const below = top + row_high();
         const fits = below + high <= size[1] or top < high;
+        const x = @as(f32, @floatFromInt(box.left)) - code.state.left;
         try builder.leaf(.{
             .style = .{ .position = .absolute, .inset = .{
-                .left = .{ .points = gutter + @as(f32, @floatFromInt(box.left)) },
-                .top = .{ .points = if (fits) below else top - high },
+                .left = .{ .points = model.gutter() + std.math.clamp(x, 0, @max(size[0] - model.gutter() - 200, 0)) },
+                .top = .{ .points = top_space + if (fits) below else top - high },
             } },
             .view = code.state.popup.view(),
             .floats = true,
@@ -726,15 +821,14 @@ pub const Code = struct {
         const scroll = context.scroll_of(code.list_key()) orelse return;
         const box = model.box_of(model.selected()[0].cursor);
         const top: f32 = @floatCast(@as(f64, @floatFromInt(box.top)) - scroll[1]);
-        const high = row_height + 8;
+        const high = row_high() + 8;
         const is_above = top >= high;
         // Without room above there is only one place, and it is for the proposals.
         if (!is_above and model.help.is_open()) return;
         try builder.open(.{
-            .fill = look.panel,
-            .radius = 6,
+            .fill = look.now.p.mantle,
             .border_width = 1,
-            .border_color = look.border,
+            .border_color = look.now.p.surface0,
             .floats = true,
             .style = .{
                 .position = .absolute,
@@ -742,22 +836,22 @@ pub const Code = struct {
                 .gap = 12,
                 .padding = .all(4),
                 .inset = .{
-                    .left = .{ .points = gutter + @as(f32, @floatFromInt(box.left)) },
-                    .top = .{ .points = if (is_above) top - high else top + row_height },
+                    .left = .{ .points = model.gutter() + @max(@as(f32, @floatFromInt(box.left)) - code.state.left, 0) },
+                    .top = .{ .points = top_space + if (is_above) top - high else top + row_high() },
                 },
             },
         });
         if (state.count > 1) {
             var room: [32]u8 = undefined;
             const which = std.fmt.bufPrint(&room, "{d}/{d}", .{ state.active + 1, state.count }) catch "";
-            try builder.leaf(.{ .text = .{ .bytes = which, .style = text_style(quiet) } });
+            try builder.leaf(.{ .text = .{ .bytes = which, .style = text_style(look.now.p.dim) } });
         }
         const now = arguments.now;
         const has_part = state.active == arguments.best and now[1] > now[0];
-        const part: gpuzi.Text.Part = .{ .start = now[0], .end = now[1], .color = look.accent };
+        const part: gpuzi.Text.Part = .{ .start = now[0], .end = now[1], .color = look.now.p.mauve };
         try builder.leaf(.{ .text = .{
             .bytes = arguments.way(state.active),
-            .style = text_style(ink),
+            .style = text_style(look.now.p.text),
             .parts = if (has_part) &.{part} else &.{},
         } });
         builder.close();
@@ -770,7 +864,7 @@ pub const Code = struct {
             .opacity = 0,
             .style = .{ .position = .absolute },
             .keys = &.{ .measures_size = true },
-            .text = .{ .bytes = &ruler, .style = text_style(ink) },
+            .text = .{ .bytes = &ruler, .style = text_style(look.now.p.text) },
         });
     }
 };
@@ -791,6 +885,11 @@ const Row = struct {
     hover_row: ?u32 = null,
     caret: ?Caret = null,
     marks: []const vim_zig.Mark = &.{},
+    /// How far the text is moved to the left, and how much of it is seen.
+    left: f32 = 0,
+    room: f32 = 0,
+    overlay: ?*const Overlay = null,
+    marked: [2]u32 = .{ 0, 0 },
     /// What an input method is writing at the cursor.
     composed: ?@typeInfo(@typeInfo(@TypeOf(gpuzi.Builder.composed)).@"fn".return_type.?).optional.child = null,
 
@@ -804,27 +903,39 @@ const Row = struct {
 
     fn add(row: *const Row, builder: *gpuzi.Builder, key: u64) !void {
         const number_of = row.own().row;
+        const line = if (row.overlay) |overlay| overlay.at(row.own().line + 1) else null;
+        const is_bad = if (line) |one| one.number == .bad and one.severity == null else false;
+        const wrong: ?gpuzi.Color = if (line) |one| if (one.severity) |severity| color_of_severity(severity) else null else null;
+        const is_marked = row.marked[0] == row.own().line + 1;
+        const is_loop = row.marked[1] == row.own().line + 1;
+        const tint = wrong orelse if (is_bad) look.now.p.red else null;
         try builder.open(.{
             .key = key,
-            .style = .{ .height = .{ .points = row_height } },
+            .fill = if (is_marked) look.mix(look.now.editor, look.now.p.mauve, 0.1) else if (tint) |color| look.mix(look.now.editor, color, 0.08) else if (is_loop) look.mix(look.now.editor, look.now.p.yellow, 0.07) else .transparent,
+            .style = .{ .height = .{ .points = row_high() } },
             .keys = if (row.context) |context| &.{ .on_hover = context.on_hover(.over_row, number_of) } else &.{},
         });
-        if (row.own().row_in_line == 0) {
-            var room: [16]u8 = undefined;
-            const number = std.fmt.bufPrint(&room, "{d: >5}", .{row.own().line + 1}) catch unreachable;
-            try add_text(builder, 0, number, &.{}, quiet);
-            if (row.model.fold_at(row.own().line)) |fold| {
-                const arrow = if (fold.is_collapsed == 1) "›" else "⌄";
-                try add_text(builder, arrow_left, arrow, &.{}, if (fold.is_collapsed == 1) ink else quiet);
-            }
-        }
+        const gutter = row.model.gutter();
+        if (if (is_marked) look.now.p.mauve else tint) |color| try builder.leaf(.{ .fill = color, .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = 0 }, .top = .{ .points = 0 } },
+            .width = .{ .points = 2 },
+            .height = .{ .points = row_high() },
+        } });
+        if (row.own().row_in_line == 0) try row.add_number(builder, gutter, line);
+        // What is of the text, which moves to the sides under the numbers.
+        try builder.open(.{ .clips = true, .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = gutter }, .right = .{ .points = 0 }, .top = .{ .points = 0 } },
+            .height = .{ .points = row_high() },
+        } });
         try row.add_guides(builder);
         try row.add_marks(builder);
         try row.add_marks_of_vim(builder);
         try row.add_selections(builder);
-        try row.add_caret(builder);
         try row.add_letters(builder);
         try row.add_problems(builder);
+        try row.add_caret(builder);
         for (row.frame.cursors[0..row.frame.cursors_count]) |cursor| {
             if (cursor.row != row.index) continue;
             if (row.caret) |caret| {
@@ -834,9 +945,96 @@ const Row = struct {
             }
             const x = row.x_of(cursor.at);
             const is_composing = cursor.selection == 0 and row.composed != null;
-            if (is_composing) try row.add_composed(builder, x) else try add_box(builder, x, 2, look.caret_color);
+            if (is_composing) try row.add_composed(builder, x) else try row.add_box(builder, x, 2, look.now.p.mauve);
         }
         if (row.hover_row == number_of) try row.add_names(builder);
+        if (line) |one| try row.add_notes(builder, one);
+        builder.close();
+        builder.close();
+    }
+
+    fn color_of_severity(severity: @import("wire.zig").Severity) gpuzi.Color {
+        return switch (severity) {
+            .@"error" => look.now.p.red,
+            .warning => look.now.p.yellow,
+            .information, .hint => look.now.p.blue,
+        };
+    }
+
+    fn add_number(row: *const Row, builder: *gpuzi.Builder, gutter: f32, line: ?*const overlay_zig.Line) !void {
+        const p = &look.now.p;
+        const line_of = row.own().line;
+        if (line) |one| if (one.glyph == .chosen) try builder.leaf(.{ .fill = p.mauve, .radius = 4, .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = 6 }, .top = .{ .points = row_high() / 2 - 4 } },
+            .width = .{ .points = 8 },
+            .height = .{ .points = 8 },
+        } });
+        var room: [16]u8 = undefined;
+        const number = std.fmt.bufPrint(&room, "{d}", .{line_of + 1}) catch unreachable;
+        const color = if (line) |one| switch (one.number) {
+            .usual => p.surface1,
+            .good => p.green,
+            .bad => p.red,
+        } else p.surface1;
+        const x = gutter - arrow_width - @as(f32, @floatFromInt(number.len)) * row.letter;
+        try add_text(builder, x, number, &.{}, text_style(color));
+        if (row.model.fold_at(line_of)) |fold| {
+            // The arrow of one that is open is seen with the mouse in its row, as in Monaco.
+            const is_closed = fold.is_collapsed == 1;
+            if (!is_closed and row.hover_row != row.own().row) return;
+            try add_text(builder, gutter - arrow_width + 4, if (is_closed) "›" else "⌄", &.{}, text_style(if (is_closed) p.text else p.dim));
+        }
+    }
+
+    /// The values, the logs, the problems and the tests of the line, after its text.
+    fn add_notes(row: *const Row, builder: *gpuzi.Builder, line: *const overlay_zig.Line) !void {
+        if (line.notes.items.len == 0) return;
+        const context = row.context orelse return;
+        const p = &look.now.p;
+        try builder.open(.{ .style = .{
+            .position = .absolute,
+            .direction = .row,
+            .gap = 2 * row.letter,
+            .align_items = .center,
+            .height = .{ .points = row_high() },
+            .inset = .{ .left = .{ .points = Model.pixels(row.own().width) + 2 * row.letter - row.left }, .top = .{ .points = 0 } },
+        } });
+        for (line.notes.items, 0..) |*note, index| {
+            if (index == 16) break;
+            const color = switch (note.tone) {
+                .value => if (note.is_old) p.dim else p.overlay,
+                .log => p.dim,
+                .wrong_log, .wrong, .bad_test => p.red,
+                .warning => p.yellow,
+                .information => p.blue,
+                .good_test => look.now.green_dim,
+            };
+            const is_lens = switch (note.tone) {
+                .value, .log, .wrong_log => false,
+                else => true,
+            };
+            var style = text_style(color);
+            if (is_lens) {
+                style.family = look.family(.italic);
+                style.size = look.scaled(12);
+            }
+            const tag = line.line << 4 | @as(u32, @intCast(index));
+            try builder.open(.{
+                .key = note_key | tag,
+                .keys = &.{ .on_hover = context.on_hover(.over_note, tag) },
+                .pointer = if (note.probe.len > 0) .pointer else .text,
+                .on_click = if (note.probe.len > 0) context.on_with(.press_note, Code.Pressed{ .line = line.line, .note = @intCast(index) }) else null,
+                .style = .{ .shrink = 0 },
+            });
+            // The text changed since the program said it.
+            const struck: []const gpuzi.Text.Part = &.{.{ .start = 0, .end = @intCast(note.text.len), .is_struck = true }};
+            try builder.leaf(.{
+                .paint = if (note.probe.len > 0) &.{ .hovered_color = p.mauve } else null,
+                .text = .{ .bytes = note.text, .style = style, .parts = if (note.is_old) struck else &.{} },
+            });
+            builder.close();
+        }
         builder.close();
     }
 
@@ -846,8 +1044,8 @@ const Row = struct {
             if (number < mark.row_first or number > mark.row_last) continue;
             const start = if (number == mark.row_first) mark.left else Model.pixels(row.own().start_width);
             const end = if (number == mark.row_last) mark.right else Model.pixels(row.own().width);
-            const color = if (mark.is_current) look.current_color else look.match_color;
-            if (end > start) try add_box(builder, start, end - start, color);
+            const color = if (mark.is_current) look.now.match_current else look.now.match;
+            if (end > start) try row.add_box(builder, start, end - start, color);
         }
     }
 
@@ -856,11 +1054,21 @@ const Row = struct {
         if (caret.box.row != row.own().row or row.context == null) return;
         const left: f32 = @floatFromInt(caret.box.left);
         const width = row.width_at(left);
+        const color = look.now.caret_block;
         switch (caret.shape) {
-            c.BLK_VIM_CURSOR_BAR => if (row.composed == null) try add_box(builder, left, 2, look.caret_color),
-            c.BLK_VIM_CURSOR_BLOCK => try add_box(builder, left, width, look.caret_block_color),
+            c.BLK_VIM_CURSOR_BAR => if (row.composed == null) try row.add_box(builder, left, 2, color),
+            c.BLK_VIM_CURSOR_BLOCK => {
+                try row.add_box(builder, left, width, color);
+                // The letter under it, in the colour of what is behind the text.
+                for (row.letters) |one| {
+                    if (@abs(Model.pixels(one.left) - left) >= 1) continue;
+                    const letter = row.text()[one.range.start..one.range.end];
+                    if (letter.len > 0 and letter[0] != '\t') try add_text(builder, left - row.left, letter, &.{}, text_style(look.now.editor));
+                    break;
+                }
+            },
             c.BLK_VIM_CURSOR_HIDDEN => {},
-            else => try add_low_box(builder, left, width, if (caret.shape == c.BLK_VIM_CURSOR_HALF) row_height / 2 else 3),
+            else => try row.add_low_box(builder, left, width, if (caret.shape == c.BLK_VIM_CURSOR_HALF) row_high() / 2 else 3),
         }
     }
 
@@ -890,9 +1098,9 @@ const Row = struct {
                 .keys = &.{ .on_hover = context.on_hover(.over_word, x) },
                 .style = .{
                     .position = .absolute,
-                    .inset = .{ .left = .{ .points = gutter + left }, .top = .{ .points = 0 } },
+                    .inset = .{ .left = .{ .points = left - row.left }, .top = .{ .points = 0 } },
                     .width = .{ .points = row.x_of(at) - left },
-                    .height = .{ .points = row_height },
+                    .height = .{ .points = row_high() },
                 },
             });
         }
@@ -905,12 +1113,12 @@ const Row = struct {
     /// Over the letters that are after it, which are still there.
     fn add_composed(row: *const Row, builder: *gpuzi.Builder, x: f32) !void {
         const composed = row.composed.?;
-        try builder.open(.{ .fill = look.border, .style = .{
+        try builder.open(.{ .fill = look.now.p.surface0, .style = .{
             .position = .absolute,
-            .inset = .{ .left = .{ .points = gutter + x }, .top = .{ .points = 0 } },
-            .height = .{ .points = row_height },
+            .inset = .{ .left = .{ .points = x - row.left }, .top = .{ .points = 0 } },
+            .height = .{ .points = row_high() },
         } });
-        try builder.leaf(.{ .text = .{ .bytes = composed.text, .style = text_style(look.accent) } });
+        try builder.leaf(.{ .text = .{ .bytes = composed.text, .style = text_style(look.now.p.mauve) } });
         builder.close();
     }
 
@@ -918,8 +1126,8 @@ const Row = struct {
         for (row.guides) |guide| {
             const is_down = guide.kind == c.BLK_GUIDE_INDENT or guide.kind == c.BLK_GUIDE_PAIR;
             if (guide.row != row.own().row or !is_down) continue;
-            const color = if (guide.is_active == 1) look.guide_active_color else look.guide_color;
-            try add_box(builder, Model.pixels(guide.x), 1, color);
+            const color = if (guide.is_active == 1) look.now.p.surface1 else look.now.p.surface0;
+            try row.add_box(builder, Model.pixels(guide.x), 1, color);
         }
     }
 
@@ -930,7 +1138,7 @@ const Row = struct {
             var end = row.x_of(one.range.end);
             // The line break is selected too.
             if (one.row_flags & c.BLK_ROW_ENDS == 0) end += row.letter;
-            if (end > start) try add_box(builder, start, end - start, look.selection_color);
+            if (end > start) try row.add_box(builder, start, end - start, look.now.p.surface1);
         }
     }
 
@@ -940,15 +1148,15 @@ const Row = struct {
         const marks = row.frame.decorations[own_row.decorations..][0..own_row.decorations_count];
         for (marks) |one| {
             const color = switch (one.decoration.look) {
-                find_zig.look_match => look.match_color,
-                find_zig.look_current => look.current_color,
-                find_zig.look_scope => look.scope_color,
-                model_zig.look_match => look.pair_color,
+                find_zig.look_match => look.now.match,
+                find_zig.look_current => look.now.match_current,
+                find_zig.look_scope => look.now.match_scope,
+                model_zig.look_match => look.now.p.surface1,
                 else => continue,
             };
             const start = row.x_of(one.range.start);
             const end = row.x_of(one.range.end);
-            if (end > start) try add_box(builder, start, end - start, color);
+            if (end > start) try row.add_box(builder, start, end - start, color);
         }
     }
 
@@ -958,15 +1166,15 @@ const Row = struct {
         const marks = row.frame.decorations[own_row.decorations..][0..own_row.decorations_count];
         for (marks) |one| {
             const color = switch (one.decoration.look) {
-                help_zig.look_error => look.error_color,
-                help_zig.look_warning => look.warning_color,
+                help_zig.look_error => look.now.p.red,
+                help_zig.look_warning => look.now.p.yellow,
                 else => continue,
             };
             const start = row.x_of(one.range.start);
             const width = @max(row.x_of(one.range.end) - start, row.letter / 2);
             try builder.leaf(.{ .fill = color, .style = .{
                 .position = .absolute,
-                .inset = .{ .left = .{ .points = gutter + start }, .top = .{ .points = row_height - 3 } },
+                .inset = .{ .left = .{ .points = start - row.left }, .top = .{ .points = row_high() - 3 } },
                 .width = .{ .points = width },
                 .height = .{ .points = 2 },
             } });
@@ -976,11 +1184,12 @@ const Row = struct {
     fn add_letters(row: *const Row, builder: *gpuzi.Builder) !void {
         const letters = row.text();
         var piece: u32 = 0;
-        var run_start: u32 = 0;
+        // Only what is seen: a line may be much longer than the window.
+        var run_start, const last = row.bytes_seen();
         var parts: [parts_max]gpuzi.Text.Part = undefined;
-        while (run_start < letters.len) {
+        while (run_start < last) {
             var end = run_start;
-            while (end < letters.len and is_plain(letters, end)) end += 1;
+            while (end < last and is_plain(letters, end)) end += 1;
             // A tab, or a letter with all that is joined to it.
             if (end == run_start) end = row.letter_end(end);
             if (letters[run_start] != '\t') {
@@ -988,6 +1197,25 @@ const Row = struct {
             }
             run_start = end;
         }
+    }
+
+    /// From the first letter that is not out of the left side to the last one before the right one.
+    fn bytes_seen(row: *const Row) [2]u32 {
+        if (row.letters.len == 0) return .{ 0, 0 };
+        const first = row.letter_from(row.left);
+        const last = row.letter_from(row.left + row.room);
+        return .{ row.letters[first].range.start, row.letters[last].range.end };
+    }
+
+    /// The last letter that starts at a pixel of the line or before it.
+    fn letter_from(row: *const Row, x: f32) usize {
+        var low: usize = 0;
+        var high = row.letters.len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (Model.pixels(row.letters[middle].left) <= x) low = middle else high = middle;
+        }
+        return low;
     }
 
     /// Whether it is a letter of ASCII with nothing joined to it, which goes with the ones beside it.
@@ -1018,27 +1246,25 @@ const Row = struct {
             const from = @max(one.range.start, start);
             const to = @min(one.range.end, end);
             if (from < to) {
-                room[count] = .{
-                    .start = from - start,
-                    .end = to - start,
-                    .color = row.color_of(one),
-                };
+                const own_ink = row.ink_of(one);
+                room[count] = .{ .start = from - start, .end = to - start, .color = own_ink.color };
+                if (own_ink.face != .plain) room[count].family = look.family(own_ink.face);
                 count += 1;
             }
             // The rest of it is in the next run.
             if (one.range.end > end) break;
             piece.* += 1;
         }
-        try add_text(builder, gutter + x, row.text()[start..end], room[0..count], ink);
+        try add_text(builder, x - row.left, row.text()[start..end], room[0..count], text_style(look.now.p.text));
     }
 
-    fn color_of(row: *const Row, piece: c.blk_row_piece) gpuzi.Color {
+    fn ink_of(row: *const Row, piece: c.blk_row_piece) look.Ink {
         for (row.frame.looks[piece.looks..][0..piece.looks_count]) |one| {
-            if (one >= model_zig.look_pair and one - model_zig.look_pair < look.pair_colors.len) {
-                return look.pair_colors[one - model_zig.look_pair];
+            if (one >= model_zig.look_pair and one - model_zig.look_pair < look.pairs_count) {
+                return .{ .color = look.now.pairs[one - model_zig.look_pair], .face = .plain };
             }
         }
-        return look.color_of(row.model.type_name(piece.token));
+        return look.ink_of(row.model.type_name(piece.token));
     }
 
     fn x_of(row: *const Row, at: u32) f32 {
@@ -1057,35 +1283,33 @@ const Row = struct {
         }
         return low;
     }
+
+    fn add_low_box(row: *const Row, builder: *gpuzi.Builder, x: f32, width: f32, height: f32) !void {
+        try builder.leaf(.{ .fill = look.now.caret_block, .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = x - row.left }, .top = .{ .points = row_high() - height } },
+            .width = .{ .points = width },
+            .height = .{ .points = height },
+        } });
+    }
+
+    fn add_box(row: *const Row, builder: *gpuzi.Builder, x: f32, width: f32, color: gpuzi.Color) !void {
+        try builder.leaf(.{ .fill = color, .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = x - row.left }, .top = .{ .points = 0 } },
+            .width = .{ .points = width },
+            .height = .{ .points = row_high() },
+        } });
+    }
 };
 
-fn add_text(
-    builder: *gpuzi.Builder,
-    x: f32,
-    bytes: []const u8,
-    parts: []const gpuzi.Text.Part,
-    color: gpuzi.Color,
-) !void {
+fn row_high() f32 {
+    return @floatFromInt(look.now.row);
+}
+
+fn add_text(builder: *gpuzi.Builder, x: f32, bytes: []const u8, parts: []const gpuzi.Text.Part, style: gpuzi.Text.Style) !void {
     try builder.leaf(.{
         .style = .{ .position = .absolute, .inset = .{ .left = .{ .points = x } } },
-        .text = .{ .bytes = bytes, .style = text_style(color), .parts = parts },
+        .text = .{ .bytes = bytes, .style = style, .parts = parts },
     });
-}
-
-fn add_low_box(builder: *gpuzi.Builder, x: f32, width: f32, height: f32) !void {
-    try builder.leaf(.{ .fill = look.caret_block_color, .style = .{
-        .position = .absolute,
-        .inset = .{ .left = .{ .points = gutter + x }, .top = .{ .points = row_height - height } },
-        .width = .{ .points = width },
-        .height = .{ .points = height },
-    } });
-}
-
-fn add_box(builder: *gpuzi.Builder, x: f32, width: f32, color: gpuzi.Color) !void {
-    try builder.leaf(.{ .fill = color, .style = .{
-        .position = .absolute,
-        .inset = .{ .left = .{ .points = gutter + x }, .top = .{ .points = 0 } },
-        .width = .{ .points = width },
-        .height = .{ .points = row_height },
-    } });
 }

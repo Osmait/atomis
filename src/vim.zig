@@ -313,5 +313,5 @@ test "each key of the window has the one of Vim" {
     try std.testing.expectEqual(null, key_of(.redo, .{ .ctrl = true, .shift = true }));
     try std.testing.expectEqual(null, key_of(.comment, .{ .ctrl = true }));
     try std.testing.expectEqual(c.BLK_VIM_CONTROL | 'f', key_of_order(.find, .{ .ctrl = true }).?);
-    try std.testing.expectEqual(null, key_of_order(.save, .{ .ctrl = true }));
+    try std.testing.expectEqual(null, key_of_order(.format, .{ .ctrl = true }));
 }

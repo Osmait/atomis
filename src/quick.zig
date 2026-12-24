@@ -2,11 +2,16 @@
 //! symbol, or what a language server found.
 const std = @import("std");
 const gpuzi = @import("gpuzi");
+const c = @import("blinky");
 const action_zig = @import("action.zig");
 const commands = @import("commands.zig");
 const look = @import("look.zig");
-const project = @import("project.zig");
+const paths = @import("paths.zig");
+const icons = @import("icons.zig");
+const ui = @import("ui.zig");
+const wire = @import("wire.zig");
 const Files = @import("files.zig").Files;
+const Shown = @import("shown.zig").Shown;
 
 pub const rows_max = 12;
 pub const bytes_max = 256;
@@ -44,27 +49,40 @@ pub const Kind = enum {
         return .files;
     }
 
-    fn title(kind: Kind) []const u8 {
+    /// What the box says while nothing is written.
+    pub fn title(kind: Kind) []const u8 {
         return switch (kind) {
-            .files => "File, or  > command  : line  @ symbol  # symbol of the project",
-            .line => "Line, and column after another :",
-            .commands => "Command",
-            .symbols => "Symbol of this file",
-            .project_symbols => "Symbol of the project",
-            .problems => "Problems",
-            .references => "References",
-            .fixes => "Fix or refactor",
-            .name => "New name",
+            .files => "search or create a file… (> for commands)",
+            .line => "line, and column after another :",
+            .commands => "command",
+            .symbols => "symbol of this file",
+            .project_symbols => "symbol of the workspace",
+            .problems => "problems",
+            .references => "references",
+            .fixes => "fix or refactor",
+            .name => "new name",
+        };
+    }
+
+    fn footer(kind: Kind) []const u8 {
+        return switch (kind) {
+            .files => "↵ open · Ctrl+↵ open and run · : line · @ symbol · esc close",
+            .line, .symbols, .project_symbols, .problems, .references => "↵ go · esc close",
+            .commands => "↵ run · esc close",
+            .fixes => "↵ apply · esc close",
+            .name => "↵ rename · esc close",
         };
     }
 };
 
-/// A place of a file that may not be open. The path is a whole one.
+/// A place of a file that may not be open. The path is the one in the session.
 pub const Spot = struct { path: []const u8, line: u64, column: u64, encoding: u32 };
 
 pub const Goes = union(enum) {
-    /// From the folder of the project.
+    /// From the folder of the sources.
     file: []const u8,
+    /// A file that is not there yet.
+    create: []const u8,
     spot: Spot,
     run: commands.Run,
     /// The name of an action of the server.
@@ -119,15 +137,24 @@ pub const Quick = struct {
     }
 
     /// The lists that need nobody else.
-    pub fn fill(quick: *Quick, files: *const Files) !void {
+    pub fn fill(quick: *Quick, files: *const Files, shown: *const Shown) !void {
         const memory = quick.memory.?.allocator();
         switch (quick.kind) {
             .files => {
-                const text = try project.list(files.io, memory, files.folder);
-                var names = std.mem.tokenizeScalar(u8, text, 0);
-                while (names.next()) |name| {
-                    try quick.rows.append(memory, .{ .label = name, .goes = .{ .file = name } });
+                const session = &(files.client.session orelse return);
+                for (session.files.items) |*file| {
+                    const own = try memory.dupe(u8, file.path);
+                    try quick.rows.append(memory, .{ .label = own, .goes = .{ .file = own } });
                 }
+            },
+            .problems => for (shown.problems) |*problem| {
+                const own = problem.own;
+                const path = try memory.dupe(u8, wire.path_of(own.path, files.entry()));
+                try quick.rows.append(memory, .{
+                    .label = try memory.dupe(u8, std.mem.sliceTo(own.message, '\n')),
+                    .detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ path, own.line }),
+                    .goes = .{ .spot = .{ .path = path, .line = own.line -| 1, .column = own.column -| 1, .encoding = c.BLK_ENCODING_UTF16 } },
+                });
             },
             .commands => for (commands.list) |one| {
                 const row: Row = .{ .label = one.name, .detail = one.keys, .goes = .{ .run = one.run } };
@@ -146,7 +173,7 @@ pub const Quick = struct {
             own.label = try memory.dupe(u8, row.label);
             own.detail = try memory.dupe(u8, row.detail);
             switch (own.goes) {
-                .file, .fix => |*text| text.* = try memory.dupe(u8, text.*),
+                .file, .create, .fix => |*text| text.* = try memory.dupe(u8, text.*),
                 .spot => |*spot| spot.path = try memory.dupe(u8, spot.path),
                 .run => {},
             }
@@ -161,12 +188,24 @@ pub const Quick = struct {
         const letters = std.mem.trim(u8, written[@min(quick.kind.sign().len, written.len)..], " ");
         // The server looks for the ones of the project with its own rules.
         const is_whole = letters.len == 0 or quick.kind == .project_symbols;
-        quick.found.ensureTotalCapacity(quick.memory.?.allocator(), quick.rows.items.len) catch return;
+        const memory = quick.memory.?.allocator();
+        quick.offer_new(memory, letters) catch {};
+        quick.found.ensureTotalCapacity(memory, quick.rows.items.len) catch return;
         for (quick.rows.items, 0..) |row, index| {
-            const score = if (is_whole) 0 else score_of(row.label, letters) orelse continue;
+            const score = if (is_whole) 0 else if (row.goes == .create) -10_000 else score_of(row.label, letters) orelse continue;
             quick.found.appendAssumeCapacity(.{ .row = @intCast(index), .score = score });
         }
         std.mem.sortUnstable(Found, quick.found.items, {}, is_before);
+    }
+
+    /// The last row makes the file that is written, if there is none with that name.
+    fn offer_new(quick: *Quick, memory: std.mem.Allocator, letters: []const u8) !void {
+        if (quick.kind != .files) return;
+        if (quick.rows.items.len > 0 and quick.rows.items[quick.rows.items.len - 1].goes == .create) _ = quick.rows.pop();
+        if (!paths.is_good(letters)) return;
+        for (quick.rows.items) |row| if (std.ascii.eqlIgnoreCase(row.label, letters)) return;
+        const own = try memory.dupe(u8, letters);
+        try quick.rows.append(memory, .{ .label = try std.fmt.allocPrint(memory, "create {s}", .{own}), .goes = .{ .create = own } });
     }
 
     fn is_before(_: void, a: Found, b: Found) bool {
@@ -187,68 +226,69 @@ pub const Quick = struct {
         return quick.rows.items[quick.found.items[at].row].goes;
     }
 
-    /// `leave` takes the keys that are for the list, and `choose` the row that is pressed.
     pub fn describe(quick: *const Quick, context: anytype, builder: *gpuzi.Builder, field: anytype) !void {
+        const p = &look.now.p;
         const keys = &.{ .escape, .up, .down, .page_up, .page_down };
+        try builder.open(.{ .style = .{
+            .position = .absolute,
+            .inset = .{ .left = .{ .points = 0 }, .right = .{ .points = 0 }, .top = .{ .points = 90 } },
+            .align_items = .center,
+        } });
         try builder.open(.{
-            .fill = look.panel,
-            .radius = 8,
+            .floats = true,
+            .clips = true,
+            .fill = p.surface,
+            .radius = 10,
             .border_width = 1,
-            .border_color = look.border,
-            .shadow = .{ .y = 8, .blur = 24, .color = look.shadow },
-            .style = .{
-                .position = .absolute,
-                .inset = .{ .left = .{ .points = 160 }, .right = .{ .points = 160 }, .top = .{ .points = 40 } },
-                .padding = .all(8),
-                .gap = 4,
-            },
+            .border_color = p.surface1,
+            .shadow = look.shadow,
+            .style = .{ .width = .{ .points = 560 }, .max_width = .{ .percent = 92 } },
             .keys = &.{ .answers = context.answers(action_zig.Action, keys, .act_in_box) },
         });
-        try builder.leaf(.{ .view = field });
-        var room: [160]u8 = undefined;
-        try builder.leaf(.{
-            .style = .{ .padding = .{ .left = 6, .right = 6 } },
-            .text = .{ .bytes = quick.words_above(&room), .style = look.text_style(look.quiet) },
-        });
+        try builder.open(.{ .style = ui.row(9, ui.edges(8, 14)) });
+        try icons.add(builder, .search, 14, p.overlay);
+        var style = ui.fills;
+        style.min_height = .auto;
+        try builder.leaf(.{ .style = style, .view = field });
+        if (quick.is_waiting) try ui.text(builder, "asking…", look.words(11, p.dim));
+        builder.close();
+        try builder.leaf(.{ .fill = p.surface0, .style = .{ .height = .{ .points = 1 } } });
         const first = quick.selected -| (rows_max - 1);
         const last = @min(first + rows_max, quick.found.items.len);
-        for (quick.found.items[first..last], first..) |found, index| {
-            try add_row(context, builder, quick.rows.items[found.row], @intCast(index), index == quick.selected);
+        if (last > first) {
+            try builder.open(.{ .style = .{ .padding = .all(6), .gap = 1 } });
+            for (quick.found.items[first..last], first..) |found, index| {
+                try add_row(context, builder, quick.rows.items[found.row], @intCast(index), index == quick.selected);
+            }
+            builder.close();
+        } else if (quick.kind != .name and quick.kind != .line and !quick.is_waiting) {
+            try builder.leaf(.{ .style = .{ .padding = ui.edges(10, 14) }, .text = .{ .bytes = "nothing matches", .style = look.words(12, p.dim) } });
         }
+        try builder.leaf(.{ .fill = p.surface0, .style = .{ .height = .{ .points = 1 } } });
+        try builder.leaf(.{ .style = .{ .padding = ui.edges(7, 14) }, .text = .{ .bytes = quick.kind.footer(), .style = look.words(11, p.dim) } });
+        builder.close();
         builder.close();
     }
 
-    fn words_above(quick: *const Quick, room: []u8) []const u8 {
-        const title = quick.kind.title();
-        if (quick.is_waiting) return std.fmt.bufPrint(room, "{s}: asking", .{title}) catch title;
-        const has_count = quick.kind != .name and quick.kind != .line;
-        if (!has_count) return title;
-        return std.fmt.bufPrint(room, "{s}  ({d})", .{ title, quick.found.items.len }) catch title;
-    }
-
     fn add_row(context: anytype, builder: *gpuzi.Builder, row: Row, at: u32, is_selected: bool) !void {
+        const p = &look.now.p;
         try builder.open(.{
             .key = row_key + at,
-            .radius = 4,
+            .radius = 6,
             .pointer = .pointer,
-            .fill = if (is_selected) look.selection_color else .transparent,
+            .fill = if (is_selected) p.surface0 else .transparent,
+            .hovered_fill = if (is_selected) p.surface0 else look.now.surface0_dim,
             .on_click = context.on_with(.choose_row, at),
             .clips = true,
-            .style = .{
-                .direction = .row,
-                .gap = 16,
-                .padding = .{ .left = 6, .top = 2, .right = 6, .bottom = 2 },
-            },
+            .style = ui.row(10, ui.edges(6, 10)),
         });
-        try builder.leaf(.{
-            .style = .{ .shrink = 0 },
-            .text = .{ .bytes = row.label, .style = look.text_style(look.ink) },
-        });
-        if (row.detail.len > 0) try builder.leaf(.{
-            .style = .{ .grow = 1, .basis = .{ .points = 0 }, .min_width = .{ .points = 0 } },
-            .clips = true,
-            .text = .{ .bytes = row.detail, .style = look.text_style(look.quiet) },
-        });
+        switch (row.goes) {
+            .file => |path| try icons.add_kind(builder, .of(path), 15, 1),
+            .create => try icons.add(builder, .file_plus, 14, p.mauve),
+            else => {},
+        }
+        try ui.text_that_fills(builder, row.label, look.words(13, if (is_selected) p.text else p.subtext));
+        if (row.detail.len > 0) try ui.text(builder, row.detail, look.words(11, p.dim));
         builder.close();
     }
 };
@@ -295,6 +335,20 @@ fn score_from(name: []const u8, written: []const u8, start: usize) ?i32 {
 fn is_edge(before: u8, letter: u8) bool {
     if (!std.ascii.isAlphanumeric(before)) return true;
     return std.ascii.isLower(before) and std.ascii.isUpper(letter);
+}
+
+test "a name that is not there can be a new file, after the ones that look like it" {
+    var quick: Quick = .{};
+    quick.open(std.testing.allocator, .files);
+    defer quick.close();
+    try quick.give(&.{ .{ .label = "main.rs", .goes = .{ .file = "main.rs" } }, .{ .label = "lib/util.rs", .goes = .{ .file = "lib/util.rs" } } });
+    quick.ask("ma.rs");
+    try std.testing.expectEqual(2, quick.found.items.len);
+    try std.testing.expectEqualStrings("ma.rs", quick.chosen(1).?.create);
+    quick.ask("main.rs");
+    try std.testing.expectEqual(1, quick.found.items.len);
+    quick.ask("../x");
+    try std.testing.expectEqual(0, quick.found.items.len);
 }
 
 test "the file that somebody means goes first" {

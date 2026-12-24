@@ -1,91 +1,135 @@
-//! An editor in a window: Blinky says what is in each row, and gpuzi draws it with a real font.
+//! Atomis in a window of its own: gpuzi draws it, Blinky is the editor, and `atomis-server` runs the
+//! programs.
 //!
-//! blinky_window FILE...
+//! atomis [--server PATH] [--root PATH]
 const std = @import("std");
 const gpuzi = @import("gpuzi");
-const files_zig = @import("files.zig");
+const fonts_zig = @import("fonts.zig");
+const icons = @import("icons.zig");
 const model_zig = @import("model.zig");
 const page_zig = @import("page.zig");
-const Files = files_zig.Files;
+const Client = @import("client.zig").Client;
+const Files = @import("files.zig").Files;
+const Shown = @import("shown.zig").Shown;
 
-pub const ui_options: gpuzi.Ui.Options = .{
-    .entities = &.{
-        .of(page_zig.Page, 1),
-        .of(@import("code.zig").Code, 1),
-        .of(@import("popup.zig").Popup, 1),
-        .of(gpuzi.TextField, 3),
-    },
-    // The thread that waits for each language server only says that there is something.
-    .sources = .{ .channels = &@as([files_zig.servers_max]u32, @splat(16)) },
-    .fonts = .{ .families = &.{.{ .name = "JetBrains Mono" }} },
-    .shortcuts = @import("action.zig").shortcuts,
-};
+pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
+    return .{
+        .entities = &.{
+            .of(page_zig.Page, 1),
+            .of(@import("code.zig").Code, 1),
+            .of(@import("popup.zig").Popup, 1),
+            .of(gpuzi.TextField, page_zig.fields_count),
+        },
+        // The threads only say that there is something, and one channel is enough for that.
+        .sources = .{ .channels = &.{16} },
+        .fonts = .{ .families = fonts.families },
+        .images = icons.limits,
+        .shortcuts = @import("action.zig").shortcuts,
+    };
+}
 
-fn kept_folder(init: std.process.Init) !?[]const u8 {
+const usage =
+    \\usage: atomis [--server PATH] [--root PATH]
+    \\
+    \\  --server PATH  the program atomis-server, or ATOMIS_SERVER
+    \\  --root PATH    the folder of Atomis, for the tools that its server needs, or ATOMIS_ROOT
+    \\
+;
+
+const Arguments = struct { server: ?[]const u8 = null, root: ?[]const u8 = null };
+
+fn read_arguments(list: []const [:0]const u8) error{Wrong}!Arguments {
+    var arguments: Arguments = .{};
+    var at: usize = 0;
+    while (at < list.len) : (at += 2) {
+        if (at + 1 == list.len) return error.Wrong;
+        if (std.mem.eql(u8, list[at], "--server")) {
+            arguments.server = list[at + 1];
+        } else if (std.mem.eql(u8, list[at], "--root")) {
+            arguments.root = list[at + 1];
+        } else return error.Wrong;
+    }
+    return arguments;
+}
+
+/// What only this window knows, as its layout, is kept there.
+fn state_folder(init: std.process.Init) !?[]const u8 {
     const names = init.environ_map;
     const gpa = init.arena.allocator();
     if (names.get("XDG_STATE_HOME")) |state| {
-        if (std.fs.path.isAbsolute(state)) return try std.fmt.allocPrint(gpa, "{s}/blinky", .{state});
+        if (std.fs.path.isAbsolute(state)) return try std.fmt.allocPrint(gpa, "{s}/atomis-gpuzi", .{state});
     }
     const home = names.get("HOME") orelse return null;
-    return try std.fmt.allocPrint(gpa, "{s}/.local/state/blinky", .{home});
+    return try std.fmt.allocPrint(gpa, "{s}/.local/state/atomis-gpuzi", .{home});
 }
 
-/// The file `blinky/vimrc` of the settings of the person, or nothing.
-fn vim_settings(init: std.process.Init) ![]const u8 {
+/// Beside this program, or beside the folder of this repository, which is where it is built.
+fn find_server(init: std.process.Init) ![]const u8 {
     const gpa = init.arena.allocator();
-    const home = init.environ_map.get("HOME") orelse return "";
-    const folder = init.environ_map.get("XDG_CONFIG_HOME") orelse try std.fmt.allocPrint(gpa, "{s}/.config", .{home});
-    const path = try std.fmt.allocPrint(gpa, "{s}/blinky/vimrc", .{folder});
-    return std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20)) catch "";
+    if (init.environ_map.get("ATOMIS_SERVER")) |path| return path;
+    const folder = std.process.executableDirPathAlloc(init.io, gpa) catch return "atomis-server";
+    const places = [_][]const u8{ "atomis-server", "../../../atomis-blinky/apps/server-rs/target/release/atomis-server", "../../../atomis-blinky/apps/server-rs/target/debug/atomis-server" };
+    for (places) |place| {
+        const path = try std.fs.path.join(gpa, &.{ folder, place });
+        std.Io.Dir.cwd().access(init.io, path, .{ .execute = true }) catch continue;
+        return path;
+    }
+    return "atomis-server";
 }
 
 pub fn main(init: std.process.Init) !void {
-    const arguments = try init.minimal.args.toSlice(init.arena.allocator());
-    const has_vim = arguments.len > 1 and std.mem.eql(u8, arguments[1], "--vim");
-    const paths = arguments[@min(arguments.len, @as(usize, if (has_vim) 2 else 1))..];
-    if (paths.len == 0) {
-        std.debug.print("usage: blinky_window [--vim] FILE...\n", .{});
+    const list = try init.minimal.args.toSlice(init.arena.allocator());
+    const arguments = read_arguments(list[@min(list.len, 1)..]) catch {
+        std.debug.print("{s}", .{usage});
         std.process.exit(2);
-    }
-    @import("model.zig").tell_failures();
-    var ui: gpuzi.Ui = try .init(init.gpa, ui_options);
-    defer ui.deinit(init.gpa);
-    var files: Files = try .init(init.gpa, init.io, paths[0]);
-    defer files.deinit();
-    files.kept = try kept_folder(init);
-    // The window closes without asking.
-    defer _ = files.keep_unsaved();
-    for (&files.ends, 0..) |*end, index| end.* = ui.channels().open_pair(.of(index), .lines);
-    for (paths) |path| try files.open(path);
-    files.at = 0;
-    files.vim_settings = try vim_settings(init);
-    if (has_vim) if (try files.flip_vim()) |line| {
-        std.debug.print("line {d} of the settings of Vim is wrong\n", .{line});
     };
-    const page = try page_zig.show(init.gpa, &ui, &files);
-    for (0..files_zig.servers_max) |index| ui.listen(.of(index), page.on(.wake_up));
-    {
-        var lease = ui.lease(page).?;
-        defer lease.release();
-        _ = try lease.context.timers().after(lease.context.on(.look_at_disk), page_zig.look_ns);
-    }
+    model_zig.tell_failures();
+    const arena = init.arena.allocator();
+    const fonts: fonts_zig.Fonts = try .init(arena, gpuzi.list_font_families(arena) catch &.{});
+    var ui: gpuzi.Ui = try .init(init.gpa, options_of(&fonts));
+    defer ui.deinit(init.gpa);
+    icons.load(&ui);
+    const client: *Client = try .create(init.gpa, init.io, init.environ_map, .{
+        .server = .{ .path = arguments.server orelse try find_server(init), .root = arguments.root orelse init.environ_map.get("ATOMIS_ROOT") },
+        .state = try state_folder(init),
+    });
+    defer client.destroy();
+    var files: Files = try .init(init.gpa, client);
+    defer files.deinit();
+    var shown: Shown = .init(init.gpa);
+    defer shown.deinit();
+    client.inbox.end = ui.channels().open_pair(.of(0), .lines);
+    const page = try page_zig.show(init.gpa, &ui, &files, &shown, &fonts);
+    ui.listen(.of(0), page.on(.wake_up));
+    client.start();
     var app: gpuzi.App = undefined;
     try app.init(init.gpa, .{
-        .title = "Blinky",
-        .app_id = "org.example.blinky",
+        .title = "Atomis",
+        .app_id = "atomis-gpuzi",
         .limits = .{ .clipboard_bytes_max = model_zig.copied_bytes_max },
     }, ui.view());
     defer app.deinit();
     try app.run();
+    files.send(true);
 }
 
 test {
     _ = @import("window_test.zig");
-    _ = @import("monkey_test.zig");
-    _ = @import("project.zig");
+    _ = @import("window_server_test.zig");
     _ = @import("quick.zig");
     _ = @import("arguments.zig");
     _ = @import("commands.zig");
     _ = @import("vim.zig");
+    _ = @import("look.zig");
+    _ = @import("fonts.zig");
+    _ = @import("icons.zig");
+    _ = @import("files.zig");
+    _ = @import("server.zig");
+}
+
+test "the arguments" {
+    const good = try read_arguments(&.{ "--root", "/a", "--server", "/b" });
+    try std.testing.expectEqualStrings("/b", good.server.?);
+    try std.testing.expectError(error.Wrong, read_arguments(&.{"--server"}));
+    try std.testing.expectError(error.Wrong, read_arguments(&.{ "a", "b" }));
 }

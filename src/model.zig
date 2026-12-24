@@ -4,10 +4,10 @@ const c = @import("blinky");
 const grammars = @import("blinky_grammars");
 const Find = @import("find.zig").Find;
 const Help = @import("help.zig").Help;
+const look = @import("look.zig");
 
 /// Units of the view in a pixel.
 pub const units_per_pixel = 1_024;
-pub const row_height = 22;
 pub const cursors_max = 1_000;
 const tab_size_usual = 4;
 /// Each one looks at some KiB of the text.
@@ -175,13 +175,13 @@ pub const Model = struct {
         try check(c.blk_view_settings_usual(&view.settings));
         view.settings.flags |= c.BLK_VIEW_MEASURES_LETTERS;
         view.settings.width = 1;
-        view.settings.height = row_height;
-        view.settings.row_height = row_height;
+        view.settings.height = look.now.row;
+        view.settings.row_height = look.now.row;
         view.settings.units = units_per_pixel;
         view.settings.narrow = 9 * units_per_pixel;
         view.settings.wide = 2 * view.settings.narrow;
         view.settings.control = view.settings.narrow;
-        view.settings.wrap = c.BLK_WRAP_ON;
+        view.settings.wrap = c.BLK_WRAP_OFF;
         view.settings.colour_lines = colour_lines_in_frame;
         model.settings = view.settings;
         try check(c.blk_view_create(&view, &model.view));
@@ -278,7 +278,7 @@ pub const Model = struct {
         looks.shows = c.BLK_BRACKETS_SHOW_ALWAYS;
         looks.match = .{ .look = look_match, .paint = c.BLK_PAINT_BACK };
         looks.look_first = look_pair;
-        looks.looks_count = @import("look.zig").pair_colors.len;
+        looks.looks_count = look.pairs_count;
         looks.look_unexpected = @import("help.zig").look_error;
         try check(c.blk_view_brackets_set(model.view, &looks));
     }
@@ -598,12 +598,13 @@ pub const Model = struct {
     pub fn resize(model: *Model, width: u32, rows: u32, letter: f32) void {
         var wanted = model.settings;
         wanted.width = @max(width, 1);
-        wanted.height = @max(rows, 1) * row_height;
+        wanted.row_height = look.now.row;
+        wanted.height = @max(rows, 1) * wanted.row_height;
         wanted.narrow = @intFromFloat(@round(letter * units_per_pixel));
         wanted.wide = 2 * wanted.narrow;
         wanted.control = wanted.narrow;
         if (std.meta.eql(wanted, model.settings)) return;
-        if (wanted.narrow != model.settings.narrow) {
+        if (wanted.narrow != model.settings.narrow or wanted.row_height != model.settings.row_height) {
             c.blk_view_widths_clear(model.view);
             for (&model.letters) |*one| one.stamp = 0;
         }
@@ -615,14 +616,38 @@ pub const Model = struct {
     pub fn resize_as(model: *Model, other: *const Model) void {
         if (other.letter == 0 or model == other) return;
         model.letter = other.letter;
-        model.resize(other.settings.width, other.settings.height / row_height, other.letter);
+        model.resize(other.settings.width, other.settings.height / other.settings.row_height, other.letter);
     }
 
     /// Of the window with its gutter, before gpuzi measures it for this file.
     pub fn size_known(model: *const Model) [2]f32 {
         if (model.letter == 0 or model.settings.width <= 1) return .{ 0, 0 };
         const width: f32 = @floatFromInt(model.settings.width);
-        return .{ width + @import("code.zig").gutter, @floatFromInt(model.settings.height) };
+        return .{ width + model.gutter(), @floatFromInt(model.settings.height) };
+    }
+
+    /// What is before the text: a sign, the number of the line, and the arrow of a fold.
+    pub fn gutter(model: *const Model) f32 {
+        const letter = if (model.letter > 0) model.letter else 0.6 * look.now.size;
+        var digits: f32 = 5;
+        var most: u64 = 99_999;
+        const lines = c.blk_text_end(c.blk_document_text(model.document)).line + 1;
+        while (lines > most) : (most = most * 10 + 9) digits += 1;
+        return @ceil(24 + digits * letter + 26);
+    }
+
+    pub fn end_of_line(model: *const Model, line: u64) u64 {
+        var place: u64 = 0;
+        const position: c.blk_position = .{ .line = line, .column = std.math.maxInt(u32) };
+        _ = c.blk_text_position_find(c.blk_document_text(model.document), position, c.BLK_ENCODING_UTF8, &place);
+        return place;
+    }
+
+    /// How wide the longest line that was seen is, in pixels.
+    pub fn text_width(model: *Model) f32 {
+        var info = sized(c.blk_view_info);
+        while (c.blk_view_info_get(model.view, &info) == c.BLK_NEEDS_WIDTHS) model.give_widths();
+        return @floatFromInt(info.width);
     }
 
     pub fn rows_count(model: *Model) u32 {
@@ -633,14 +658,14 @@ pub const Model = struct {
 
     /// The view of Blinky has the same screen as gpuzi, from a row on, for a key that counts its rows.
     pub fn show_from(model: *Model, row: u32) void {
-        const top = @as(u64, row) * row_height;
+        const top = @as(u64, row) * look.now.row;
         while (c.blk_view_scroll_set(model.view, top, 0) == c.BLK_NEEDS_WIDTHS) model.give_widths();
     }
 
     pub fn row_shown(model: *Model) u32 {
         var info = sized(c.blk_view_info);
         while (c.blk_view_info_get(model.view, &info) == c.BLK_NEEDS_WIDTHS) model.give_widths();
-        return @intCast(info.scroll_top / row_height);
+        return @intCast(info.scroll_top / look.now.row);
     }
 
     /// Counts some of the rows that are still a guess. True if none is left.
@@ -659,9 +684,9 @@ pub const Model = struct {
     pub fn frame(model: *Model, first: u32, end: u32) ?c.blk_frame {
         std.debug.assert(first < end);
         var tall = model.settings;
-        tall.height = @max((end - first) * row_height, tall.height);
+        tall.height = @max((end - first) * look.now.row, tall.height);
         std.debug.assert(c.blk_view_settings_set(model.view, &tall) == c.BLK_OK);
-        const made = model.frame_at(@as(u64, first) * row_height);
+        const made = model.frame_at(@as(u64, first) * look.now.row);
         std.debug.assert(c.blk_view_settings_set(model.view, &model.settings) == c.BLK_OK);
         return made;
     }

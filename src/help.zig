@@ -106,6 +106,28 @@ pub const Help = struct {
         help.* = .{};
     }
 
+    /// Some words of the window over the text, as if the mouse had asked for them.
+    pub fn tell(help: *Help, text: []const u8, place: u64) void {
+        help.words.clearRetainingCapacity();
+        help.words.appendSlice(gpa, text) catch return;
+        help.words_place = place;
+        help.is_telling = true;
+        help.is_by_mouse = true;
+    }
+
+    /// The server is another one: nobody answers what was asked.
+    pub fn forget_answers(help: *Help) void {
+        if (help.request != 0) {
+            help.forget_proposals();
+            help.give(&.{}, false);
+        }
+        help.question = 0;
+        help.arguments.request = 0;
+        help.stop_telling();
+        c.blk_decorations_clear(help.marks, 0);
+        help.forget_problems();
+    }
+
     pub fn free_place(_: *const Help, place: Place) void {
         gpa.free(place.address);
     }

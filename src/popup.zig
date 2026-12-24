@@ -4,7 +4,6 @@ const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const look = @import("look.zig");
 const Model = @import("model.zig").Model;
-const row_height = @import("model.zig").row_height;
 
 pub const rows_max = 12;
 const label_bytes_max = 80;
@@ -34,7 +33,7 @@ pub const Popup = struct {
             @min(model.help.completion_state().count, rows_max)
         else
             @min(lines_of(model.help.problem_told()) + lines_of(model.help.words.items), rows_max);
-        return if (rows == 0) 0 else @floatFromInt(rows * row_height + 2 * padding);
+        return if (rows == 0) 0 else @floatFromInt(rows * look.now.row + 2 * padding);
     }
 
     fn lines_of(words: []const u8) u32 {
@@ -80,11 +79,10 @@ pub const Popup = struct {
     pub fn describe(popup: *const Popup, context: *const Context, builder: *gpuzi.Builder) !void {
         const model = popup.data.model;
         try builder.open(.{
-            .fill = look.panel,
-            .radius = 6,
+            .fill = look.now.p.mantle,
             .border_width = 1,
-            .border_color = look.border,
-            .shadow = .{ .y = 4, .blur = 16, .color = look.shadow },
+            .border_color = look.now.p.surface1,
+            .shadow = look.shadow,
             .style = .{ .padding = .all(padding), .min_width = .{ .points = 240 } },
         });
         if (model.help.is_open()) {
@@ -133,19 +131,19 @@ pub const Popup = struct {
     fn add_row(builder: *gpuzi.Builder, line: Line) !void {
         try builder.open(.{
             .key = line.key,
-            .radius = 4,
-            .fill = if (line.is_selected) look.selection_color else .transparent,
+            .fill = if (line.is_selected) look.now.p.surface0 else .transparent,
+            .hovered_fill = if (line.on_click != null and !line.is_selected) look.now.surface0_dim else .transparent,
             .on_click = line.on_click,
             .style = .{
                 .direction = .row,
                 .gap = 8,
-                .height = .{ .points = row_height },
+                .height = .{ .points = @floatFromInt(look.now.row) },
                 .padding = .{ .left = 6, .right = 6 },
             },
         });
         if (line.kind) |kind| try builder.leaf(.{ .text = .{
             .bytes = sign_of(kind),
-            .style = look.text_style(look.accent),
+            .style = look.text_style(color_of(kind)),
         } });
         const label = shortened(line.label);
         var parts: [128]gpuzi.Text.Part = undefined;
@@ -154,12 +152,12 @@ pub const Popup = struct {
             if (at >= label.len) break;
             const size = std.unicode.utf8ByteSequenceLength(label[at]) catch 1;
             const end: u32 = @intCast(@min(at + size, label.len));
-            parts[count] = .{ .start = at, .end = end, .color = look.accent };
+            parts[count] = .{ .start = at, .end = end, .color = look.now.p.mauve };
             count += 1;
         }
         try builder.leaf(.{ .text = .{
             .bytes = label,
-            .style = look.text_style(look.ink),
+            .style = look.text_style(look.now.p.text),
             .parts = parts[0..count],
         } });
         builder.close();
@@ -171,6 +169,20 @@ pub const Popup = struct {
         var end: usize = label_bytes_max;
         while (end > 0 and label[end] & 0xC0 == 0x80) end -= 1;
         return label[0..end];
+    }
+
+    fn color_of(kind: u32) gpuzi.Color {
+        const p = &look.now.p;
+        return switch (kind) {
+            c.BLK_PROPOSAL_METHOD, c.BLK_PROPOSAL_FUNCTION, c.BLK_PROPOSAL_CONSTRUCTOR => p.blue,
+            c.BLK_PROPOSAL_FIELD, c.BLK_PROPOSAL_PROPERTY => p.teal,
+            c.BLK_PROPOSAL_CONSTANT, c.BLK_PROPOSAL_ENUM_MEMBER => p.peach,
+            c.BLK_PROPOSAL_KEYWORD => p.mauve,
+            c.BLK_PROPOSAL_SNIPPET => p.green,
+            c.BLK_PROPOSAL_CLASS, c.BLK_PROPOSAL_STRUCT, c.BLK_PROPOSAL_INTERFACE => p.yellow,
+            c.BLK_PROPOSAL_ENUM, c.BLK_PROPOSAL_TYPE_PARAMETER, c.BLK_PROPOSAL_MODULE => p.yellow,
+            else => p.text,
+        };
     }
 
     fn sign_of(kind: u32) []const u8 {

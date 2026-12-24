@@ -1,4 +1,4 @@
-//! An editor in a window, over gpuzi. It is a project of its own, as the one of an app would be.
+//! Atomis in a window of its own, over gpuzi and Blinky.
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
@@ -6,21 +6,15 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const gpuzi = b.dependency("gpuzi", .{ .target = target, .optimize = optimize });
     const blinky = b.dependency("blinky", .{ .target = target, .optimize = optimize });
-    // The module `blinky` has what is stable. The editor and the view are not yet. The process of a
-    // language server is the one of the example of the terminal, and its header has them all.
+    // The module `blinky` has what is stable. The editor and the view are not yet, so this one has all.
     const header = b.addTranslateC(.{
         .root_source_file = b.path("src/blinky.h"),
         .target = target,
         .optimize = optimize,
     });
     header.addIncludePath(blinky.path("include"));
-    header.addIncludePath(blinky.path("examples"));
     const module = header.createModule();
     module.addIncludePath(blinky.path("include"));
-    module.addCSourceFile(.{
-        .file = blinky.path("examples/terminal_server.c"),
-        .flags = &.{ "-std=c11", "-D_GNU_SOURCE" },
-    });
     module.linkLibrary(blinky.artifact("blinky"));
     module.linkLibrary(blinky.artifact("blinky_lsp"));
     module.linkLibrary(blinky.artifact("blinky_vim"));
@@ -49,20 +43,13 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Build the program that measures each frame");
     bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
 
-    // The tests talk with a server that always says the same.
-    const server = b.addExecutable(.{ .name = "pretend_server", .root_module = b.createModule(.{
-        .target = b.graph.host,
-        .link_libc = true,
-    }) });
-    server.root_module.addCSourceFile(.{
-        .file = blinky.path("tests/lsp/pretend_server.c"),
-        .flags = &.{ "-std=c11", "-D_GNU_SOURCE" },
-    });
-    const paths = b.addOptions();
-    paths.addOptionPath("pretend_server", server.getEmittedBin());
-    paths.addOption(u32, "steps", b.option(u32, "steps", "What the test without a head does") orelse 400);
-    paths.addOption(u64, "seed", b.option(u64, "seed", "Another number does other things") orelse 1);
-    root.addOptions("test_paths", paths);
+    // With the real server. It is a program of another repository, which nothing here builds.
+    const server_path = b.option([]const u8, "server", "The program atomis-server for the tests") orelse
+        "../atomis-blinky/apps/server-rs/target/debug/atomis-server";
+    const real = b.addOptions();
+    real.addOption([]const u8, "server", server_path);
+    real.addOption([]const u8, "scratch", ".zig-cache/server-test");
+    root.addOptions("test_server", real);
 
     const core = b.addTest(.{ .name = "core", .root_module = b.createModule(.{
         .root_source_file = b.path("src/core.zig"),
@@ -73,12 +60,6 @@ pub fn build(b: *std.Build) void {
     const core_step = b.step("core", "Test what needs no window");
     core_step.dependOn(&b.addRunArtifact(core).step);
 
-    // With the real server. It is a program of another repository, which nothing here builds.
-    const server_path = b.option([]const u8, "server", "The program atomis-server for the tests") orelse
-        "../atomis-blinky/apps/server-rs/target/debug/atomis-server";
-    const real = b.addOptions();
-    real.addOption([]const u8, "server", server_path);
-    real.addOption([]const u8, "scratch", ".zig-cache/server-test");
     const with_server = b.addTest(.{ .name = "server", .root_module = b.createModule(.{
         .root_source_file = b.path("src/server_test.zig"),
         .target = target,
@@ -86,17 +67,22 @@ pub fn build(b: *std.Build) void {
         .imports = imports,
     }) });
     with_server.root_module.addOptions("test_server", real);
+    const tests = b.addTest(.{ .name = "window", .root_module = root });
+    const test_step = b.step("test", "Use the window without a screen and without a server");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
     // Each group is a process with a server of its own, so they run at the same time.
     const server_step = b.step("server", "Test with the real server of Atomis");
-    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| {
-        const run_group = b.addRunArtifact(with_server);
-        run_group.setEnvironmentVariable("ATOMIS_TEST_GROUP", group);
-        run_group.setName(b.fmt("server: {s}", .{group}));
-        run_group.has_side_effects = true;
-        run_group.setCwd(b.path("."));
-        server_step.dependOn(&run_group.step);
-    }
+    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| add_group(b, server_step, with_server, group);
+    const window_step = b.step("window", "Use the window with the real server of Atomis");
+    for ([_][]const u8{"window_run"}) |group| add_group(b, window_step, tests, group);
+}
 
-    const tests = b.addTest(.{ .root_module = root });
-    b.step("test", "Use it without a screen").dependOn(&b.addRunArtifact(tests).step);
+fn add_group(b: *std.Build, step: *std.Build.Step, tests: *std.Build.Step.Compile, group: []const u8) void {
+    const run = b.addRunArtifact(tests);
+    run.setEnvironmentVariable("ATOMIS_TEST_GROUP", group);
+    run.setName(b.fmt("server: {s}", .{group}));
+    run.has_side_effects = true;
+    run.setCwd(b.path("."));
+    step.dependOn(&run.step);
 }

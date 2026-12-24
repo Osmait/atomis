@@ -3,9 +3,7 @@
 //! to the files, all of them or none.
 const std = @import("std");
 const c = @import("blinky");
-const file = @import("file.zig");
 const model_zig = @import("model.zig");
-const project = @import("project.zig");
 const quick = @import("quick.zig");
 const server_zig = @import("server.zig");
 const files_zig = @import("files.zig");
@@ -25,7 +23,6 @@ const edits_max = 1 << 14;
 const files_max = 1_000;
 const actions_max = 200;
 const json_max = 1 << 16;
-const path_max = std.Io.Dir.max_path_bytes;
 
 const Asked = enum(u64) {
     symbols = 100,
@@ -71,6 +68,17 @@ pub const Work = struct {
             _ = c.blk_lsp_cancel(server.link.lsp, work.request);
             server.again();
         };
+        work.request = 0;
+        work.server = null;
+        work.model = null;
+    }
+
+    pub fn forget(work: *Work, model: *const Model) void {
+        if (work.model == model) work.cancel();
+    }
+
+    pub fn forget_server(work: *Work, server: *const Server) void {
+        if (work.server != server) return;
         work.request = 0;
         work.server = null;
         work.model = null;
@@ -220,7 +228,7 @@ pub const Work = struct {
             .rename => {
                 const done = try work.apply(files, from.lsp, from.value);
                 if (done.edits == 0) return work.say("Nothing to rename here", .{});
-                work.say("{d} {s} of {d} {s} renamed, and not saved", .{
+                work.say("{d} {s} of {d} {s} renamed", .{
                     done.edits,
                     if (done.edits == 1) "place" else "places",
                     done.files,
@@ -287,9 +295,8 @@ pub const Work = struct {
         defer reader.deinit();
         const encoding = c.blk_lsp_encoding(from.lsp);
         for (found[0..count]) |one| {
-            var room: [path_max]u8 = undefined;
-            const path = try memory.dupe(u8, project.path_of(text_of(one.file), &room) orelse continue);
-            const where = try std.fmt.allocPrint(memory, "{s}:{d}", .{ files.name_of(path), one.line + 1 });
+            const path = try memory.dupe(u8, files.path_of(text_of(one.file)) orelse continue);
+            const where = try std.fmt.allocPrint(memory, "{s}:{d}", .{ path, one.line + 1 });
             const name = if (are_lines) where else try memory.dupe(u8, string_of(from.lsp, one.id, "name"));
             const line = if (are_lines) try memory.dupe(u8, reader.line_of(path, one.line)) else where;
             try work.rows.append(memory, .{ .label = name, .detail = line, .goes = .{ .spot = .{
@@ -438,8 +445,8 @@ pub const Work = struct {
 
     const Done = struct { files: u32 = 0, edits: u32 = 0 };
 
-    /// A `WorkspaceEdit`. The files that were not open are opened, so somebody sees what changed,
-    /// saves it or undoes it. Nothing is edited before every file is open.
+    /// A `WorkspaceEdit`. The files that were not open are opened, so somebody sees what changed and
+    /// may undo it. Nothing is edited before every file is open.
     fn apply(_: *Work, files: *Files, lsp: ?*const c.blk_lsp, value: u32) !Done {
         var from = std.mem.zeroes(c.blk_lsp_answer);
         from.lsp = lsp;
@@ -454,15 +461,14 @@ pub const Work = struct {
         }
         const seen = files.current();
         defer files.at = std.mem.findScalar(*files_zig.File, files.list.items, seen).?;
-        var room: [path_max]u8 = undefined;
         for (list[0..count]) |one| {
-            try files.open(project.path_of(text_of(one.address), &room) orelse return error.NotAFile);
+            try files.open(files.path_of(text_of(one.address)) orelse return error.NotAFile);
         }
         const edits = try gpa.alloc(c.blk_edit, edits_max);
         defer gpa.free(edits);
         var done: Done = .{};
         for (list[0..count]) |one| {
-            try files.open(project.path_of(text_of(one.address), &room).?);
+            try files.open(files.path_of(text_of(one.address)).?);
             const model = &files.current().model;
             from.text = c.blk_document_text(model.document);
             from.value = one.edits;
@@ -504,10 +510,7 @@ const Reader = struct {
 
     /// An open one may have changes.
     fn text_of_file(reader: *const Reader, path: []const u8) ![]u8 {
-        for (reader.files.list.items) |one| {
-            if (std.mem.eql(u8, one.path, path)) return one.model.whole_text(gpa);
-        }
-        return file.read(reader.files.io, gpa, path);
+        return reader.files.text_of(gpa, path);
     }
 };
 
