@@ -1959,6 +1959,8 @@ pub const Page = struct {
                 var field = context.lease(page.state.fields.find) orelse return;
                 defer field.release();
                 field.value.set_text(&field.context, text) catch {};
+                // What is typed takes its place.
+                field.value.act(&field.context, .select_all);
                 field.context.notify();
             }
         }

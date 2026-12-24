@@ -106,6 +106,7 @@ pub fn key_of(action: Action, held: Modifiers) ?u32 {
         .vim_i => 'i',
         .vim_n => 'n',
         .vim_o => 'o',
+        .vim_q => 'q',
         .vim_r => 'r',
         .vim_bracket => '[',
         .vim_bracket_end => ']',
@@ -157,6 +158,7 @@ pub const Mark = struct { row_first: u32, row_last: u32, left: f32, right: f32, 
 
 pub const Vim = struct {
     engine: *c.blk_vim,
+    has_options: bool = false,
     /// What was copied last and how, as the clipboard has only the text.
     copied: std.ArrayList(u8) = .empty,
     copied_kind: u32 = c.BLK_VIM_CHARS,
@@ -222,6 +224,11 @@ pub const Vim = struct {
         if (result != c.BLK_OK) {
             model.vim_window = 0;
             return null;
+        }
+        if (!vim.has_options) {
+            // As the Vim of Atomis, which shows what a search finds, also while it is typed.
+            for ([_][]const u8{ "set hlsearch", "set incsearch" }) |line| _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+            vim.has_options = true;
         }
         var room: [80]u8 = undefined;
         const line = std.fmt.bufPrint(&room, "setlocal commentstring={s}", .{comment_of(model.extension())}) catch unreachable;

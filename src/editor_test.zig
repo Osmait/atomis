@@ -1,0 +1,426 @@
+//! The text of a file as somebody uses it: the mouse, the keys and the keys of Vim. The files are of a
+//! session that no server knows.
+const std = @import("std");
+const gpuzi = @import("gpuzi");
+const c = @import("blinky");
+const code_zig = @import("code.zig");
+const look = @import("look.zig");
+const window_test = @import("window_test.zig");
+const Model = @import("model.zig").Model;
+const Stage = window_test.Stage;
+const expect_text = window_test.expect_text;
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const Point = gpuzi.testing.Point;
+
+/// A text many times, and then another one. It is for `free`.
+fn repeated(text: []const u8, times: usize, last: []const u8) ![]u8 {
+    const made = try gpa.alloc(u8, text.len * times + last.len);
+    for (0..times) |index| @memcpy(made[index * text.len ..][0..text.len], text);
+    @memcpy(made[times * text.len ..], last);
+    return made;
+}
+
+/// Where the text of the editor starts in the window.
+fn corner(stage: *Stage) Point {
+    const bar = stage.find("Find file").?;
+    const tree = stage.find("Tree actions").?;
+    std.debug.assert(bar.y < tree.y);
+    return .{ .x = 238 + stage.model().gutter(), .y = 39 + code_zig.top_space };
+}
+
+fn at(stage: *Stage, row: u32, column: f32) Point {
+    const from = corner(stage);
+    const high: f32 = @floatFromInt(look.now.row);
+    return .{ .x = from.x + column * stage.model().letter, .y = from.y + (@as(f32, @floatFromInt(row)) + 0.5) * high };
+}
+
+fn click(stage: *Stage, row: u32, column: f32) !void {
+    const place = at(stage, row, column);
+    try stage.clicks_at(.left, place.x, place.y);
+}
+
+/// A click with a key that is held.
+fn click_with(stage: *Stage, modifiers: gpuzi.Modifiers, row: u32, column: f32) !void {
+    try stage.run(&.{ .{ .modifiers_changed = modifiers }, .{ .pointer_entered = at(stage, row, column) }, .{ .button_pressed = .left }, .{ .button_released = .left }, .{ .modifiers_changed = .{} } });
+}
+
+fn expect_selected(stage: *Stage, anchor: u64, cursor: u64) !void {
+    const selected = stage.model().selected()[0];
+    try testing.expectEqual(anchor, selected.anchor);
+    try testing.expectEqual(cursor, selected.cursor);
+}
+
+fn end_of(stage: *Stage) u64 {
+    return c.blk_text_end(c.blk_document_text(stage.model().document)).byte;
+}
+
+fn letters(stage: *Stage) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| count += @intFromBool(shape.kind == .letter);
+    return count;
+}
+
+/// How many letters of the window have a colour.
+fn letters_in(stage: *Stage, color: gpuzi.Color) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| count += @intFromBool(shape.kind == .letter and std.meta.eql(shape.color, color));
+    return count;
+}
+
+fn boxes_in(stage: *Stage, color: gpuzi.Color) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| count += @intFromBool(shape.kind != .letter and std.meta.eql(shape.color, color));
+    return count;
+}
+
+test "the mouse: a place, a word, a line, a drag, shift and another cursor" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one = two\nthree\nfour\n" }});
+    defer stage.deinit();
+    try click(&stage, 1, 4.1);
+    try expect_selected(&stage, 14, 14);
+    // Not so fast that it is a double one.
+    try stage.waits(900);
+    try click(&stage, 0, 7.1);
+    try click(&stage, 0, 7.1);
+    try expect_selected(&stage, 6, 9);
+    try click(&stage, 0, 7.1);
+    try expect_selected(&stage, 0, 10);
+    try stage.waits(900);
+    try stage.run(&.{ .{ .pointer_entered = at(&stage, 0, 0.1) }, .{ .button_pressed = .left }, .{ .pointer_moved = at(&stage, 1, 3.1) }, .{ .button_released = .left } });
+    try expect_selected(&stage, 0, 13);
+    try stage.waits(900);
+    try click(&stage, 0, 0.1);
+    try stage.waits(900);
+    try click_with(&stage, .{ .shift = true }, 2, 2.1);
+    try expect_selected(&stage, 0, 18);
+    try stage.waits(900);
+    try click(&stage, 0, 0.1);
+    try stage.waits(900);
+    try click_with(&stage, .{ .alt = true }, 1, 0.1);
+    try testing.expectEqual(2, stage.model().selected().len);
+    try stage.write("x");
+    try expect_text(stage.model(), "xone = two\nxthree\nfour\n");
+    try stage.press("escape");
+    try testing.expectEqual(1, stage.model().selected().len);
+}
+
+test "what is typed: pairs, indentation, deleting, undo and moving" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "" }});
+    defer stage.deinit();
+    // It closes the bracket, and goes over it.
+    try stage.write("def f(");
+    try expect_text(stage.model(), "def f()");
+    try stage.write("):");
+    try expect_text(stage.model(), "def f():");
+    try stage.press("enter");
+    try stage.write("return some words");
+    try expect_text(stage.model(), "def f():\n    return some words");
+    try stage.press("backspace");
+    try stage.press("ctrl+backspace");
+    try expect_text(stage.model(), "def f():\n    return some ");
+    const before = try stage.model().whole_text(gpa);
+    defer gpa.free(before);
+    try stage.press("ctrl+z");
+    try testing.expect(stage.model().document_info().can_redo == 1);
+    while (stage.model().document_info().can_redo == 1) try stage.press("ctrl+shift+z");
+    try expect_text(stage.model(), before);
+    try stage.press("ctrl+/");
+    try expect_text(stage.model(), "def f():\n    # return some ");
+    try stage.press("ctrl+/");
+    try expect_text(stage.model(), before);
+    try stage.press("home");
+    try stage.press("ctrl+right");
+    try testing.expectEqual("def f():\n    return".len, stage.model().selected()[0].cursor);
+    try stage.press("alt+up");
+    try expect_text(stage.model(), "    return some \ndef f():");
+    try stage.press("ctrl+a");
+    try expect_selected(&stage, 0, end_of(&stage));
+}
+
+test "going down keeps the column, and a page goes down" {
+    const text = try repeated("1234567890\n12\n", 200, "");
+    defer gpa.free(text);
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", text }});
+    defer stage.deinit();
+    try stage.press("end");
+    try stage.press("down");
+    try testing.expectEqual(13, stage.model().selected()[0].cursor);
+    try stage.press("down");
+    try testing.expectEqual(24, stage.model().selected()[0].cursor);
+    // Only what is on the screen is drawn.
+    try testing.expect(letters(&stage) < 1_000);
+    try stage.press("page_down");
+    try testing.expect(stage.model().cursor_row() > 20);
+    try stage.press("ctrl+end");
+    try testing.expectEqual(400, stage.model().cursor_row());
+    const place = at(&stage, 5, 5);
+    try stage.run(&.{ .{ .pointer_entered = place }, .{ .scrolled = .{ .x = 0, .y = -3 } } });
+    try testing.expect(letters(&stage) > 100);
+}
+
+test "the clipboard: ends of lines of others, a line without a selection, several cursors" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one\ntwo" }});
+    defer stage.deinit();
+    try stage.press("ctrl+x");
+    try expect_text(stage.model(), "two");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "one\ntwo");
+    try stage.press("ctrl+end");
+    try stage.press("ctrl+alt+up");
+    try stage.press("shift+home");
+    try stage.press("ctrl+x");
+    try expect_text(stage.model(), "\n");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "one\ntwo");
+    try testing.expect(stage.model().run(c.BLK_DO_SELECT_ALL, .{}));
+    try testing.expect(stage.model().run(c.BLK_DO_PASTE, .{ .text = "a\r\nb\r\n" }));
+    try expect_text(stage.model(), "a\nb\n");
+}
+
+test "the next one that is the same, a surround and a tab" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "ab cd ab\n" }});
+    defer stage.deinit();
+    try stage.press("ctrl+d");
+    try stage.press("ctrl+d");
+    try testing.expectEqual(2, stage.model().selected().len);
+    try stage.write("(");
+    try expect_text(stage.model(), "(ab) cd (ab)\n");
+    try stage.press("escape");
+    try stage.press("escape");
+    try stage.press("tab");
+    try testing.expect(stage.model().document_info().can_undo == 1);
+    try stage.press("ctrl+a");
+    try stage.press("tab");
+    try stage.press("shift+tab");
+    try stage.press("ctrl+z");
+    try stage.press("ctrl+z");
+}
+
+test "an input method: its word is seen before it is in the text" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "ab" }});
+    defer stage.deinit();
+    try stage.press("end");
+    const before = letters(&stage);
+    try compose(&stage, .{ .composed = .{ .text = "xyz" } });
+    try testing.expectEqual(before + 3, letters(&stage));
+    try expect_text(stage.model(), "ab");
+}
+
+fn compose(stage: *Stage, event: gpuzi.testing.Event) !void {
+    var moments: [12]gpuzi.testing.Moment = undefined;
+    for (&moments, 0..) |*moment, index| {
+        stage.time_ns += std.time.ns_per_ms;
+        moment.* = .{ .time_ns = stage.time_ns };
+        if (index == 1) moment.event = .{ .input = .focus_gained };
+        if (index == 7) moment.event = event;
+    }
+    try stage.app.run(stage.ui.view(), &moments);
+}
+
+test "find, replace, and folds" {
+    var stage: Stage = undefined;
+    try stage.offline("c", &.{.{ "main.c", "void one(void) {\n    two();\n    two();\n}\n" }});
+    defer stage.deinit();
+    try stage.press("ctrl+f");
+    try stage.write("two");
+    try testing.expectEqual(2, stage.model().find.state().count);
+    try stage.press("enter");
+    try stage.press("ctrl+h");
+    try stage.write("six");
+    try stage.press("ctrl+alt+enter");
+    try expect_text(stage.model(), "void one(void) {\n    six();\n    six();\n}\n");
+    try stage.press("escape");
+    try testing.expect(!stage.model().find.is_open);
+    try stage.press("ctrl+z");
+    try expect_text(stage.model(), "void one(void) {\n    two();\n    two();\n}\n");
+    const rows = stage.model().rows_count();
+    try stage.press("ctrl+home");
+    try stage.press("ctrl+shift+[");
+    try testing.expectEqual(rows - 2, stage.model().rows_count());
+    try stage.press("ctrl+shift+]");
+    try testing.expectEqual(rows, stage.model().rows_count());
+}
+
+test "a file has the colours of its language, and its brackets the ones of their depth" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "def f():\n    return (1, (2, \"text\"))\n" }});
+    defer stage.deinit();
+    for (0..4) |_| try stage.run(&.{});
+    var seen: u32 = 0;
+    for (look.now.pairs) |color| seen += @intFromBool(letters_in(&stage, color) >= 2);
+    try testing.expect(seen >= 2);
+    // `def` and `return`.
+    try testing.expect(letters_in(&stage, look.now.p.mauve) >= 9);
+    try testing.expect(letters_in(&stage, look.now.p.green) >= 6);
+}
+
+test "a file of 50,000 lines takes every change" {
+    const text = try repeated("    some words of a line\n", 50_000, "");
+    defer gpa.free(text);
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", text }});
+    defer stage.deinit();
+    try stage.press("ctrl+a");
+    try stage.press("tab");
+    try stage.press("shift+tab");
+    try expect_text(stage.model(), text);
+    try stage.press("ctrl+z");
+    try stage.press("ctrl+z");
+    try expect_text(stage.model(), text);
+    try stage.press("ctrl+end");
+    try stage.write("x");
+    try testing.expectEqual(text.len + 1, end_of(&stage));
+}
+
+// The keys of Vim ---------------------------------------------------------------------------------
+
+fn vim_stage(stage: *Stage, name: []const u8, text: []const u8) !void {
+    try stage.offline("py", &.{.{ name, text }});
+    errdefer stage.deinit();
+    stage.client.preferences.now.vim = true;
+    try stage.hears();
+    try stage.run(&.{});
+    try stage.expect_seen("NORMAL");
+}
+
+test "Vim: moving, inserting, objects, repeating and undoing" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.zig", "const a = 1;\nconst b = 2;\nfn add(one: u8) void {\n    call(\"text\");\n}\n");
+    defer stage.deinit();
+    const start = "const a = 1;\nconst b = 2;\n";
+    // A block is the cursor, and a bar in Insert mode.
+    try stage.write("gg2jw");
+    try testing.expectEqual(start.len + 3, stage.model().selected()[0].cursor);
+    try stage.write("f(");
+    try testing.expectEqual(start.len + 6, stage.model().selected()[0].cursor);
+    try stage.write("ci(");
+    try stage.expect_seen("INSERT");
+    try stage.write("two");
+    try stage.press("escape");
+    try stage.expect_seen("NORMAL");
+    try testing.expect(try has(&stage, "fn add(two) void"));
+    try stage.write("jf\"di\"");
+    try testing.expect(try has(&stage, "call(\"\")"));
+    try stage.write("uu");
+    try testing.expect(try has(&stage, "fn add(one: u8) void"));
+    // As in Neovim, the column stays.
+    try stage.write("gg0wcwname");
+    try stage.press("escape");
+    try stage.write("j0w.");
+    try testing.expect(try has(&stage, "const name = 1;\nconst name = 2;\n"));
+    try stage.write("uu");
+    try stage.write("ggyyP");
+    try testing.expect(try has(&stage, "const a = 1;\nconst a = 1;\n"));
+    try stage.write("$");
+    try testing.expectEqual(11, stage.model().selected()[0].cursor);
+    try stage.write("0dw");
+    try testing.expect(try has(&stage, "a = 1;\nconst a = 1;\n"));
+}
+
+fn has(stage: *Stage, words: []const u8) !bool {
+    const text = try stage.model().whole_text(gpa);
+    defer gpa.free(text);
+    if (std.mem.find(u8, text, words) != null) return true;
+    std.debug.print("no \"{s}\" in:\n{s}\n", .{ words, text });
+    return false;
+}
+
+test "Vim: a block, macros, the line of commands, searching and replacing" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.py", "one total\ntwo total\nthree\n");
+    defer stage.deinit();
+    try stage.press("ctrl+q");
+    try stage.write("2j0I# ");
+    try stage.press("escape");
+    try testing.expect(try has(&stage, "# one total\n# two total\n# three\n"));
+    try stage.write("u");
+    try stage.write("ggqa");
+    try stage.expect_seen("@a");
+    try stage.write("A!");
+    try stage.press("escape");
+    try stage.write("jq2@a");
+    try testing.expect(try has(&stage, "one total!\ntwo total!\nthree!\n"));
+    try stage.write("gg02d");
+    try stage.expect_seen("2d");
+    try stage.press("escape");
+    try stage.write("/tot");
+    // The matches are seen while it is written.
+    try stage.expect_seen("COMMAND");
+    try testing.expect(boxes_in(&stage, look.now.match) + boxes_in(&stage, look.now.match_current) >= 1);
+    try stage.press("enter");
+    try testing.expectEqual(4, stage.model().selected()[0].cursor);
+    try testing.expectEqual(1, boxes_in(&stage, look.now.match_current));
+    try stage.write("n");
+    try testing.expectEqual(15, stage.model().selected()[0].cursor);
+    try stage.write(":noh");
+    try stage.press("enter");
+    try stage.run(&.{});
+    try testing.expectEqual(0, boxes_in(&stage, look.now.match));
+    try stage.write(":%s/total/sum/g");
+    try stage.press("enter");
+    try testing.expect(try has(&stage, "one sum!\ntwo sum!\nthree!\n"));
+    try stage.write(":nosuch");
+    try stage.press("enter");
+    try stage.waits(10);
+    var said = false;
+    for ([_][]const u8{ "E492: Not an editor command: nosuch", "Not an editor command: nosuch", "Not a command: nosuch" }) |words| said = said or stage.sees(words);
+    if (!said) stage.tell_seen();
+    try testing.expect(said);
+}
+
+test "Vim: the clipboard, the folds, the commands of files and the tabs" {
+    var stage: Stage = undefined;
+    try stage.offline("zig", &.{ .{ "main.zig", "fn a() void {\n    b();\n}\nlast\n" }, .{ "two.zig", "two\n" } });
+    defer stage.deinit();
+    stage.client.preferences.now.vim = true;
+    try stage.hears();
+    try stage.run(&.{});
+    const rows = stage.model().rows_count();
+    try stage.write("zc");
+    try testing.expect(stage.model().rows_count() < rows);
+    try stage.write("zo");
+    try testing.expectEqual(rows, stage.model().rows_count());
+    try stage.write("\"+yyG\"+P");
+    try testing.expect(try has(&stage, "last\nfn a() void {\n"));
+    try stage.write(":e two.zig");
+    try stage.press("enter");
+    try stage.waits(10);
+    try expect_text(stage.model(), "two\n");
+    try stage.expect_seen("tab two.zig");
+    try stage.write(":only");
+    try stage.press("enter");
+    try stage.waits(10);
+    try testing.expect(!stage.sees("tab main.zig"));
+    try stage.write(":e main.zig");
+    try stage.press("enter");
+    try stage.waits(10);
+    try stage.expect_seen("tab main.zig");
+    try stage.write(":bd");
+    try stage.press("enter");
+    try stage.waits(10);
+    try testing.expect(!stage.sees("tab main.zig"));
+    try stage.write(":e");
+    try stage.press("enter");
+    try stage.waits(10);
+    try stage.expect_seen("Go to or run");
+}
+
+test "Vim: one that is off lets the keys write" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.py", "a\n");
+    defer stage.deinit();
+    stage.client.preferences.now.vim = false;
+    try stage.hears();
+    try stage.run(&.{});
+    try stage.write("dd");
+    try expect_text(stage.model(), "dda\n");
+    try testing.expect(!stage.sees("NORMAL"));
+}

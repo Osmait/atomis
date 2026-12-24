@@ -60,6 +60,7 @@ pub const Action = enum {
     vim_i,
     vim_n,
     vim_o,
+    vim_q,
     vim_r,
     vim_bracket,
     vim_bracket_end,
@@ -124,7 +125,7 @@ const of_text = gpuzi.shortcuts(Action, .{
     .{ "ctrl+space", .propose },              .{ "f12", .definition },           .{ "f8", .problem_next },              .{ "shift+f8", .problem_previous },
     .{ "ctrl+shift+space", .show_signature }, .{ "alt+shift+right", .grow },     .{ "alt+shift+left", .shrink },        .{ "ctrl+e", .vim_e },
     .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                 .{ "ctrl+r", .vim_r },
-    .{ "ctrl+[", .vim_bracket },              .{ "ctrl+]", .vim_bracket_end },
+    .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },
 });
 
 const of_window = gpuzi.shortcuts(Order, .{

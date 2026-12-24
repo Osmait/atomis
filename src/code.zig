@@ -524,7 +524,7 @@ pub const Code = struct {
                 const kind: u32 = if (action == .fold) c.BLK_FOLDS_DO_FOLD else c.BLK_FOLDS_DO_UNFOLD;
                 code.fold(context, kind);
             },
-            .vim_b, .vim_e, .vim_i, .vim_n, .vim_o, .vim_r, .vim_bracket, .vim_bracket_end => {},
+            .vim_b, .vim_e, .vim_i, .vim_n, .vim_o, .vim_q, .vim_r, .vim_bracket, .vim_bracket_end => {},
             // The editor did all the others.
             else => unreachable,
         }

@@ -116,6 +116,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("window_test.zig");
+    _ = @import("editor_test.zig");
     _ = @import("views.zig");
     _ = @import("dialogs.zig");
     _ = @import("settings.zig");
