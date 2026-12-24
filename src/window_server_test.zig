@@ -453,3 +453,25 @@ test "pictures of the window, to look at" {
     try own.press("enter");
     try own.picture("demos");
 }
+
+test "a language server that cannot start is not started for ever" {
+    try places.takes("window_run");
+    var stage: Stage = undefined;
+    try stage.init("window_gone");
+    defer stage.deinit();
+    try stage.wait(is_open);
+    const files = &stage.own.files;
+    // zls ends at once without the Zig that Atomis wants. With it there is nothing to see here.
+    if (stage.own.client.session.?.made.value.degraded_by("zig") == null) return error.SkipZigTest;
+    const end = stage.own.client.now() + 20_000;
+    while (!files.gone.contains(.zig)) {
+        if (stage.own.client.now() > end) return error.TooLate;
+        try stage.step();
+    }
+    const news = files.news;
+    for (0..60) |_| {
+        try stage.step();
+        try testing.expectEqual(null, files.servers.get(.zig));
+    }
+    try testing.expectEqual(news, files.news);
+}

@@ -57,6 +57,11 @@ pub const Files = struct {
     blank: *File,
     languages: ?*c.blk_languages = null,
     servers: std.EnumArray(Language, ?*Server) = .initFill(null),
+    /// The ones that ended by themselves. They are not started again until another file is shown, as one
+    /// that cannot start would be started for ever.
+    gone: std.EnumSet(Language) = .empty,
+    /// The file and the session of `gone`.
+    gone_place: u64 = 0,
     /// What a server was asked to do.
     work: Work = .{},
     /// How many files were opened up to now.
@@ -345,13 +350,21 @@ pub const Files = struct {
             if (!server.is_lost or (server.is_paused and !files.current().is_unsent() and !files.is_wanted(server))) continue;
             for (files.list.items) |one| if (one.model.help.server == server) server.detach(&one.model);
             files.work.forget_server(server);
+            if (!server.is_paused) files.gone.insert(server.language);
             server.stop();
             slot.* = null;
         };
-        if (files.is_empty() or files.client.connection != .open) return;
+        if (files.is_empty() or files.client.connection != .open) {
+            files.gone = .empty;
+            return;
+        }
         const one = files.current();
+        const place = std.hash.Wyhash.hash(files.client.sessions, one.path);
+        if (place != files.gone_place) files.gone = .empty;
+        files.gone_place = place;
         if (one.model.help.server != null) return;
         const own = one.language orelse return;
+        if (files.gone.contains(own)) return;
         const session = &files.client.session.?;
         var room: [16]u8 = undefined;
         const name = std.fmt.bufPrint(&room, "{t}-lsp", .{own}) catch unreachable;
