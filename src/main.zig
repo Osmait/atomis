@@ -19,6 +19,7 @@ pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
             .of(@import("code.zig").Code, 1),
             .of(@import("popup.zig").Popup, 1),
             .of(gpuzi.TextField, page_zig.fields_count),
+            .of(gpuzi.TextArea, page_zig.areas_count),
         },
         // The threads only say that there is something, and one channel is enough for that.
         .sources = .{ .channels = &.{16} },
@@ -115,6 +116,9 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("window_test.zig");
+    _ = @import("views.zig");
+    _ = @import("dialogs.zig");
+    _ = @import("settings.zig");
     _ = @import("window_server_test.zig");
     _ = @import("quick.zig");
     _ = @import("arguments.zig");

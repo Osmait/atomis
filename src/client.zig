@@ -2,6 +2,7 @@
 //! preferences. It is of the thread of the window and it never waits: the threads of `net.zig` leave
 //! what they hear in the inbox, `hear_all` takes it, and `tick` does what waits for its time.
 const std = @import("std");
+const http_zig = @import("http.zig");
 const net = @import("net.zig");
 const wire = @import("wire.zig");
 const paths = @import("paths.zig");
@@ -127,7 +128,7 @@ pub const Client = struct {
     workspace_failure: []u8 = &.{},
     is_asking_workspaces: bool = false,
     /// The answer to the last request of the HTTP panel, for it to take.
-    http: ?struct { status: u16, bytes: []u8 } = null,
+    http: http_zig.Http,
 
     /// It cannot move: its threads know where the inbox is.
     pub fn create(gpa: Allocator, io: std.Io, names: *const std.process.Environ.Map, options: Options) !*Client {
@@ -141,6 +142,7 @@ pub const Client = struct {
             .requests = .{ .inbox = &client.inbox },
             .disk = .{ .io = io, .gpa = gpa },
             .run = .init(gpa),
+            .http = .{ .gpa = gpa },
             .preferences = .{ .gpa = gpa, .origin = net.random_name() },
         };
         if (options.state) |folder| client.local = client.disk.read(folder);
@@ -165,7 +167,7 @@ pub const Client = struct {
         for (client.dependencies_waiting.items) |one| gpa.free(one.name);
         client.dependencies_waiting.deinit(gpa);
         if (client.workspaces) |list| list.deinit();
-        if (client.http) |answer| gpa.free(answer.bytes);
+        client.http.deinit();
         gpa.destroy(client);
     }
 
@@ -327,8 +329,7 @@ pub const Client = struct {
                 client.list_workspaces();
             },
             .http => {
-                if (client.http) |old| gpa.free(old.bytes);
-                client.http = .{ .status = status, .bytes = try gpa.dupe(u8, bytes) };
+                try client.http.hear(status, bytes, client.now());
             },
         }
     }
@@ -522,6 +523,8 @@ pub const Client = struct {
         if (!is_recovery) {
             client.sessions += 1;
             client.probes.clear(gpa);
+            client.http.forget();
+            client.asked.set(.http, 0);
             client.input.clearRetainingCapacity();
             try client.input.appendSlice(gpa, session.made.value.input);
             client.input_ms = null;
@@ -847,6 +850,18 @@ pub const Client = struct {
     pub fn set_serving(client: *Client, is_on: bool) void {
         client.serves = is_on;
         client.send_settings();
+    }
+
+    pub fn is_serving(client: *const Client) bool {
+        return client.serves and client.run.state == .running;
+    }
+
+    /// Calls the program through the server of Atomis, with the method of `http`.
+    pub fn send_http(client: *Client, written: http_zig.Http.Written) !void {
+        const session = &(client.session orelse return);
+        client.news += 1;
+        const request = try client.http.ask(session.id(), session.made.value.authToken, written, client.now());
+        if (request) |one| client.ask(.http, one);
     }
 
     /// A probe that the server does not follow by itself.

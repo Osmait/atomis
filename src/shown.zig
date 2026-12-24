@@ -2,12 +2,14 @@
 //! problems and the rows of the output. It is made again only when something changed, and lives until
 //! the next time.
 const std = @import("std");
+const http = @import("http.zig");
 const output_zig = @import("output.zig");
 const overlay_zig = @import("overlay.zig");
 const paths = @import("paths.zig");
 const run_zig = @import("run.zig");
 const wire = @import("wire.zig");
 const Files = @import("files.zig").Files;
+const Session = @import("session.zig").Session;
 const Allocator = std.mem.Allocator;
 
 /// A row of the output. The entries are places in the list of `Output`.
@@ -20,6 +22,9 @@ pub const Row = union(enum) {
     /// What the run does now.
     stage,
 };
+
+/// A route with a path that can be sent.
+pub const Route = struct { method: []const u8, path: []const u8, sample: []const u8, file: []const u8, line: u32 };
 
 const Stamp = struct { news: u32, server_news: u32, file: u32, content: u32, turn: u32 };
 
@@ -39,6 +44,9 @@ pub const Shown = struct {
     problems: []const run_zig.Problem = &.{},
     rows: []const Row = &.{},
     failing: u32 = 0,
+    /// Of the code, for the view of HTTP. Nobody looks for them while it is not seen.
+    routes: []const Route = &.{},
+    has_routes: bool = false,
 
     pub fn init(gpa: Allocator) Shown {
         return .{ .arena = .init(gpa) };
@@ -92,6 +100,7 @@ pub const Shown = struct {
         shown.tree = &.{};
         shown.problems = &.{};
         shown.rows = &.{};
+        shown.routes = &.{};
         _ = shown.arena.reset(.retain_capacity);
         const arena = shown.arena.allocator();
         const client = files.client;
@@ -105,6 +114,7 @@ pub const Shown = struct {
         const fails = try run.fails(arena, session.entry);
         shown.tree = try paths.rows_of(arena, all, shown.folders.slice(), shown.closed.slice(), fails);
         shown.rows = try shown.rows_of(arena, files);
+        if (shown.has_routes) shown.routes = try routes_of(arena, session);
         if (!files.is_empty()) {
             const one = files.current();
             const file = session.find(one.path) orelse return true;
@@ -124,6 +134,27 @@ pub const Shown = struct {
         }
         shown.stamp = stamp;
         return true;
+    }
+
+    pub fn want_routes(shown: *Shown, is_seen: bool) void {
+        if (shown.has_routes == is_seen) return;
+        shown.has_routes = is_seen;
+        shown.turn += 1;
+    }
+
+    fn routes_of(arena: Allocator, session: *const Session) ![]Route {
+        const sources = try arena.alloc(http.Source, session.files.items.len);
+        for (session.files.items, sources) |*file, *source| source.* = .{ .path = file.path, .source = file.source };
+        const found = try http.routes_of(arena, sources);
+        const routes = try arena.alloc(Route, found.len);
+        for (found, routes) |*one, *route| route.* = .{
+            .method = one.method,
+            .path = one.path,
+            .sample = try http.sample_of(arena, one.path),
+            .file = one.file,
+            .line = one.line,
+        };
+        return routes;
     }
 
     fn rows_of(shown: *const Shown, arena: Allocator, files: *const Files) ![]Row {

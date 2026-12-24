@@ -5,11 +5,16 @@ const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const action_zig = @import("action.zig");
 const bars = @import("bars.zig");
+const client_zig = @import("client.zig");
+const demos = @import("demos.zig");
+const dialogs = @import("dialogs.zig");
 const find_zig = @import("find.zig");
+const http_zig = @import("http.zig");
 const look = @import("look.zig");
 const panel = @import("panel.zig");
 const paths = @import("paths.zig");
 const quick_zig = @import("quick.zig");
+const settings = @import("settings.zig");
 const tree = @import("tree.zig");
 const ui_zig = @import("ui.zig");
 const vim_zig = @import("vim.zig");
@@ -17,9 +22,11 @@ const wire = @import("wire.zig");
 const Action = action_zig.Action;
 const Order = action_zig.Order;
 const Code = @import("code.zig").Code;
+const Dialog = dialogs.Dialog;
 const Files = @import("files.zig").Files;
 const Fonts = @import("fonts.zig").Fonts;
 const Language = @import("language.zig").Language;
+const languages = @import("language.zig").all;
 const Model = @import("model.zig").Model;
 const Popup = @import("popup.zig").Popup;
 const Quick = quick_zig.Quick;
@@ -36,7 +43,7 @@ const tight_width = 780;
 const status_ms = 6_000;
 const tip_ns = 500 * std.time.ns_per_ms;
 
-pub const Menu = enum(u8) { none, tree, file, panel };
+pub const Menu = enum(u8) { none, tree, file, panel, method };
 
 pub const What = enum(u8) {
     close_menu,
@@ -81,6 +88,42 @@ pub const What = enum(u8) {
     confirm,
     refuse,
     retry,
+    // The drawer of the tests.
+    history,
+    test_case,
+    // The views of the panel.
+    input_mode,
+    clear_input,
+    send_typed,
+    end_typed,
+    install,
+    remove_package,
+    open_manifest,
+    serve,
+    route,
+    route_source,
+    method,
+    send_http,
+    past,
+    open_headers,
+    open_answer_headers,
+    // What opens over the window.
+    close_dialog,
+    create_workspace,
+    open_workspace,
+    rename_workspace,
+    delete_workspace,
+    open_scratch,
+    open_demo,
+    settings_part,
+    toggle,
+    format,
+    template,
+    theme,
+    font,
+    size,
+    leader,
+    capture,
 };
 
 /// What a click does, and on which thing of its list.
@@ -91,8 +134,25 @@ pub const Fields = struct {
     replace: gpuzi.Entity(gpuzi.TextField),
     quick: gpuzi.Entity(gpuzi.TextField),
     draft: gpuzi.Entity(gpuzi.TextField),
+    /// What the program that runs is told.
+    typed: gpuzi.Entity(gpuzi.TextField),
+    package: gpuzi.Entity(gpuzi.TextField),
+    path: gpuzi.Entity(gpuzi.TextField),
+    workspace: gpuzi.Entity(gpuzi.TextField),
+    workspace_name: gpuzi.Entity(gpuzi.TextField),
+    demo: gpuzi.Entity(gpuzi.TextField),
+    input: gpuzi.Entity(gpuzi.TextArea),
+    headers: gpuzi.Entity(gpuzi.TextArea),
+    body: gpuzi.Entity(gpuzi.TextArea),
 };
-pub const fields_count = @typeInfo(Fields).@"struct".field_names.len;
+const field_names = @typeInfo(Fields).@"struct".field_names;
+pub const areas_count = 3;
+pub const fields_count = field_names.len - areas_count;
+
+/// The kind of each of them.
+fn FieldOf(comptime name: []const u8) type {
+    return if (@FieldType(Fields, name) == gpuzi.Entity(gpuzi.TextArea)) gpuzi.TextArea else gpuzi.TextField;
+}
 
 /// A name that somebody writes in the tree. `base` is the folder where it goes, or the file that gets
 /// another name.
@@ -103,33 +163,50 @@ pub const Draft = struct {
 };
 
 /// Something that is asked before it is done.
-pub const Question = enum { none, delete_file, clear_workspace, load_demo };
+pub const Question = enum { none, delete_file, clear_workspace, load_demo, delete_workspace };
 
-fn options_of(name: []const u8, placeholder: []const u8, bytes_max: u32, has_box: bool) gpuzi.TextField.Options {
+const area_max = 1 << 20;
+
+/// How each field looks with the theme and the letters of now.
+fn options_of(comptime name: []const u8) FieldOf(name).Options {
     const p = &look.now.p;
+    const Own = struct { name: []const u8, placeholder: []const u8 = "", bytes_max: u32 = 240, has_box: bool = true, size: f32 = 12.5 };
+    const all: struct {
+        find: Own = .{ .name = "Find", .placeholder = "Find", .bytes_max = find_zig.bytes_max, .size = 13 },
+        replace: Own = .{ .name = "Replace", .placeholder = "Replace", .bytes_max = find_zig.bytes_max, .size = 13 },
+        quick: Own = .{ .name = "Go to or run", .placeholder = "search or create a file… (> for commands)", .bytes_max = quick_zig.bytes_max, .has_box = false, .size = 13 },
+        draft: Own = .{ .name = "File name", .placeholder = "name.ext", .has_box = false, .size = 13 },
+        typed: Own = .{ .name = "Input for the running program", .bytes_max = 4 << 10, .has_box = false },
+        package: Own = .{ .name = "Add dependency", .placeholder = "package name" },
+        path: Own = .{ .name = "Path", .placeholder = "/items?limit=5", .bytes_max = 4 << 10 },
+        workspace: Own = .{ .name = "New workspace name", .placeholder = "name a new workspace…", .has_box = false, .size = 13 },
+        workspace_name: Own = .{ .name = "Workspace name", .size = 13 },
+        demo: Own = .{ .name = "Filter demos", .placeholder = "Filter: repl, python, rust…", .has_box = false, .size = 13 },
+        // Larger than what the server takes, so that who pastes too much sees it here.
+        input: Own = .{ .name = "Program input", .placeholder = "3\n5 7 9", .bytes_max = area_max },
+        headers: Own = .{ .name = "Request headers", .placeholder = "Authorization: Bearer …\nAccept: application/json", .bytes_max = 16 << 10 },
+        body: Own = .{ .name = "Request body", .placeholder = "{ \"name\": \"Ada\" }", .bytes_max = area_max },
+    } = .{};
+    const own = @field(all, name);
+    var style = look.words(own.size, p.text);
+    style.wraps = FieldOf(name) == gpuzi.TextArea;
     return .{
-        .bytes_max = bytes_max,
-        .name = name,
-        .placeholder = placeholder,
-        .text = look.words(13, p.text),
+        .bytes_max = own.bytes_max,
+        .name = own.name,
+        .placeholder = own.placeholder,
+        .text = style,
         .placeholder_color = p.dim,
         .caret_color = p.mauve,
         .selection_color = p.surface1,
-        .border_focused = if (has_box) p.mauve else null,
-        .box = if (has_box) .{
-            .style = .{ .padding = ui_zig.edges(5, 8) },
-            .fill = p.mantle,
+        .border_focused = if (own.has_box) p.mauve else null,
+        .box = if (own.has_box) .{
+            .style = .{ .padding = ui_zig.edges(5, 8), .grow = if (FieldOf(name) == gpuzi.TextArea) 1 else 0 },
+            .fill = if (std.mem.eql(u8, name, "find") or std.mem.eql(u8, name, "replace")) p.mantle else p.surface,
             .radius = 6,
             .border_width = 1,
             .border_color = p.surface0,
         } else .{ .style = .{ .padding = ui_zig.edges(3, 2) } },
     };
-}
-
-fn create_field(gpa: std.mem.Allocator, ui: *gpuzi.Ui, options: gpuzi.TextField.Options) !gpuzi.Entity(gpuzi.TextField) {
-    var field: gpuzi.TextField = try .init(gpa, options);
-    errdefer field.deinit();
-    return ui.create(gpuzi.TextField, field);
 }
 
 /// Makes the window. The files, what is shown of them and the fonts are of who calls, and live longer.
@@ -140,12 +217,12 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
         .state = .{ .popup = popup },
         .data = .{ .model = model, .overlay = &shown.overlay },
     });
-    const fields: Fields = .{
-        .find = try create_field(gpa, ui, options_of("Find", "Find", find_zig.bytes_max, true)),
-        .replace = try create_field(gpa, ui, options_of("Replace", "Replace", find_zig.bytes_max, true)),
-        .quick = try create_field(gpa, ui, options_of("Go to or run", "search or create a file… (> for commands)", quick_zig.bytes_max, false)),
-        .draft = try create_field(gpa, ui, options_of("File name", "name.ext", 240, false)),
-    };
+    var fields: Fields = undefined;
+    inline for (field_names) |name| {
+        var field: FieldOf(name) = try .init(gpa, options_of(name));
+        errdefer field.deinit();
+        @field(fields, name) = try ui.create(FieldOf(name), field);
+    }
     const page = try ui.create(Page, .{
         .state = .{ .code = code, .fields = fields },
         .data = .{ .files = files, .shown = shown, .fonts = fonts },
@@ -170,6 +247,14 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     try hear_field(ui, fields.replace, page.on(.written), page.on(.submit_replace));
     try hear_field(ui, fields.quick, page.on(.write_quick), page.on(.submit_quick));
     try hear_field(ui, fields.draft, page.on(.write_draft), page.on(.submit_draft));
+    try hear_field(ui, fields.typed, null, page.on_with(.press, Press{ .what = .send_typed }));
+    try hear_field(ui, fields.package, null, page.on_with(.press, Press{ .what = .install }));
+    try hear_field(ui, fields.path, null, page.on_with(.press, Press{ .what = .send_http }));
+    try hear_field(ui, fields.workspace, page.on(.redraw), page.on_with(.press, Press{ .what = .create_workspace }));
+    try hear_field(ui, fields.workspace_name, null, page.on(.submit_workspace_name));
+    try hear_field(ui, fields.demo, page.on(.redraw), page.on(.submit_demo));
+    try hear_field(ui, fields.input, page.on(.write_input), null);
+    try hear_field(ui, fields.headers, page.on(.redraw), null);
     ui.show(page);
     ui.ask_focus(code, Code.key_of(model));
     var lease = ui.lease(page).?;
@@ -178,7 +263,7 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     return page;
 }
 
-fn hear_field(ui: *gpuzi.Ui, field: gpuzi.Entity(gpuzi.TextField), on_change: gpuzi.Handler, on_submit: gpuzi.Handler) !void {
+fn hear_field(ui: *gpuzi.Ui, field: anytype, on_change: ?gpuzi.Handler, on_submit: ?gpuzi.Handler) !void {
     var lease = ui.lease(field).?;
     defer lease.release();
     lease.value.state.on_change = on_change;
@@ -197,6 +282,17 @@ pub const Page = struct {
         has_replace: bool = false,
         view: panel.View = .output,
         has_tests: bool = false,
+        has_history: bool = false,
+        /// The two lists of the view of HTTP that open.
+        has_headers: bool = false,
+        has_answer_headers: bool = false,
+        /// The program was waiting for somebody the last time.
+        was_reading: bool = false,
+        dialog: Dialog = .none,
+        settings_part: settings.Part = .run,
+        is_capturing: bool = false,
+        /// The row of the workspaces that gets another name.
+        renamed_workspace: ?u32 = null,
         menu: Menu = .none,
         menu_x: f32 = 0,
         menu_y: f32 = 0,
@@ -225,6 +321,10 @@ pub const Page = struct {
         draft: Draft = .{},
         /// The file or the folder that a menu or a question is about.
         target: []u8 = &.{},
+        /// The words that a field shows while it is empty, when they are not always the same.
+        hint: []u8 = &.{},
+        /// The theme and the letters that the fields have.
+        dressed: struct { palette: []const u8 = "", size: f32 = 0, font: u8 = 0 } = .{},
         /// The window was asked to close, which nobody can stop. A macro may go on until the next frame.
         is_leaving: bool = false,
     };
@@ -234,6 +334,7 @@ pub const Page = struct {
         page.data.quick.close();
         gpa.free(page.data.target);
         gpa.free(page.data.draft.base);
+        gpa.free(page.data.hint);
         // The files belong to `main`.
     }
 
@@ -272,14 +373,17 @@ pub const Page = struct {
         const client = files.client;
         files.send(false);
         client.tick() catch |failure| client.say_status("Something could not be sent: {t}", .{failure});
-        page.use_look();
+        page.use_look(context);
         page.use_vim(context);
+        page.data.shown.want_routes(page.state.view == .http);
         _ = page.data.shown.refresh(files) catch |failure| client.say_status("There is no memory to show the run: {t}", .{failure});
         page.state.tree_at = @min(page.state.tree_at, page.data.shown.tree.len -| 1);
         if (client.run.opens_tests) {
             client.run.opens_tests = false;
             page.state.has_tests = true;
         }
+        page.follow_reading(context);
+        page.follow_packages(context);
         const time = client.now();
         var wait = client.wait_ms();
         if (files.send_ms) |at| wait = @min(wait orelse std.math.maxInt(u64), at -| time);
@@ -300,11 +404,23 @@ pub const Page = struct {
         page.settle(context);
     }
 
-    fn use_look(page: *const Page) void {
+    fn use_look(page: *Page, context: *Context) void {
         const client = page.data.files.client;
         const appearance = &client.preferences.now.appearance;
         const palette = if (page.state.preview) |at| &look.palettes[at] else look.palette_of(appearance.theme.slice());
         look.use(palette, appearance.size, page.data.fonts.place_of(appearance.font.slice()), client.local.layout.zen);
+        const dressed = &page.data.dressed;
+        if (std.mem.eql(u8, dressed.palette, palette.id) and dressed.size == look.now.size and dressed.font == look.now.font) return;
+        dressed.* = .{ .palette = palette.id, .size = look.now.size, .font = look.now.font };
+        inline for (field_names) |name| {
+            var field = context.lease(@field(page.state.fields, name)) orelse return;
+            defer field.release();
+            const own = &field.value.data.options;
+            const placeholder = own.placeholder;
+            own.* = options_of(name);
+            own.placeholder = placeholder;
+            field.context.notify();
+        }
     }
 
     /// The threads say that there is something.
@@ -323,6 +439,11 @@ pub const Page = struct {
         if (files.sessions != sessions) {
             page.data.shown.forget();
             page.state.pinned_entry = null;
+            // The text gets the keys of another session, so nothing may stay over it.
+            page.state.dialog = .none;
+            page.state.preview = null;
+            page.state.question = .none;
+            page.show_session(context);
         }
         page.take_back(context, number, before);
         const went = files.follow_elsewhere() catch |failure| blk: {
@@ -362,6 +483,7 @@ pub const Page = struct {
         defer page.settle(context);
         // Without a session there is only the button to try again.
         if (page.data.files.client.session == null) return;
+        page.state.menu = .none;
         if (page.act_in_vim(context, order)) return;
         switch (order) {
             .run => page.run(),
@@ -370,7 +492,9 @@ pub const Page = struct {
             .terminal => page.flip_layout("termOpen"),
             .palette => if (page.data.quick.is_open) page.close_quick(context) else page.open_quick(context, .files),
             .tests => page.show_tests(!page.state.has_tests),
-            .settings, .demos, .workspaces => page.say("Not here yet", .{}),
+            .settings => if (page.state.dialog == .settings) page.close_dialog(context) else page.open_dialog(context, .settings),
+            .demos => page.open_dialog(context, .demos),
+            .workspaces => page.open_dialog(context, .workspaces),
             .new_file => page.start_draft(context, .file, ""),
             .format_dec, .format_hex, .format_bin, .format_oct, .format_chr => {
                 page.data.files.client.preferences.now.format = switch (order) {
@@ -473,7 +597,9 @@ pub const Page = struct {
                 client.preferences.now.settings.autoRun = !client.preferences.now.settings.autoRun;
                 client.choose(.settings);
             },
-            .settings, .workspaces, .demos => page.say("Not here yet", .{}),
+            .settings => page.open_dialog(context, .settings),
+            .workspaces => page.open_dialog(context, .workspaces),
+            .demos => page.open_dialog(context, .demos),
             .run => page.run(),
             .stop => client.stop_run(),
             .zen => page.flip_layout("zen"),
@@ -522,7 +648,7 @@ pub const Page = struct {
                 client.save_local();
             },
             .tests => page.show_tests(!page.state.has_tests),
-            .view => page.state.view = @fromBackingInt(@as(u8, @intCast(what.at))),
+            .view => page.show_view(@fromBackingInt(@as(u8, @intCast(what.at)))),
             .clear_output => {
                 client.run.output.clear();
                 client.news += 1;
@@ -543,7 +669,382 @@ pub const Page = struct {
             .confirm => page.answer_question(context),
             .refuse => page.state.question = .none,
             .retry => {},
+            .history => page.state.has_history = what.at == 1,
+            .test_case => {
+                const tests = client.run.all_tests();
+                if (what.at >= tests.len) return;
+                const one = &tests[what.at];
+                const path = page.keep_text(wire.path_of(one.path, files.entry())) orelse return;
+                page.go_to_line(context, path, page.line_now(path, one.line) orelse one.line, 1);
+            },
+            else => page.press_view(context, what) orelse page.press_dialog(context, what),
         }
+    }
+
+    // The views of the panel ----------------------------------------------------------------------
+
+    /// What a field has, without the blanks around.
+    fn written_in(page: *const Page, context: *const Context, comptime name: []const u8) []const u8 {
+        return std.mem.trim(u8, context.read(@field(page.state.fields, name)).?.text(), " \t\r\n");
+    }
+
+    fn write_in(page: *Page, context: *Context, comptime name: []const u8, text: []const u8) void {
+        var field = context.lease(@field(page.state.fields, name)) orelse return;
+        defer field.release();
+        field.value.set_text(&field.context, text) catch page.say("It is too long to be shown", .{});
+        field.context.notify();
+    }
+
+    /// The words of an empty field. The copy lives until there are others.
+    fn hint_in(page: *Page, context: *Context, comptime name: []const u8, comptime words: []const u8, parts: anytype) void {
+        const gpa = page.data.files.gpa;
+        const text = std.fmt.allocPrint(gpa, words, parts) catch return;
+        var field = context.lease(@field(page.state.fields, name)) orelse return gpa.free(text);
+        defer field.release();
+        field.value.data.options.placeholder = text;
+        field.context.notify();
+        // Another field may still show the ones of before.
+        inline for (.{ "package", "workspace" }) |other| if (comptime !std.mem.eql(u8, other, name)) {
+            var one = context.lease(@field(page.state.fields, other)) orelse return;
+            defer one.release();
+            if (one.value.data.options.placeholder.ptr == page.data.hint.ptr) one.value.data.options.placeholder = options_of(other).placeholder;
+        };
+        gpa.free(page.data.hint);
+        page.data.hint = text;
+    }
+
+    pub fn redraw(_: *Page, context: *Context) void {
+        context.notify();
+    }
+
+    /// A session that begins, with what it brings.
+    fn show_session(page: *Page, context: *Context) void {
+        page.write_in(context, "input", page.data.files.client.input.items);
+        page.write_in(context, "path", "/");
+        inline for (.{ "headers", "body", "typed", "package" }) |name| page.write_in(context, name, "");
+        page.state.was_reading = false;
+        if (page.data.files.client.serves) page.state.view = .http;
+    }
+
+    pub fn write_input(page: *Page, context: *Context) void {
+        const client = page.data.files.client;
+        client.set_input(context.read(page.state.fields.input).?.text()) catch {};
+        page.settle(context);
+    }
+
+    /// The line for the program takes the keys as soon as it is there, and gives them back.
+    fn follow_reading(page: *Page, context: *Context) void {
+        const is_reading = page.data.files.client.is_reading();
+        if (is_reading == page.state.was_reading) return;
+        page.state.was_reading = is_reading;
+        if (is_reading) {
+            page.show_view(.output);
+            page.write_in(context, "typed", "");
+            page.go_to_box(context, page.state.fields.typed);
+            return;
+        }
+        const focus = context.focus() orelse return;
+        if (focus.key == gpuzi.TextField.key and !page.data.quick.is_open and page.state.dialog == .none) page.go_to_text(context);
+    }
+
+    pub fn act_in_typed(page: *Page, context: *Context, action: Action) void {
+        if (action == .escape) page.go_to_text(context) else page.type_line(context, true);
+        page.settle(context);
+    }
+
+    fn type_line(page: *Page, context: *Context, is_end: bool) void {
+        const client = page.data.files.client;
+        const gpa = page.data.files.gpa;
+        const text = context.read(page.state.fields.typed).?.text();
+        const line = std.fmt.allocPrint(gpa, "{s}{s}", .{ text, if (is_end) "" else "\n" }) catch return;
+        defer gpa.free(line);
+        client.type_input(line, is_end) catch {};
+        client.news += 1;
+        page.write_in(context, "typed", "");
+    }
+
+    /// What the packages of this language are called, once the server says it.
+    fn follow_packages(page: *Page, context: *Context) void {
+        if (page.state.view != .dependencies) return;
+        const known = &(page.data.files.client.run.dependencies orelse return);
+        const words = known.value.inputHint orelse return;
+        const field = context.read(page.state.fields.package) orelse return;
+        if (!std.mem.eql(u8, field.data.options.placeholder, words)) page.hint_in(context, "package", "{s}", .{words});
+    }
+
+    fn show_view(page: *Page, view: panel.View) void {
+        const client = page.data.files.client;
+        const layout = &client.local.layout;
+        page.state.view = view;
+        if (view != .output) page.state.has_tests = false;
+        if (layout.termOpen and !layout.zen) return;
+        layout.termOpen = true;
+        layout.zen = false;
+        client.save_local();
+    }
+
+    /// Null if it is not of these.
+    fn press_view(page: *Page, context: *Context, what: Press) ?void {
+        const files = page.data.files;
+        const client = files.client;
+        switch (what.what) {
+            .input_mode => {
+                client.preferences.now.input = if (what.at == 1) .terminal else .text;
+                client.choose(.input);
+            },
+            .clear_input => {
+                page.write_in(context, "input", "");
+                client.set_input("") catch {};
+            },
+            .send_typed => page.type_line(context, false),
+            .end_typed => page.type_line(context, true),
+            .install => {
+                const name = page.written_in(context, "package");
+                if (name.len == 0) return;
+                if (!client_zig.is_package(name)) return page.say("That is not the name of a package", .{});
+                client.change_dependency(name, true) catch return;
+                page.write_in(context, "package", "");
+            },
+            .remove_package => {
+                const known = &(client.run.dependencies orelse return);
+                if (what.at < known.value.dependencies.len) client.change_dependency(known.value.dependencies[what.at].name, false) catch return;
+            },
+            .open_manifest => page.say("{s} lives in the workspace root", .{(client.run.dependencies orelse return).value.manifest orelse return}),
+            .serve => {
+                client.set_serving(!client.serves);
+                client.ask_run(true);
+            },
+            .method => {
+                client.http.method = @fromBackingInt(@as(@typeInfo(http_zig.Method).@"enum".tag_type, @intCast(what.at)));
+            },
+            .route => {
+                if (what.at >= page.data.shown.routes.len) return;
+                const route = &page.data.shown.routes[what.at];
+                if (std.meta.stringToEnum(http_zig.Method, route.method)) |method| client.http.method = method;
+                page.write_in(context, "path", route.sample);
+            },
+            .route_source => {
+                if (what.at >= page.data.shown.routes.len) return;
+                const route = page.data.shown.routes[what.at];
+                page.go_to_line(context, page.keep_text(route.file) orelse return, route.line, 1);
+            },
+            .send_http => client.send_http(.{
+                .path = context.read(page.state.fields.path).?.text(),
+                .head = context.read(page.state.fields.headers).?.text(),
+                .body = context.read(page.state.fields.body).?.text(),
+            }) catch |failure| page.say("The request cannot be sent: {t}", .{failure}),
+            .past => {
+                if (what.at >= client.http.past.items.len) return;
+                const one = &client.http.past.items[what.at];
+                client.http.method = one.method;
+                page.write_in(context, "path", one.path);
+                page.write_in(context, "headers", one.head);
+                page.write_in(context, "body", one.sent);
+            },
+            .open_headers => page.state.has_headers = !page.state.has_headers,
+            .open_answer_headers => page.state.has_answer_headers = !page.state.has_answer_headers,
+            else => return null,
+        }
+    }
+
+    // What opens over the window ------------------------------------------------------------------
+
+    fn open_dialog(page: *Page, context: *Context, dialog: Dialog) void {
+        const client = page.data.files.client;
+        if (page.data.quick.is_open) page.close_quick(context);
+        page.state.dialog = dialog;
+        page.state.is_capturing = false;
+        page.state.renamed_workspace = null;
+        page.state.preview = null;
+        switch (dialog) {
+            .none => return,
+            .workspaces => {
+                client.list_workspaces();
+                page.hint_in(context, "workspace", "name a new {s} workspace…", .{client.preferences.now.language.pack().label});
+                page.write_in(context, "workspace", "");
+                page.go_to_box(context, page.state.fields.workspace);
+            },
+            .demos => {
+                page.write_in(context, "demo", "");
+                page.go_to_box(context, page.state.fields.demo);
+            },
+            .settings => context.ask_focus(settings.part_key(page.state.settings_part)),
+        }
+    }
+
+    fn close_dialog(page: *Page, context: *Context) void {
+        page.state.dialog = .none;
+        page.state.preview = null;
+        page.state.is_capturing = false;
+        page.go_to_text(context);
+    }
+
+    pub fn act_in_dialog(page: *Page, context: *Context, _: Action) void {
+        defer page.settle(context);
+        if (page.state.is_capturing) {
+            page.state.is_capturing = false;
+        } else if (page.state.question != .none) {
+            page.state.question = .none;
+        } else if (page.state.renamed_workspace != null) {
+            page.state.renamed_workspace = null;
+            page.go_to_box(context, page.state.fields.workspace);
+        } else page.close_dialog(context);
+    }
+
+    /// While a leader is asked for, any key is one.
+    pub fn key_in_dialog(page: *Page, context: *Context, struck: gpuzi.Struck) void {
+        if (!page.state.is_capturing or struck.what != .press) return;
+        var room: [12]u8 = undefined;
+        const name = settings.name_of_key(struck, &room) orelse return;
+        page.set_leader(name);
+        page.settle(context);
+    }
+
+    fn set_leader(page: *Page, name: []const u8) void {
+        const client = page.data.files.client;
+        page.state.is_capturing = false;
+        client.preferences.now.appearance.leader = .of(name);
+        client.choose(.appearance);
+    }
+
+    pub fn over_theme(page: *Page, context: *Context, hovered: gpuzi.Hovered) void {
+        const at: u8 = @intCast(hovered.tag);
+        if (hovered.is_over) page.state.preview = at else if (page.state.preview == at) page.state.preview = null;
+        page.settle(context);
+    }
+
+    pub fn submit_demo(page: *Page, context: *Context) void {
+        const demo = dialogs.first_demo(page, context.read(page.state.fields.demo).?.text()) orelse return;
+        page.open_demo(context, demo);
+        page.settle(context);
+    }
+
+    fn open_demo(page: *Page, context: *Context, demo: dialogs.Found) void {
+        const client = page.data.files.client;
+        const kind = &demos.kinds[demo.kind];
+        var file: [1]wire.File = undefined;
+        const seed = kind.seed(demo.language, &file) orelse return;
+        // What it is there to show is somebody who types.
+        if (kind.is_typed and client.preferences.now.input != .terminal) {
+            client.preferences.now.input = .terminal;
+            client.choose(.input);
+        }
+        client.open_seed(&seed);
+        page.show_view(if (kind.serves) .http else .output);
+        page.close_dialog(context);
+    }
+
+    fn workspace_at(page: *const Page, at: u32) ?*const wire.Workspace {
+        const list = if (page.data.files.client.workspaces) |*known| known.value.workspaces else return null;
+        return if (at < list.len) &list[at] else null;
+    }
+
+    pub fn submit_workspace_name(page: *Page, context: *Context) void {
+        defer page.settle(context);
+        const at = page.state.renamed_workspace orelse return;
+        page.state.renamed_workspace = null;
+        const name = page.written_in(context, "workspace_name");
+        // The list may have changed meanwhile, so it is the one that was asked for by its name.
+        if (name.len > 0 and page.workspace_at(at) != null) page.data.files.client.rename_workspace(page.data.target, name);
+        page.go_to_box(context, page.state.fields.workspace);
+    }
+
+    fn press_dialog(page: *Page, context: *Context, what: Press) void {
+        const client = page.data.files.client;
+        const now = &client.preferences.now;
+        switch (what.what) {
+            .close_dialog => page.close_dialog(context),
+            .create_workspace => {
+                const name = page.written_in(context, "workspace");
+                if (name.len == 0) return;
+                client.create_workspace(name, now.language);
+                page.write_in(context, "workspace", "");
+            },
+            .open_workspace => {
+                const one = page.workspace_at(what.at) orelse return;
+                page.data.files.send(true);
+                if (!std.mem.eql(u8, one.id, client.local.workspace.slice())) client.open_workspace(one.id);
+                page.close_dialog(context);
+            },
+            .rename_workspace => {
+                const one = page.workspace_at(what.at) orelse return;
+                page.set_target(one.id);
+                page.state.renamed_workspace = what.at;
+                page.write_in(context, "workspace_name", one.name);
+                page.go_to_box(context, page.state.fields.workspace_name);
+            },
+            .delete_workspace => {
+                const one = page.workspace_at(what.at) orelse return;
+                page.set_target(one.id);
+                page.state.question = .delete_workspace;
+            },
+            .open_scratch => {
+                page.data.files.send(true);
+                client.open_scratch();
+                page.close_dialog(context);
+            },
+            .open_demo => page.open_demo(context, dialogs.demo_at(what.at)),
+            .settings_part => page.state.settings_part = @fromBackingInt(@as(u8, @intCast(what.at))),
+            .toggle => page.flip_setting(context, @fromBackingInt(@as(u8, @intCast(what.at)))),
+            .format => {
+                now.format = std.enums.values(@TypeOf(now.format))[what.at];
+                client.choose(.format);
+            },
+            .template => {
+                now.language = languages[what.at];
+                client.choose(.language);
+            },
+            .theme => {
+                now.appearance.theme = .of(look.palettes[what.at].id);
+                client.choose(.appearance);
+            },
+            .font => {
+                now.appearance.font = .of(page.data.fonts.list[what.at].id);
+                client.choose(.appearance);
+            },
+            .size => {
+                now.appearance.size = @intCast(what.at);
+                client.choose(.appearance);
+            },
+            .leader => page.set_leader(settings.leaders[what.at][0]),
+            .capture => {
+                page.state.is_capturing = !page.state.is_capturing;
+                // The key that comes is not for the button.
+                context.ask_focus(dialogs.box_key);
+            },
+            else => {},
+        }
+    }
+
+    fn flip_setting(page: *Page, context: *Context, toggle: settings.Toggle) void {
+        const client = page.data.files.client;
+        const now = &client.preferences.now;
+        if (toggle.is_off_limits(page)) return;
+        const is_on = !toggle.is_on(page);
+        switch (toggle) {
+            .auto_run => now.settings.autoRun = is_on,
+            .auto_inspect => now.settings.autoInspect = is_on,
+            .sandbox => now.settings.sandbox = is_on,
+            .network => now.settings.network = is_on,
+            .logs => now.logs = is_on,
+            .vim => now.vim = is_on,
+            .toolbar => now.chrome.toolbar = is_on,
+            .status_bar => now.chrome.statusBar = is_on,
+            .hide_single_tab => now.chrome.hideSingleTab = is_on,
+            .zen => {
+                page.close_dialog(context);
+                return page.flip_layout("zen");
+            },
+        }
+        client.choose(switch (toggle) {
+            .auto_run, .auto_inspect, .sandbox, .network => .settings,
+            .logs => .logs,
+            .vim => .vim,
+            else => .chrome,
+        });
+        client.news += 1;
+        // The values come with the next run.
+        if (toggle == .auto_inspect) client.ask_run(true);
     }
 
     pub fn press_glyph(page: *Page, context: *Context, line: u32) void {
@@ -827,6 +1328,10 @@ pub const Page = struct {
                 page.data.files.follow() catch {};
                 page.take_back(context, number, before);
             },
+            .delete_workspace => {
+                client.delete_workspace(page.data.target);
+                return page.go_to_box(context, page.state.fields.workspace);
+            },
         }
         page.go_to_text(context);
     }
@@ -1075,7 +1580,7 @@ pub const Page = struct {
         context.notify();
     }
 
-    fn go_to_box(page: *Page, context: *Context, box: gpuzi.Entity(gpuzi.TextField)) void {
+    pub fn go_to_box(page: *Page, context: *Context, box: gpuzi.Entity(gpuzi.TextField)) void {
         page.set_box(context, box);
         context.ask_focus_of(box, gpuzi.TextField.key);
     }
@@ -1384,7 +1889,7 @@ pub const Page = struct {
         if (!layout.zen and client.preferences.now.chrome.statusBar) try bars.add_state(page, context, builder);
         if (layout.zen) try bars.add_pill(page, context, builder);
         switch (page.state.menu) {
-            .none => {},
+            .none, .method => {},
             .tree => try tree.add_menu(page, context, builder),
             .file => try tree.add_file_menu(page, context, builder),
             .panel => {
@@ -1394,6 +1899,12 @@ pub const Page = struct {
                 const top = if (is_below) @max(size[1] - own[1] - 28 - high, 8) else 38;
                 try panel.add_menu(page, context, builder, page.is_narrow(context), .{ .right = .{ .points = 10 }, .top = .{ .points = top } });
             },
+        }
+        switch (page.state.dialog) {
+            .none => {},
+            .workspaces => try dialogs.add_workspaces(page, context, builder),
+            .demos => try dialogs.add_demos(page, context, builder),
+            .settings => try settings.describe(page, context, builder),
         }
         if (page.data.quick.is_open) try page.data.quick.describe(context, builder, page.state.fields.quick.view());
         if (page.state.question != .none) try page.add_question(context, builder);
@@ -1453,6 +1964,14 @@ pub const Page = struct {
                 "Delete file",
             },
             .clear_workspace => .{ "Clear the workspace?", "Every file is removed, and only an empty entry file stays. This cannot be undone.", "Clear workspace" },
+            .delete_workspace => .{
+                for (0..1000) |at| {
+                    const one = page.workspace_at(@intCast(at)) orelse break "Delete this workspace?";
+                    if (std.mem.eql(u8, one.id, page.data.target)) break std.fmt.bufPrint(&room, "Delete “{s}”?", .{one.name}) catch "Delete this workspace?";
+                } else "Delete this workspace?",
+                "The workspace and every file in it are deleted. This cannot be undone.",
+                "Delete workspace",
+            },
             .load_demo => .{ "Load the demo workspace?", "The files of the workspace are replaced with the ones of the demo. This cannot be undone.", "Load demo" },
         };
         try ui_zig.open_shade(builder, menu_key + 32, context.on_with(.press, Press{ .what = .refuse }));

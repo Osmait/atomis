@@ -55,7 +55,7 @@ pub fn line_across(builder: *gpuzi.Builder) !void {
 /// Words under what the pointer rests over. The page knows which one, by the key of the element, and
 /// this goes inside of it.
 pub fn tip(page: anytype, builder: *gpuzi.Builder, key: u64, words: []const u8) !void {
-    if (!page.state.is_tip_shown or page.state.tip != @as(u32, @truncate(key)) or words.len == 0) return;
+    if (!page.state.is_tip_shown or page.state.tip != tag_of(key) or words.len == 0) return;
     try builder.leaf(.{
         .floats = true,
         .fill = look.now.p.surface0,
@@ -94,7 +94,7 @@ pub fn icon_button(page: anytype, context: anytype, builder: *gpuzi.Builder, wha
         .pointer = if (on_click == null) .default else .pointer,
         .on_click = on_click,
         .style = .{ .padding = what.padding, .shrink = 0 },
-        .keys = &.{ .on_hover = context.on_hover(.over, @as(u32, @truncate(what.key))) },
+        .keys = &.{ .on_hover = context.on_hover(.over, tag_of(what.key)) },
     });
     try builder.say(.{ .role = .button, .name = what.tip });
     try icons.add(builder, what.icon, what.size, what.color orelse if (what.is_open) p.text else p.overlay);
@@ -182,4 +182,72 @@ pub fn open_shade(builder: *gpuzi.Builder, key: u64, on_click: gpuzi.Handler) !v
             .align_items = .center,
         },
     });
+}
+
+/// Which of the things that may have a tip is this one.
+pub fn tag_of(key: u64) u32 {
+    return @truncate(key ^ (key >> 32) *% 0x9E37_79B1);
+}
+
+/// One of some choices that are seen all at once.
+pub const Pill = struct {
+    key: u64,
+    label: []const u8,
+    is_on: bool,
+    padding: gpuzi.Edges = edges(5, 11),
+    size: f32 = 12,
+    width: gpuzi.Length = .auto,
+    role: @FieldType(gpuzi.Access, "role") = .button,
+};
+
+pub fn pill(builder: *gpuzi.Builder, what: Pill, on_click: ?gpuzi.Handler) !void {
+    try open_choice(builder, what, on_click);
+    try text(builder, what.label, look.words(what.size, if (what.is_on) look.now.p.text else look.now.p.overlay));
+    builder.close();
+}
+
+/// The box of a choice, for one that has more than its name.
+pub fn open_choice(builder: *gpuzi.Builder, what: Pill, on_click: ?gpuzi.Handler) !void {
+    const p = &look.now.p;
+    const has_focus = builder.has_focus(what.key);
+    var style = row(8, what.padding);
+    style.width = what.width;
+    style.shrink = 0;
+    try builder.open(.{
+        .key = what.key,
+        .radius = 5,
+        .clips = true,
+        .fill = if (what.is_on) look.now.mauve_dim else .transparent,
+        .border_width = 1,
+        .border_color = if (has_focus) p.mauve else if (what.is_on) look.now.mauve_border else p.surface0,
+        .paint = &.{ .hovered_border = look.now.mauve_border },
+        .pointer = if (on_click == null) .default else .pointer,
+        .opacity = if (on_click == null) 0.5 else 1,
+        .on_click = on_click,
+        .style = style,
+        .keys = &.{ .takes_focus = on_click != null },
+    });
+    try builder.say(.{ .role = what.role, .name = what.label, .states = .{ .is_chosen = what.is_on, .is_disabled = on_click == null } });
+}
+
+/// Words that do something, without a box.
+pub fn link(builder: *gpuzi.Builder, key: u64, label: []const u8, style: gpuzi.Text.Style, on_click: gpuzi.Handler) !void {
+    try builder.leaf(.{
+        .key = key,
+        .pointer = .pointer,
+        .paint = &.{ .hovered_color = look.now.p.text },
+        .on_click = on_click,
+        .style = .{ .shrink = 0 },
+        .text = .{ .bytes = label, .style = style },
+    });
+}
+
+/// A paragraph that explains something.
+pub fn hint(builder: *gpuzi.Builder, words: []const u8) !void {
+    try builder.leaf(.{ .style = .{ .shrink = 0 }, .text = .{ .bytes = words, .style = look.wrapped(look.words(11.5, look.now.p.dim)) } });
+}
+
+/// The name of a part of a panel.
+pub fn title(builder: *gpuzi.Builder, words: []const u8) !void {
+    try text(builder, words, look.words_in(.bold, 11, look.now.p.dim));
 }

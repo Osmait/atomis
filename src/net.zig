@@ -187,7 +187,7 @@ pub fn ask(gpa: Allocator, port: u16, request: Request, is_ending: *const std.at
     if (request.body.len > 0 or !std.mem.eql(u8, request.method, "GET")) {
         try out.print(gpa, "Content-Length: {d}\r\n", .{request.body.len});
         // Without its kind, the server of Atomis takes a body for an empty one, and says nothing.
-        if (header_of(request.head, "content-type") == null) try out.appendSlice(gpa, "Content-Type: application/json\r\n");
+        if (request.body.len > 0 and header_of(request.head, "content-type") == null) try out.appendSlice(gpa, "Content-Type: application/json\r\n");
     }
     try out.appendSlice(gpa, "\r\n");
     try out.appendSlice(gpa, request.body);

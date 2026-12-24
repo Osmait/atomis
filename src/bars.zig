@@ -68,7 +68,7 @@ pub fn add_tabs(page: *const Page, context: *const Context, builder: *gpuzi.Buil
             .pointer = .pointer,
             .on_click = context.on_with(.press, page_zig.Press{ .what = .palette }),
             .style = .{ .padding = ui.edges(3, 9), .shrink = 0 },
-            .keys = &.{ .on_hover = context.on_hover(.over, @as(u32, @truncate(bar_key + 2))) },
+            .keys = &.{ .on_hover = context.on_hover(.over, ui.tag_of(bar_key + 2)) },
         });
         try builder.say(.{ .role = .button, .name = "Find file" });
         try builder.leaf(.{ .paint = &.{ .hovered_color = p.text }, .text = .{ .bytes = "+", .style = look.words(13, p.dim) } });
@@ -83,7 +83,7 @@ pub fn add_tabs(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .opacity = if (is_off) 0.5 else 1,
         .on_click = if (is_off) null else context.on_with(.press, page_zig.Press{ .what = .auto }),
         .style = .{ .shrink = 0 },
-        .keys = &.{ .on_hover = context.on_hover(.over, @as(u32, @truncate(bar_key + 3))) },
+        .keys = &.{ .on_hover = context.on_hover(.over, ui.tag_of(bar_key + 3)) },
     });
     try builder.say(.{ .role = .switch_, .name = "Auto Run", .states = .{ .is_checked = is_auto } });
     const struck: []const gpuzi.Text.Part = &.{.{ .start = 0, .end = 4, .is_struck = true }};
@@ -122,7 +122,7 @@ fn add_run(page: *const Page, context: *const Context, builder: *gpuzi.Builder, 
             .justify_content = .center,
             .shrink = 0,
         },
-        .keys = &.{ .on_hover = context.on_hover(.over, @as(u32, @truncate(key))) },
+        .keys = &.{ .on_hover = context.on_hover(.over, ui.tag_of(key)) },
     });
     try builder.say(.{ .role = .button, .name = if (is_active) "Stop" else "Run", .states = .{ .is_disabled = is_off } });
     try icons.add(builder, if (is_active) .square else .play, 13, if (is_active) p.mauve else p.base);

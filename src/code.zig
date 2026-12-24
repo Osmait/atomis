@@ -1018,6 +1018,7 @@ const Row = struct {
             if (is_lens) {
                 style.family = look.family(.italic);
                 style.size = look.scaled(12);
+                style.line_height = row_high() / style.size;
             }
             const tag = line.line << 4 | @as(u32, @intCast(index));
             try builder.open(.{

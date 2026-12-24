@@ -189,8 +189,9 @@ pub fn family(face: Face) u8 {
 }
 
 /// One line of the text of the editor.
+/// A text of the editor. Its line is as high as a row, so the letters are in the middle of it.
 pub fn text_style(color: Color) gpuzi.Text.Style {
-    return .{ .size = now.size, .color = color, .wraps = false, .family = family(.plain) };
+    return .{ .size = now.size, .line_height = @as(f32, @floatFromInt(now.row)) / now.size, .color = color, .wraps = false, .family = family(.plain) };
 }
 
 /// A text of the window around the editor. The sizes of Atomis are for letters of 13, and they change

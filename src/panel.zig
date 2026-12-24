@@ -2,10 +2,12 @@
 const std = @import("std");
 const gpuzi = @import("gpuzi");
 const bars = @import("bars.zig");
+const drawer = @import("drawer.zig");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
 const output_zig = @import("output.zig");
 const ui = @import("ui.zig");
+const views = @import("views.zig");
 const wire = @import("wire.zig");
 const page_zig = @import("page.zig");
 const Language = @import("language.zig").Language;
@@ -16,12 +18,18 @@ pub const View = enum(u8) {
     output,
     problems,
     runtime,
+    dependencies,
+    input,
+    http,
 
     fn label(view: View) []const u8 {
         return switch (view) {
             .output => "Output",
             .problems => "Problems",
             .runtime => "Runtime",
+            .dependencies => "Dependencies",
+            .input => "Input",
+            .http => "HTTP",
         };
     }
 
@@ -30,6 +38,9 @@ pub const View = enum(u8) {
             .output => .terminal,
             .problems => .triangle_alert,
             .runtime => .activity,
+            .dependencies => .package,
+            .input => .keyboard,
+            .http => .code,
         };
     }
 };
@@ -63,15 +74,22 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .border_width = if (has_focus) 1 else 0,
         .border_color = look.now.mauve_border,
         .style = style,
-        .keys = &.{ .takes_focus = true, .on_key = context.on(.key_in_panel) },
+        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_panel) },
     });
     try add_header(page, context, builder);
     switch (page.state.view) {
         .output => try add_output(page, context, builder),
         .problems => try add_problems(page, context, builder),
         .runtime => try add_runtime(page, builder),
+        .dependencies => try views.add_dependencies(page, context, builder),
+        .input => try views.add_input(page, context, builder),
+        .http => try views.add_http(page, context, builder),
     }
-    if (page.state.view == .output) try add_tests_bar(page, context, builder);
+    if (page.state.view == .output) {
+        if (page.data.files.client.is_reading()) try views.add_typed(page, context, builder);
+        try add_tests_bar(page, context, builder);
+    }
+    if (page.state.has_tests) try drawer.describe(page, context, builder);
     builder.close();
 }
 
@@ -80,14 +98,20 @@ fn add_header(page: *const Page, context: *const Context, builder: *gpuzi.Builde
     try builder.open(.{ .style = ui.row(10, .{ .left = 14, .top = 7, .right = 10, .bottom = 5 }) });
     try ui.dot(builder, 7, bars.tone(page));
     var room: [64]u8 = undefined;
-    const view = page.state.view;
-    const count = page.data.shown.problems.len;
-    const label = switch (view) {
-        .output => "",
-        .problems => if (count > 0) std.fmt.bufPrint(&room, "Problems {d}", .{count}) catch "" else "Problems",
-        else => view.label(),
-    };
-    try ui.text(builder, label, look.words(12, p.subtext));
+    const client = page.data.files.client;
+    if (page.state.view != .output) {
+        try ui.text(builder, label_of(page, page.state.view, &room), look.words(12, p.subtext));
+    } else {
+        if (client.is_serving()) {
+            const text = std.fmt.bufPrint(&room, "● serving · PORT {d}", .{client.session.?.made.value.httpPort}) catch "serving";
+            try add_chip(page, context, builder, bar_key + 2, text, "The program is serving — open HTTP to call it", .http);
+        }
+        if (client.input.items.len > 0) {
+            var own: [32]u8 = undefined;
+            const text = std.fmt.bufPrint(&room, "stdin · {s}", .{views.lines_label(&own, client.input.items)}) catch "stdin";
+            try add_chip(page, context, builder, bar_key + 3, text, "The program reads this on stdin — open Input", .input);
+        }
+    }
     try ui.space(builder);
     try ui.icon_button(page, context, builder, .{
         .key = bar_key,
@@ -97,6 +121,36 @@ fn add_header(page: *const Page, context: *const Context, builder: *gpuzi.Builde
         .is_open = page.state.menu == .panel,
     }, context.on_with(.press, page_zig.Press{ .what = .menu, .at = @backingInt(page_zig.Menu.panel) }));
     try builder.say(.{ .role = .menu_button, .name = "Terminal options" });
+    builder.close();
+}
+
+/// The name of a view, with how many things it has.
+fn label_of(page: *const Page, view: View, room: []u8) []const u8 {
+    const count = switch (view) {
+        .problems => page.data.shown.problems.len,
+        .dependencies => if (page.data.files.client.run.dependencies) |*one| one.value.dependencies.len else 0,
+        else => 0,
+    };
+    if (count == 0) return view.label();
+    return std.fmt.bufPrint(room, "{s} {d}", .{ view.label(), count }) catch view.label();
+}
+
+/// Something of the run that is worth to see beside its output, and the way to it.
+fn add_chip(page: *const Page, context: *const Context, builder: *gpuzi.Builder, key: u64, label: []const u8, tip: []const u8, view: View) !void {
+    const p = &look.now.p;
+    try builder.open(.{
+        .key = key,
+        .radius = 9,
+        .border_width = 1,
+        .border_color = p.surface1,
+        .paint = &.{ .hovered_border = p.mauve },
+        .pointer = .pointer,
+        .on_click = context.on_with(.press, page_zig.Press{ .what = .view, .at = @backingInt(view) }),
+        .style = .{ .padding = ui.edges(1, 8), .shrink = 0 },
+        .keys = &.{ .on_hover = context.on_hover(.over, ui.tag_of(key)) },
+    });
+    try ui.text(builder, label, look.words(11, if (view == .http) p.green else p.subtext));
+    try ui.tip(page, builder, key, tip);
     builder.close();
 }
 
@@ -126,11 +180,22 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     try ui.line_across(builder);
     for (std.enums.values(View)) |view| {
         var room: [64]u8 = undefined;
-        const count = page.data.shown.problems.len;
-        const label = if (view == .problems and count > 0) std.fmt.bufPrint(&room, "Problems {d}", .{count}) catch "Problems" else view.label();
+        const label = label_of(page, view, &room);
+        var own: [32]u8 = undefined;
+        const client = page.data.files.client;
+        const note = switch (view) {
+            .input => if (client.input.items.len > 0) views.lines_label(&own, client.input.items) else "",
+            .http => if (client.is_serving()) "serving" else "",
+            .dependencies => if (client.run.dependency_state) |*one| switch (one.value.state) {
+                .installing, .removing => "⟳",
+                else => "",
+            } else "",
+            else => "",
+        };
         try ui.menu_item(builder, key, .{
             .icon = view.icon(),
             .label = label,
+            .note = note,
             .is_on = page.state.view == view,
             .on_click = context.on_with(.press, page_zig.Press{ .what = .view, .at = @backingInt(view) }),
         });
@@ -422,6 +487,22 @@ pub fn color_of_test(page: *const Page, id: []const u8) gpuzi.Color {
     return if (outcome.is_failing()) p.red else if (outcome.status == .skipped) p.yellow else p.green;
 }
 
+/// A small line for each test, with its colour.
+pub fn add_bars(page: *const Page, builder: *gpuzi.Builder) !void {
+    var style = ui.fills;
+    style.min_height = .auto;
+    style.direction = .row;
+    style.gap = 3;
+    try builder.open(.{ .clips = true, .style = style });
+    const tests = page.data.files.client.run.all_tests();
+    for (tests[0..@min(tests.len, 24)]) |*one| try builder.leaf(.{
+        .radius = 2,
+        .fill = color_of_test(page, one.testId),
+        .style = .{ .height = .{ .points = 4 }, .grow = 1, .basis = .{ .points = 0 }, .max_width = .{ .points = 34 } },
+    });
+    builder.close();
+}
+
 fn add_tests_bar(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
     const p = &look.now.p;
     try builder.leaf(.{ .fill = p.surface0, .style = .{ .height = .{ .points = 1 }, .shrink = 0 } });
@@ -440,18 +521,8 @@ fn add_tests_bar(page: *const Page, context: *const Context, builder: *gpuzi.Bui
     const color = tone_of_tests(page);
     try ui.dot(builder, 7, color);
     try ui.text(builder, "Tests", look.words(12, p.text));
-    var bars_style = ui.fills;
-    bars_style.min_height = .auto;
-    bars_style.direction = .row;
-    bars_style.gap = 3;
-    try builder.open(.{ .clips = true, .style = bars_style });
+    try add_bars(page, builder);
     const tests = page.data.files.client.run.all_tests();
-    for (tests[0..@min(tests.len, 24)]) |*one| try builder.leaf(.{
-        .radius = 2,
-        .fill = color_of_test(page, one.testId),
-        .style = .{ .height = .{ .points = 4 }, .grow = 1, .basis = .{ .points = 0 }, .max_width = .{ .points = 34 } },
-    });
-    builder.close();
     var room: [32]u8 = undefined;
     try ui.text(builder, score(page, &room), look.words_in(.bold, 11.5, if (tests.len == 0) p.dim else color));
     try ui.text(builder, "Ctrl+T", look.words(11, p.dim));

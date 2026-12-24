@@ -23,7 +23,7 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .border_width = if (has_focus) 1 else 0,
         .border_color = look.now.mauve_border,
         .style = .{ .width = .{ .points = look.scaled(236) }, .shrink = 0 },
-        .keys = &.{ .takes_focus = true, .on_key = context.on(.key_in_tree) },
+        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_tree) },
     });
     try add_workspace(page, context, builder);
     try builder.open(.{
