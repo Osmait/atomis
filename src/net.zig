@@ -558,8 +558,8 @@ test "a request, and the ways that a server has to end its answer" {
 test "an answer that was cut is refused" {
     const gpa = testing.allocator;
     for ([_][]const u8{
-        "",                                                                 "HTTP/1.1 200 OK\r\n",
-        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello",                "SSH-2.0-what\r\n\r\n",
+        "",                                                              "HTTP/1.1 200 OK\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello",             "SSH-2.0-what\r\n\r\n",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
     }) |text| try testing.expectError(error.WrongAnswer, answer_of(gpa, text));
 }

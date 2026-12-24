@@ -24,12 +24,12 @@ pub fn number_of(text: []const u8) ?Number {
 }
 
 const c_widths = std.StaticStringMap(u16).initComptime(.{
-    .{ "char", 8 },            .{ "signed char", 8 },         .{ "unsigned char", 8 }, .{ "short", 16 },
-    .{ "short int", 16 },      .{ "unsigned short", 16 },     .{ "int", 32 },          .{ "unsigned int", 32 },
-    .{ "unsigned", 32 },       .{ "long", 64 },               .{ "long int", 64 },     .{ "unsigned long", 64 },
-    .{ "long long", 64 },      .{ "unsigned long long", 64 }, .{ "size_t", 64 },       .{ "ssize_t", 64 },
-    .{ "ptrdiff_t", 64 },      .{ "bool", 8 },                .{ "_Bool", 8 },         .{ "isize", 64 },
-    .{ "usize", 64 },          .{ "comptime_int", 64 },       .{ "byte", 8 },          .{ "rune", 32 },
+    .{ "char", 8 },       .{ "signed char", 8 },         .{ "unsigned char", 8 }, .{ "short", 16 },
+    .{ "short int", 16 }, .{ "unsigned short", 16 },     .{ "int", 32 },          .{ "unsigned int", 32 },
+    .{ "unsigned", 32 },  .{ "long", 64 },               .{ "long int", 64 },     .{ "unsigned long", 64 },
+    .{ "long long", 64 }, .{ "unsigned long long", 64 }, .{ "size_t", 64 },       .{ "ssize_t", 64 },
+    .{ "ptrdiff_t", 64 }, .{ "bool", 8 },                .{ "_Bool", 8 },         .{ "isize", 64 },
+    .{ "usize", 64 },     .{ "comptime_int", 64 },       .{ "byte", 8 },          .{ "rune", 32 },
 });
 
 /// The bits of a type of whole numbers, or null for any other type. `int` is of 64 bits in Go and of
@@ -232,9 +232,9 @@ test "what is a number" {
 test "the width of a type depends on the language" {
     const Case = struct { []const u8, ?Language, ?u16 };
     for ([_]Case{
-        .{ "u8", .zig, 8 },       .{ "i7", .zig, 7 },       .{ "u129", .zig, null },          .{ "usize", .rust, 64 },
-        .{ "int", .go, 64 },      .{ "int", .c, 32 },       .{ "uint16_t", .c, 16 },          .{ "uint8", .go, 8 },
-        .{ "int", .py, null },    .{ "rune", .go, 32 },     .{ "unsigned long long", .c, 64 }, .{ "f32", .zig, null },
+        .{ "u8", .zig, 8 },       .{ "i7", .zig, 7 },         .{ "u129", .zig, null },           .{ "usize", .rust, 64 },
+        .{ "int", .go, 64 },      .{ "int", .c, 32 },         .{ "uint16_t", .c, 16 },           .{ "uint8", .go, 8 },
+        .{ "int", .py, null },    .{ "rune", .go, 32 },       .{ "unsigned long long", .c, 64 }, .{ "f32", .zig, null },
         .{ "integer", .c, null }, .{ "*const u8", .c, null }, .{ "int32", .go, 32 },
     }) |case| try testing.expectEqual(case[2], bits_of(case[0], case[1]));
     try testing.expect(is_unbounded("int", .py) and !is_unbounded("int", .c));

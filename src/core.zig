@@ -6,4 +6,7 @@ test {
     _ = @import("language.zig");
     _ = @import("values.zig");
     _ = @import("paths.zig");
+    _ = @import("wire.zig");
+    _ = @import("output.zig");
+    _ = @import("run.zig");
 }
