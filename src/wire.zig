@@ -94,6 +94,8 @@ pub const Problem = struct {
     endLine: ?u32 = null,
     endColumn: ?u32 = null,
     source: ?[]const u8 = null,
+    /// A number or a text.
+    code: ?json.Value = null,
 };
 pub const Problems = struct { owner: []const u8, diagnostics: []Problem };
 
