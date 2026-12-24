@@ -14,6 +14,7 @@ const Popup = @import("popup.zig").Popup;
 const hints_zig = @import("hints.zig");
 const peek_zig = @import("peek.zig");
 const settings = @import("settings.zig");
+const ui_zig = @import("ui.zig");
 const vim_zig = @import("vim.zig");
 const Vim = vim_zig.Vim;
 const overlay_zig = @import("overlay.zig");
@@ -35,6 +36,7 @@ const parts_max = 256;
 const names_max = 64;
 const name_key: u64 = 1 << 60;
 const note_key: u64 = 1 << 61;
+const menu_key: u64 = 1 << 62;
 /// Between the presses of a double click.
 const click_ns = 500 * std.time.ns_per_ms;
 /// After a letter, before asking for proposals, and for the arguments: as Monaco.
@@ -96,6 +98,8 @@ pub const Code = struct {
         left: f32 = 0,
         /// The note under the mouse: its line, and which one it is of that line.
         hover_note: ?[2]u32 = null,
+        /// The last one that the mouse was over: gpuzi says that it left before it says of a press.
+        last_note: [2]u32 = .{ 0, 0 },
         /// The line that wrote what is under the mouse in the output, and the one of its loop, from 1.
         marked: [2]u32 = .{ 0, 0 },
         /// A click before the number of a line, which goes from 1.
@@ -105,6 +109,12 @@ pub const Code = struct {
         /// `peek_zig.press_close` and the others.
         on_peek: ?gpuzi.HandlerOf(u32) = null,
         waits_hints: bool = false,
+        /// The menu of the right button, where it is, and the note that it is about: its line and
+        /// which one. Without a note it is about the text.
+        has_menu: bool = false,
+        menu_x: f32 = 0,
+        menu_y: f32 = 0,
+        menu_note: ?[2]u32 = null,
         /// The line of the value that is looked at inside, from 1. Zero is none in this file.
         peek_line: u32 = 0,
         /// The leader, or a key after it. Zero is a leader that is not a letter.
@@ -239,7 +249,7 @@ pub const Code = struct {
             if (help.is_open()) c.blk_completion_cancel(help.completion);
             if (help.arguments.state().count > 0) c.blk_signatures_cancel(help.arguments.signatures);
             const is_normal = if (vim.state(code.data.model)) |now| now.mode == c.BLK_VIM_NORMAL and now.keys.text_bytes == 0 else true;
-            if (is_normal and (help.is_telling or code.data.model.find.is_open or code.state.peek_line > 0)) return false;
+            if (is_normal and (code.state.has_menu or help.is_telling or code.data.model.find.is_open or code.state.peek_line > 0)) return false;
         }
         if (code.press_vim(context, vim, key) == .used) return true;
         // Out of Insert mode nothing else writes.
@@ -458,7 +468,9 @@ pub const Code = struct {
     /// What is open goes first, as in Monaco: the box of find, the other cursors, the selection.
     fn escape(code: *Code, context: *Context) void {
         const model = code.data.model;
-        if (model.help.is_open()) {
+        if (code.state.has_menu) {
+            code.close_menu(context);
+        } else if (model.help.is_open()) {
             c.blk_completion_cancel(model.help.completion);
             code.redraw(context);
         } else if (model.help.is_telling) {
@@ -631,10 +643,82 @@ pub const Code = struct {
     pub fn over_note(code: *Code, context: *Context, hovered: gpuzi.Hovered) void {
         code.over_word(context, hovered);
         code.state.hover_note = if (hovered.is_over) .{ hovered.tag >> 4, hovered.tag & 15 } else null;
+        if (code.state.hover_note) |found| code.state.last_note = found;
     }
 
     pub fn press_note(code: *Code, context: *Context, pressed: Pressed) void {
         if (code.state.on_note) |handler| context.tell(handler.with(pressed));
+    }
+
+    /// The right button: a menu to copy what is under it, as a value or an error, or the text.
+    pub fn press_other(code: *Code, context: *Context, pressed: gpuzi.Pressed) void {
+        if (pressed.button != .right) return;
+        const model = code.data.model;
+        code.state.has_menu = true;
+        code.state.menu_x = pressed.x_points();
+        code.state.menu_y = pressed.y_points();
+        code.state.menu_note = null;
+        model.help.stop_telling();
+        const scroll = context.scroll_of(code.list_key()) orelse return;
+        const hit = model.hit(code.state.menu_x - model.gutter() + code.state.left, scroll[1] + code.state.menu_y);
+        const now = model.selected()[0];
+        const is_in = hit.place >= @min(now.anchor, now.cursor) and hit.place < @max(now.anchor, now.cursor);
+        if (!is_in) return code.do(context, c.BLK_DO_MOVE_TO, .{ .place = hit.place, .aside = hit.aside });
+        code.redraw(context);
+    }
+
+    pub fn press_other_on_note(code: *Code, context: *Context, pressed: gpuzi.Pressed) void {
+        if (pressed.button != .right) return;
+        const model = code.data.model;
+        const line = code.state.last_note[0];
+        const scroll = context.scroll_of(code.list_key()) orelse return;
+        if (line == 0 or line > model.lines_count()) return;
+        const box = model.box_of(model.end_of_line(line - 1));
+        code.state.has_menu = true;
+        code.state.menu_note = code.state.last_note;
+        code.state.menu_x = model.gutter() - code.state.left + @as(f32, @floatFromInt(box.left)) + 2 * model.letter + pressed.x_points();
+        code.state.menu_y = top_space + @as(f32, @floatCast(@as(f64, @floatFromInt(box.top)) - scroll[1])) + pressed.y_points();
+        model.help.stop_telling();
+        code.redraw(context);
+    }
+
+    pub fn close_menu(code: *Code, context: *Context) void {
+        code.state.has_menu = false;
+        code.redraw(context);
+    }
+
+    pub fn copy_from_menu(code: *Code, context: *Context) void {
+        code.close_menu(context);
+        if (code.note_of_menu()) |note| return context.copy(note.text);
+        // Without a selection it is the line.
+        if (code.data.model.copy()) |text| context.copy(text);
+    }
+
+    pub fn paste_from_menu(code: *Code, context: *Context) void {
+        code.close_menu(context);
+        context.ask_paste(context.on(.pasted));
+    }
+
+    fn note_of_menu(code: *const Code) ?*const overlay_zig.Note {
+        const found = code.state.menu_note orelse return null;
+        const line = code.data.overlay.at(found[0]) orelse return null;
+        return if (found[1] < line.notes.items.len) &line.notes.items[found[1]] else null;
+    }
+
+    fn add_menu(code: *const Code, context: *const Context, builder: *gpuzi.Builder, size: [2]f32) !void {
+        const label = if (code.note_of_menu()) |note| switch (note.tone) {
+            .value => "Copy value",
+            .log, .wrong_log => "Copy log",
+            .good_test, .bad_test => "Copy test result",
+            .wrong, .warning, .information => "Copy diagnostic",
+        } else "Copy";
+        try ui_zig.open_menu(builder, .{
+            .left = .{ .points = @min(code.state.menu_x, @max(size[0] - look.scaled(220), 0)) },
+            .top = .{ .points = @min(code.state.menu_y, @max(size[1] - 70, 0)) },
+        }, context.on(.close_menu));
+        try ui_zig.menu_item(builder, menu_key, .{ .label = label, .on_click = context.on(.copy_from_menu) });
+        if (code.state.menu_note == null) try ui_zig.menu_item(builder, menu_key + 1, .{ .label = "Paste", .on_click = context.on(.paste_from_menu) });
+        builder.close();
     }
 
     pub fn press_peek(code: *Code, context: *Context, what: u32) void {
@@ -723,6 +807,7 @@ pub const Code = struct {
                 .on_text = context.on(.write),
                 .on_key = context.on(.hear_key),
                 .on_drag = context.on(.point),
+                .on_other_press = context.on(.press_other),
                 .on_wheel = context.on(.wheel),
                 .wheel_modifiers = null,
                 .answers = answers,
@@ -775,6 +860,7 @@ pub const Code = struct {
         if (is_ready) try code.add_sticky(context, builder);
         if (is_ready) try code.add_peek(context, builder, size);
         if (is_ready) try code.add_popup(context, builder, size);
+        if (code.state.has_menu) try code.add_menu(context, builder, size);
         if (is_ready) try code.add_arguments(context, builder);
         builder.close();
     }
@@ -1111,7 +1197,7 @@ const Row = struct {
             const tag = line.line << 4 | @as(u32, @intCast(index));
             try builder.open(.{
                 .key = note_key | tag,
-                .keys = &.{ .on_hover = context.on_hover(.over_note, tag) },
+                .keys = &.{ .on_hover = context.on_hover(.over_note, tag), .on_other_press = context.on(.press_other_on_note) },
                 .pointer = if (note.probe.len > 0) .pointer else .text,
                 .on_click = if (note.probe.len > 0) context.on_with(.press_note, Code.Pressed{ .line = line.line, .note = @intCast(index) }) else null,
                 .style = .{ .shrink = 0 },

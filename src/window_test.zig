@@ -443,3 +443,36 @@ test "a value opens to its bits, and they can be flipped without the program" {
     try stage.write("a");
     try testing.expect(!stage.sees("inside x"));
 }
+
+test "the right button copies a value, an error or the text" {
+    var stage: Stage = undefined;
+    try stage.offline("c", &.{.{ "main.c", "int x = 5;\nint y;\n" }});
+    defer stage.deinit();
+    for ([_][]const u8{
+        \\{"type":"run.state","runId":"r1","state":"instrumenting"}
+        ,
+        \\{"type":"probe.catalog","probes":[{"probeId":"p1","insertionByte":1}]}
+        ,
+        \\{"type":"probe_value","runId":"r1","probeId":"p1","path":"main.c","name":"x","line":1,"typeName":"int","preview":"5","sequence":1,"count":1}
+        ,
+    }) |event| try stage.tells(event);
+    try stage.hears();
+    try stage.clicks_with(.right, "5 : int");
+    try testing.expect(!stage.sees("Paste"));
+    try stage.clicks("Copy value");
+    try testing.expect(!stage.sees("Copy value"));
+    try stage.press("ctrl+end");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "int x = 5;\nint y;\n5 : int");
+    // Over the text it is its line, and it can be pasted from there too.
+    const value = stage.find("5 : int").?;
+    try stage.clicks_at(.right, value.x - 40, value.y + 30);
+    try stage.clicks("Copy");
+    try stage.press("ctrl+home");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "int y;\nint x = 5;\nint y;\n5 : int");
+    try stage.clicks_at(.right, value.x - 40, value.y + 30);
+    try stage.expect_seen("Paste");
+    try stage.press("escape");
+    try testing.expect(!stage.sees("Paste"));
+}
