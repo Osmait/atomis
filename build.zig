@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = imports,
     });
-    const app = b.addExecutable(.{ .name = "blinky_window", .root_module = root });
+    const app = b.addExecutable(.{ .name = "atomis", .root_module = root });
     b.installArtifact(app);
 
     // The work of Blinky in each frame, without gpuzi.
@@ -45,7 +45,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = imports,
     });
-    const bench = b.addExecutable(.{ .name = "blinky_window_bench", .root_module = bench_root });
+    const bench = b.addExecutable(.{ .name = "atomis_bench", .root_module = bench_root });
     const bench_step = b.step("bench", "Build the program that measures each frame");
     bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
 
@@ -63,6 +63,15 @@ pub fn build(b: *std.Build) void {
     paths.addOption(u32, "steps", b.option(u32, "steps", "What the test without a head does") orelse 400);
     paths.addOption(u64, "seed", b.option(u64, "seed", "Another number does other things") orelse 1);
     root.addOptions("test_paths", paths);
+
+    const core = b.addTest(.{ .name = "core", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    }) });
+    const core_step = b.step("core", "Test what needs no window");
+    core_step.dependOn(&b.addRunArtifact(core).step);
 
     const tests = b.addTest(.{ .root_module = root });
     b.step("test", "Use it without a screen").dependOn(&b.addRunArtifact(tests).step);

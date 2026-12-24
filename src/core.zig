@@ -1,0 +1,9 @@
+//! All that needs no window: the talk with the server, and what the app knows. `zig build core` tests it.
+test {
+    _ = @import("frames.zig");
+    _ = @import("net.zig");
+    _ = @import("sidecar.zig");
+    _ = @import("language.zig");
+    _ = @import("values.zig");
+    _ = @import("paths.zig");
+}
