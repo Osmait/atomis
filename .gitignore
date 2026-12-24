@@ -1,0 +1,4 @@
+.agent/
+.zig-cache/
+zig-out/
+deps/
