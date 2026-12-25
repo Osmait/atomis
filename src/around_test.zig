@@ -372,6 +372,8 @@ test "a language server edits all the files or none" {
     try testing.expect(server.open_client());
     defer c.blk_lsp_destroy(server.link.lsp);
     defer server.framing.out.deinit(std.heap.c_allocator);
+    // The other file is closed, and the edit opens it.
+    try testing.expectEqual(1, stage.files.list.items.len);
     const first =
         \\{"jsonrpc":"2.0","id":1,"method":"workspace/applyEdit","params":{"edit":{"changes":{
         \\"file:///session/src/main.py":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"two"}],

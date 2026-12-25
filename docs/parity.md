@@ -11,9 +11,9 @@ A name such as `editor_test` is a file of `src/`. "Pictures" are the ones of the
 
 | State | How many |
 | --- | --- |
-| done | 283 |
+| done | 284 |
 | different | 20 |
-| not yet | 3 |
+| not yet | 2 |
 | missing | 0 |
 
 ## What the editor needs
@@ -279,7 +279,7 @@ The source of its self-test has 207 of them. The {} are filled in when it runs.
 | C142 | Ctrl+. lists code actions | different | With Alt+Enter: `Ctrl+.` is the zen mode in Atomis |
 | C143 | a code action applies ({}) | done | `window_server_test`: an error has a way out |
 | C144 | showMessageRequest: the dialog answers the chosen action | different | The words are said in the state line, and the server hears that nobody chose, as in Atomis |
-| C145 | applyEdit edits an open buffer and a closed file | not yet | `work.zig` does it, and no server that is here asked for it in a test |
+| C145 | applyEdit edits an open buffer and a closed file | done | `around_test`: a language server edits all the files or none. The words of the server are written in the test, as none that is here asks for it |
 | C146 | turning vim on stores atomis.vim-mode.v1 = true on the server | done | `server_test`: the choices are there the next time, and this is one of them |
 | C147 | main.zig opens under vim | done | `editor_test`: Vim, moving |
 | C148 | NORMAL: the mode chip and a block cursor | done | `editor_test`: Vim, moving |
