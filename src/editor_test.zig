@@ -588,6 +588,25 @@ test "Vim: groups in a replacement, marks, the word under the cursor, all the fo
     try testing.expect(try has(&stage, "}\na const = 1;"));
 }
 
+test "the edits of a server: one step of undo, and the cursor comes back" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "a = 1\nprint(a)\n" }});
+    defer stage.deinit();
+    try click(&stage, 1, 7);
+    try expect_selected(&stage, 13, 13);
+    const long = "total";
+    const edits = [_]c.blk_edit{
+        .{ .start = 0, .end = 1, .text = long, .text_bytes = long.len },
+        .{ .start = 12, .end = 13, .text = long, .text_bytes = long.len },
+    };
+    try testing.expect(stage.model().edit(&edits));
+    try expect_text(stage.model(), "total = 1\nprint(total)\n");
+    try stage.press("home");
+    try stage.press("ctrl+z");
+    try expect_text(stage.model(), "a = 1\nprint(a)\n");
+    try expect_selected(&stage, 13, 13);
+}
+
 /// The memory of this process that no other one has, in bytes.
 fn memory_own() !u64 {
     var room: [4096]u8 = undefined;

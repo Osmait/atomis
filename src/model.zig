@@ -403,9 +403,22 @@ pub const Model = struct {
         }});
     }
 
-    /// Some edits of somebody else, in order, as one step of undo. The cursors stay with their text.
-    /// False if they were refused.
+    /// Some edits of somebody else, in order, as one step of undo. The cursors stay with their text,
+    /// and undo gives them back. False if they were refused.
     pub fn edit(model: *Model, edits: []const c.blk_edit) bool {
+        // The editor refuses them while nobody may write, and the document does not.
+        if (model.is_read_only) return model.edit_document(edits);
+        for (0..2) |_| {
+            var answer = sized(c.blk_editor_answer);
+            const result = c.blk_editor_edit(model.editor, edits.ptr, @intCast(edits.len), &answer);
+            if (result == c.BLK_NOTHING_TO_DO) return true;
+            if (result == c.BLK_OK or answer.missing_bytes == 0) return result == c.BLK_OK;
+            if (!model.reserve(answer.missing_bytes)) return false;
+        }
+        return false;
+    }
+
+    fn edit_document(model: *Model, edits: []const c.blk_edit) bool {
         var command = sized(c.blk_command);
         command.flags = c.BLK_COMMAND_FORGETS;
         command.edits = edits.ptr;
@@ -455,52 +468,13 @@ pub const Model = struct {
 
     /// Room for more text and more undo. False if there is no memory.
     pub fn reserve(model: *Model, bytes: u64) bool {
-        if (c.blk_document_reserve(model.document, bytes) != c.BLK_OK) return false;
-        model.document_grown();
-        return true;
+        return c.blk_document_reserve(model.document, bytes) == c.BLK_OK;
     }
 
-    /// Before a key has to forget the oldest undo. True if there is more room, and then
-    /// `document_grown` comes next.
-    fn reserve_ahead(model: *Model) bool {
-        if (model.room >= undo_bytes_max) return false;
-        if (c.blk_document_reserve(model.document, model.room) != c.BLK_OK) return false;
-        model.room *= 2;
-        return true;
-    }
-
-    /// For who writes without `run`, as Vim, and heard that the document is almost full.
+    /// For who heard that the document is almost full, before a key has to forget the oldest undo.
     pub fn grow_ahead(model: *Model) void {
-        if (model.reserve_ahead()) model.document_grown();
-    }
-
-    /// After `blk_document_reserve`: the colours and the folds have room for the lines of the
-    /// document as it was, so they are made again. Without memory for them, the text goes on
-    /// without colours or without folds.
-    fn document_grown(model: *Model) void {
-        model.grow_colours();
-        model.grow_folds();
-    }
-
-    /// What was folded stays so.
-    fn grow_folds(model: *Model) void {
-        const folds = model.folds orelse return;
-        var info = sized(c.blk_folds_info);
-        _ = c.blk_folds_info_get(folds, &info);
-        const gpa = std.heap.c_allocator;
-        const saved = gpa.alloc(c.blk_fold_saved, c.blk_folds_save(folds, null, 0)) catch return;
-        defer gpa.free(saved);
-        const count: u32 = @intCast(saved.len);
-        _ = c.blk_folds_save(folds, saved.ptr, count);
-        model.close_folds();
-        model.open_folds() catch return model.close_folds();
-        _ = c.blk_folds_restore(model.folds, saved.ptr, count, info.has_folded_imports);
-    }
-
-    fn grow_colours(model: *Model) void {
-        if (model.colours == null) return;
-        model.close_colours();
-        model.open_colours(model.language) catch {};
+        if (model.room >= undo_bytes_max) return;
+        if (model.reserve(model.room)) model.room *= 2;
     }
 
     pub fn set_read_only(model: *Model, is_so: bool) void {
@@ -560,37 +534,27 @@ pub const Model = struct {
         // For this letter, or for the whole command.
         var has_waited = false;
         var has_grown = false;
-        var has_new_room = false;
-        defer if (has_new_room) model.document_grown();
         while (true) {
             var answer = sized(c.blk_editor_answer);
             const result = c.blk_editor_do(model.editor, &command, &answer);
             if (answer.text_done > 0) {
-                command.text += answer.text_done;
-                command.text_bytes -= answer.text_done;
                 has_waited = false;
                 has_grown = false;
             }
-            if (result == c.BLK_NEEDS_WIDTHS) {
+            const next = c.blk_editor_command_next(&command, result, &answer);
+            if (next == c.BLK_NEXT_WIDTHS) {
                 model.give_widths();
-            } else if (result == c.BLK_NEEDS_TOKENS and command.flags & c.BLK_HOW_WITHOUT_TOKENS == 0) {
-                // A sequence that stays open, as a paste with its indentation, goes on from there.
-                if (answer.is_open == 1) {
-                    command = sized(c.blk_editor_command);
-                    command.kind = c.BLK_DO_SEQUENCE_CONTINUE;
-                }
+            } else if (next == c.BLK_NEXT_COLOURS) {
                 const is_ready = !has_waited and
                     c.blk_document_colours_run(model.colours, colour_lines_waited) != 0;
                 if (!is_ready) command.flags |= c.BLK_HOW_WITHOUT_TOKENS;
                 has_waited = true;
-            } else if (result != c.BLK_OK and answer.missing_bytes > 0 and !has_grown) {
+            } else if (next == c.BLK_NEXT_ROOM and !has_grown) {
                 // It is full, or a snapshot holds what could be used again.
-                const more = @max(answer.missing_bytes, model.room);
-                if (c.blk_document_reserve(model.document, more) != c.BLK_OK) return false;
+                if (!model.reserve(@max(answer.missing_bytes, model.room))) return false;
                 has_grown = true;
-                has_new_room = true;
             } else {
-                if (answer.is_almost_full == 1 and model.reserve_ahead()) has_new_room = true;
+                if (answer.is_almost_full == 1) model.grow_ahead();
                 return result == c.BLK_OK;
             }
         }
@@ -702,9 +666,7 @@ pub const Model = struct {
     pub fn fold_at(model: *const Model, line: u32) ?c.blk_fold {
         const folds = model.folds orelse return null;
         var found: c.blk_fold = undefined;
-        if (c.blk_folds_get(folds, c.blk_folds_from(folds, line), &found) != c.BLK_OK) return null;
-        // Without its lines, the next step of the folds takes it away.
-        return if (found.start_line == line and found.end_line > line) found else null;
+        return if (c.blk_folds_at_line(folds, line, &found) == c.BLK_OK) found else null;
     }
 
     // The view ------------------------------------------------------------------------------------
