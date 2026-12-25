@@ -35,6 +35,9 @@ pub const Sidecar = struct {
         try own.put("ATOMIS_EXIT_ON_STDIN_EOF", "1");
         try own.put("NO_COLOR", "1");
         if (options.root) |root| try own.put("ATOMIS_ROOT", root);
+        const path = try places_of_programs(gpa, names);
+        defer gpa.free(path);
+        try own.put("PATH", path);
         // A secret of another server would close this one to its own window.
         _ = own.swapRemove("ATOMIS_TOKEN");
         const sidecar = try gpa.create(Sidecar);
@@ -111,6 +114,20 @@ pub const Sidecar = struct {
         sidecar.inbox.push(.{ .kind = .ended, .id = sidecar.id, .bytes = tail.all() });
     }
 };
+
+/// Where Go, Rust, Python and Neovim put compilers and language servers. An app that the desktop starts
+/// may not have them in its `PATH`, and neither may a shell. What is there already goes before.
+fn places_of_programs(gpa: Allocator, names: *const std.process.Environ.Map) ![]u8 {
+    var all: std.ArrayList(u8) = .empty;
+    errdefer all.deinit(gpa);
+    try all.appendSlice(gpa, names.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin");
+    const home = names.get("HOME") orelse return all.toOwnedSlice(gpa);
+    if (home.len == 0 or home[0] != '/') return all.toOwnedSlice(gpa);
+    for ([_][]const u8{ "go/bin", ".cargo/bin", ".local/bin", ".local/share/nvim/mason/bin" }) |place| {
+        try all.print(gpa, ":{s}/{s}", .{ home, place });
+    }
+    return all.toOwnedSlice(gpa);
+}
 
 fn port_of(line: []const u8) ?u16 {
     const name = "ATOMIS_LISTENING=";
@@ -231,4 +248,20 @@ test "one that ends before its port says why" {
     defer testing.allocator.free(ended.bytes);
     try testing.expectEqualStrings("broken", ended.bytes);
     sidecar.stop();
+}
+
+test "the programs of the person are found, after the ones of the path" {
+    const gpa = std.testing.allocator;
+    var names: std.process.Environ.Map = .init(gpa);
+    defer names.deinit();
+    for ([_][3][]const u8{
+        .{ "/usr/bin", "/home/one", "/usr/bin:/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
+        .{ "/usr/bin", "", "/usr/bin" },
+    }) |case| {
+        try names.put("PATH", case[0]);
+        try names.put("HOME", case[1]);
+        const path = try places_of_programs(gpa, &names);
+        defer gpa.free(path);
+        try std.testing.expectEqualStrings(case[2], path);
+    }
 }

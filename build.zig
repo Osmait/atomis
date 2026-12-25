@@ -78,7 +78,7 @@ pub fn build(b: *std.Build) void {
         _ = add_group(b, server_step, with_server, group);
     };
     const window_step = b.step("window", "Use the window with the real server of Atomis");
-    for ([_][]const u8{ "window_run", "window_reads", "window_serves", "window_workspaces", "window_clangd", "window_rust" }) |group| if (is_asked(only, group)) {
+    for ([_][]const u8{ "window_run", "window_reads", "window_serves", "window_workspaces", "window_clangd", "window_rust", "window_go", "window_ts" }) |group| if (is_asked(only, group)) {
         _ = add_group(b, window_step, tests, group);
     };
     const pictures_step = b.step("pictures", "Draw the window to files of pixels, to look at them");

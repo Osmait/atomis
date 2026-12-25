@@ -1,6 +1,7 @@
 //! What the server says, as its protocol names it. The names of the fields are the ones of the JSON.
 const std = @import("std");
 const json = std.json;
+const Language = @import("language.zig").Language;
 const Allocator = std.mem.Allocator;
 
 pub const Parsed = json.Parsed;
@@ -167,6 +168,12 @@ pub const Session = struct {
         if (session.degraded != .object) return null;
         const found = session.degraded.object.get(name) orelse return null;
         return if (found == .string) found.string else "it is not here";
+    }
+
+    /// Why nobody helps with the files of a language, or null if its server is there.
+    pub fn has_no_server(session: *const Session, language: Language) ?[]const u8 {
+        var room: [16]u8 = undefined;
+        return session.degraded_by(std.fmt.bufPrint(&room, "{t}-lsp", .{language}) catch unreachable);
     }
 
     /// The version of the tool that runs a language, or null if there is none.

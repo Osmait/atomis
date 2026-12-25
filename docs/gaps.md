@@ -32,8 +32,9 @@ It was not changed. What was seen, and what this app does:
   somebody edit.
 - **Inside a session rust-analyzer does not know the macros of the library**, such as `vec!`, so what they give has no
   hints. The same program outside of the session has them. Everything else that was asked works.
-- **Go, TypeScript and Python have no language server here**: `gopls`, `typescript-language-server` and `pyright` are
-  not installed. Their files have no help, and the app says it once.
+- **TypeScript has no language server here**: `typescript-language-server` is not installed. Its files have no help, and
+  the line of the state says why. `gopls` and `pyright` are found where Go and Neovim put them, also if they are not in
+  the `PATH`: the app adds those folders at its end.
 - **An error of a macro of Rust may have its place in the library.** `println!` outside of a function is told at
   `macros.rs:145`, so no line of the file shows it. The state says that there is an error, and the list of problems
   has it.

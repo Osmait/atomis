@@ -640,3 +640,71 @@ test "a language server that cannot start is not started for ever" {
     }
     try testing.expectEqual(news, files.news);
 }
+
+/// Whether the server of a language is on this computer. If not, its part of a test is left out, and
+/// the window says why.
+fn can_help(stage: *Stage, language: @import("language.zig").Language) !bool {
+    const why = stage.own.client.session.?.made.value.has_no_server(language) orelse return true;
+    try stage.wait_for(why);
+    return false;
+}
+
+test "go: a run, its values, its tests, an error, and gopls" {
+    try places.takes("window_go");
+    var stage: Stage = undefined;
+    try stage.init("window-go");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .go, .files = &.{
+        .{ .path = "main.go", .source = "package main\n\nimport \"fmt\"\n\nfunc twice(one int) int {\n\treturn one * 2\n}\n\nfunc main() {\n\ttotal := twice(21)\n\tfmt.Println(\"sum\", total)\n}\n" },
+        .{ .path = "main_test.go", .source = "package main\n\nimport \"testing\"\n\nfunc TestTwice(t *testing.T) {\n\tif twice(2) != 4 {\n\t\tt.Fatal(\"wrong\")\n\t}\n}\n" },
+    } });
+    try stage.wait_for("sum 42");
+    try stage.wait(is_finished);
+    try own.expect_seen("42 : int");
+    // What is typed has the tabs of its language, also in the line after a brace.
+    try own.write("9Goif total > 1 {");
+    try own.press("enter");
+    try own.write("total++");
+    try own.press("escape");
+    try testing.expect(try has_text(&stage, "\n\tif total > 1 {\n\t\ttotal++\n") or try has_text(&stage, "\nif total > 1 {\n\ttotal++\n"));
+    try own.write("uGofunc wrong() int { return nothere }");
+    try own.press("escape");
+    try stage.wait_for("error");
+    if (!try can_help(&stage, .go)) return;
+    try wait_server(&stage, has_server);
+    try wait_server(&stage, has_problems);
+    try own.write("u");
+    try wait_server(&stage, has_no_problems);
+    try own.write("10G0w");
+    try own.write("K");
+    try wait_server(&stage, is_told);
+}
+
+test "typescript: a run, its values, its tests, an error, and its server" {
+    try places.takes("window_ts");
+    var stage: Stage = undefined;
+    try stage.init("window-ts");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .ts, .files = &.{
+        .{ .path = "main.ts", .source = "export function twice(one: number): number {\n  return one * 2;\n}\nconst total: number = twice(21);\nconsole.log('sum', total);\n" },
+        .{ .path = "main.test.ts", .source = "import test from 'node:test';\nimport assert from 'node:assert';\nimport { twice } from './main.ts';\ntest('twice', () => assert.equal(twice(2), 4));\n" },
+    } });
+    try stage.wait_for("sum 42");
+    try stage.wait(is_finished);
+    try own.expect_seen("42 : number");
+    try own.write("Goif (total > 1) {");
+    try own.press("enter");
+    try own.write("throw new Error('of the test');");
+    try own.press("enter");
+    try own.write("}");
+    try own.press("escape");
+    try testing.expect(try has_text(&stage, "if (total > 1) {\n  throw new Error('of the test');\n}"));
+    try stage.wait_for("error");
+    if (!try can_help(&stage, .ts)) return;
+    try wait_server(&stage, has_server);
+    try own.write("4G0w");
+    try own.write("K");
+    try wait_server(&stage, is_told);
+}

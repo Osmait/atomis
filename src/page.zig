@@ -2282,7 +2282,9 @@ pub const Page = struct {
             return .{ problem.message[0 .. end orelse problem.message.len], problem.severity == 4 };
         }
         if (page.cannot_run()) |why| return .{ why, true };
-        if (client.session) |*session| if (session.made.value.degraded_by("workspace")) |why| return .{ why, true };
-        return .{ "", false };
+        const session = &(client.session orelse return .{ "", false });
+        if (session.made.value.degraded_by("workspace")) |why| return .{ why, true };
+        const language = files.current().language orelse return .{ "", false };
+        return .{ session.made.value.has_no_server(language) orelse "", false };
     }
 };

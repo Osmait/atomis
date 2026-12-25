@@ -420,9 +420,7 @@ pub const Files = struct {
         const own = one.language orelse return;
         if (files.gone.contains(own)) return;
         const session = &files.client.session.?;
-        var room: [16]u8 = undefined;
-        const name = std.fmt.bufPrint(&room, "{t}-lsp", .{own}) catch unreachable;
-        if (session.made.value.degraded_by(name) != null) return;
+        if (session.made.value.has_no_server(own) != null) return;
         const server = files.servers.get(own) orelse blk: {
             const made = Server.start(files.client, own) orelse return;
             files.servers.set(own, made);
