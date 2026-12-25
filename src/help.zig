@@ -94,8 +94,6 @@ pub const Help = struct {
         options.allocator = model_zig.allocator;
         options.editor = model.editor;
         options.picks = help.picks;
-        options.settings.size = @sizeOf(c.blk_completion_settings);
-        try check(c.blk_completion_settings_usual(&options.settings));
         try check(c.blk_completion_create(&options, &help.completion));
         try help.arguments.create(model);
         var formatting = sized(c.blk_formatting_options);
