@@ -520,6 +520,13 @@ pub const Work = struct {
             var edits_count: u32 = 0;
             try check(c.blk_lsp_edits_get(&from, edits.ptr, edits_max, &edits_count));
         }
+        var edited: std.ArrayList(*Model) = .empty;
+        defer edited.deinit(gpa);
+        // All of it or nothing.
+        errdefer for (edited.items) |model| {
+            _ = model.run(c.BLK_DO_UNDO, .{});
+            model.help.follow(model);
+        };
         var done: Done = .{};
         for (list[0..count]) |one| {
             try files.open(files.path_of(text_of(one.address)).?);
@@ -529,7 +536,9 @@ pub const Work = struct {
             var edits_count: u32 = 0;
             try check(c.blk_lsp_edits_get(&from, edits.ptr, edits_max, &edits_count));
             if (edits_count == 0) continue;
+            try edited.ensureUnusedCapacity(gpa, 1);
             if (!model.edit(edits[0..edits_count])) return error.Refused;
+            edited.appendAssumeCapacity(model);
             model.find.follow(true);
             model.help.follow(model);
             done.files += 1;
@@ -539,11 +548,14 @@ pub const Work = struct {
     }
 };
 
-/// Reads lines of files, of which most are near the last one.
+/// Reads lines of files. The ones of a file come in order, and each goes on from the one before.
 const Reader = struct {
     files: *const Files,
     path: []const u8 = "",
     text: []u8 = &.{},
+    /// The last line, and the byte where it starts.
+    line: u32 = 0,
+    start: usize = 0,
 
     fn deinit(reader: *Reader) void {
         gpa.free(reader.text);
@@ -553,12 +565,22 @@ const Reader = struct {
     fn line_of(reader: *Reader, path: []const u8, line: u32) []const u8 {
         if (!std.mem.eql(u8, reader.path, path)) {
             gpa.free(reader.text);
+            reader.text = &.{};
+            reader.line = 0;
+            reader.start = 0;
             reader.text = reader.text_of_file(path) catch &.{};
-            reader.path = path;
         }
-        var lines = std.mem.splitScalar(u8, reader.text, '\n');
-        for (0..line) |_| _ = lines.next() orelse return "";
-        const found = std.mem.trim(u8, lines.next() orelse return "", " \t\r");
+        reader.path = path;
+        if (line < reader.line) {
+            reader.line = 0;
+            reader.start = 0;
+        }
+        while (reader.line < line) : (reader.line += 1) {
+            const end = std.mem.findScalarPos(u8, reader.text, reader.start, '\n') orelse return "";
+            reader.start = end + 1;
+        }
+        const end = std.mem.findScalarPos(u8, reader.text, reader.start, '\n') orelse reader.text.len;
+        const found = std.mem.trim(u8, reader.text[reader.start..end], " \t\r");
         return if (found.len > 200 or !std.unicode.utf8ValidateSlice(found)) "" else found;
     }
 

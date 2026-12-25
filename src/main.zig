@@ -28,6 +28,18 @@ pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
         .sources = .{ .channels = &.{16} },
         .fonts = .{ .families = fonts.families },
         .images = icons.limits,
+        // A screen of 3840x2160 full of Chinese, where each letter is a text of its own, or of numbers,
+        // where each one has its colour. A frame that does not fit is not drawn at all.
+        .limits = .{
+            .nodes = 32_768,
+            .descriptions = 32_768,
+            .texts = 32_768,
+            .text_parts = 32_768,
+            .primitives = 65_536,
+            .blocks = 12_288,
+            .glyphs = 1_048_576,
+            .hit_areas = 32_768,
+        },
         .shortcuts = @import("action.zig").shortcuts,
     };
 }

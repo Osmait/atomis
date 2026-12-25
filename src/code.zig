@@ -546,7 +546,7 @@ pub const Code = struct {
             .show_words, .definition => {
                 const help = &code.data.model.help;
                 const place = code.data.model.selected()[0].cursor;
-                const is_asked = if (action == .definition) help.ask_definition(place) else help.ask_words(place);
+                const is_asked = if (action == .definition) help.ask_definition(code.data.model, place) else help.ask_words(place);
                 if (!is_asked) help.message = "No language server for this";
                 code.redraw(context);
             },
@@ -628,7 +628,7 @@ pub const Code = struct {
         const modifiers = context.modifiers();
         if (!is_drag and modifiers.ctrl) {
             code.go_to(context, hit.place);
-            _ = code.data.model.help.ask_definition(hit.place);
+            _ = code.data.model.help.ask_definition(code.data.model, hit.place);
             return;
         }
         const kind = kind_of_press(code.state.presses, is_drag, modifiers.alt);
@@ -1526,17 +1526,31 @@ const Row = struct {
             const to = @min(one.range.end, end);
             if (from < to) {
                 const own_ink = row.ink_of(one);
-                room[count] = .{ .start = from - start, .end = to - start, .color = own_ink.color };
+                var part: gpuzi.Text.Part = .{ .start = from - start, .end = to - start, .color = own_ink.color };
                 // What is not in the text has something behind it.
                 if (own_ink.is_hint) try row.add_box(builder, row.x_of(from), row.x_of(to) - row.x_of(from), look.now.surface0_dim);
-                if (own_ink.face != .plain) room[count].family = look.family(own_ink.face);
-                count += 1;
+                if (own_ink.face != .plain) part.family = look.family(own_ink.face);
+                if (count > 0 and is_same_part(room[count - 1], part)) {
+                    room[count - 1].end = part.end;
+                } else if (own_ink.face != .plain or !std.meta.eql(own_ink.color, look.now.p.text)) {
+                    // The colour of the whole text needs no part.
+                    room[count] = part;
+                    count += 1;
+                }
             }
             // The rest of it is in the next run.
             if (one.range.end > end) break;
             piece.* += 1;
         }
         try add_text(builder, x - row.left, row.text()[start..end], room[0..count], text_style(look.now.p.text));
+    }
+
+    /// Whether it goes on from the one before, and looks as it does.
+    fn is_same_part(before: gpuzi.Text.Part, part: gpuzi.Text.Part) bool {
+        var moved = part;
+        moved.start = before.start;
+        moved.end = before.end;
+        return before.end == part.start and std.meta.eql(before, moved);
     }
 
     fn ink_of(row: *const Row, piece: c.blk_row_piece) look.Ink {

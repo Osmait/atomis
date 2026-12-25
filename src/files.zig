@@ -494,12 +494,18 @@ pub const Files = struct {
         files.go_to(place);
     }
 
-    /// A definition in another file. True if it went there.
+    /// A definition, in this file or in another one. True if it went there: an answer that comes when
+    /// the person is in another place moves nobody.
     pub fn follow_elsewhere(files: *Files) !bool {
+        for (files.list.items) |one| if (one != files.current()) {
+            if (one.model.help.elsewhere) |late| one.model.help.free_place(late);
+            one.model.help.elsewhere = null;
+        };
         const asked = &files.current().model.help;
         const place = asked.elsewhere orelse return false;
         asked.elsewhere = null;
         defer asked.free_place(place);
+        if (files.current().model.selected()[0].cursor != asked.asked_cursor) return false;
         // The library of a language is not of the session, and there is nothing to show.
         const path = files.path_of(place.address) orelse return error.OutOfTheSession;
         files.leave_mark();

@@ -400,6 +400,12 @@ test "clangd: F12 and ctrl with a press, the arguments of a call, and a proposal
     try own.press("tab");
     try own.write(";");
     try wait_text(&stage, "add(7, 8);\n    return");
+    // The server goes away in the middle. Its files go on, and close at the end of the test.
+    const server = own.model().help.server.?;
+    server.hear(&own.files, &.{ .id = 0, .kind = .closed, .code = 1006, .bytes = "" });
+    try testing.expect(server.is_lost);
+    try own.write("9");
+    try wait_text(&stage, "add(7, 8);9\n    return");
 }
 
 // The confined rust-analyzer of a session does not know the macros of the library, such as `vec!`.

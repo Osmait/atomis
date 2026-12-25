@@ -51,15 +51,22 @@ pub const Stage = struct {
         stage.client = try .create(gpa, testing.io, &stage.names, .{ .server = .{ .path = options.path }, .state = options.state });
         stage.files = try .init(gpa, stage.client);
         stage.shown = .init(gpa);
-        stage.ui = try .init(gpa, main.options_of(&stage.fonts));
+        refused = 0;
+        var chosen = main.options_of(&stage.fonts);
+        chosen.on_refusal = &count_refusal;
+        stage.ui = try .init(gpa, chosen);
         icons.load(&stage.ui);
         stage.page = try page_zig.show(gpa, &stage.ui, &stage.files, &stage.shown, &stage.fonts);
-        stage.app = try .init(gpa, .{ .size = options.size });
+        stage.app = try .init(gpa, .{ .size = options.size, .primitives_max = chosen.limits.primitives });
     }
 
     /// A session with some files, which no server knows. The first one is the entry.
     pub fn offline(stage: *Stage, language: []const u8, files: []const [2][]const u8) !void {
-        try stage.init(try testing.environ.createMap(gpa), .{});
+        return stage.offline_in(language, files, .{ .width = 1440, .height = 900 });
+    }
+
+    fn offline_in(stage: *Stage, language: []const u8, files: []const [2][]const u8, size: gpuzi.Size) !void {
+        try stage.init(try testing.environ.createMap(gpa), .{ .size = size });
         const Made = struct { sessionId: []const u8, authToken: []const u8, language: []const u8, files: []const wire.File };
         const list = try stage.arena.allocator().alloc(wire.File, files.len);
         for (files, list) |file, *own| own.* = .{ .path = file[0], .source = file[1], .uri = try std.fmt.allocPrint(stage.arena.allocator(), "file:///session/src/{s}", .{file[0]}) };
@@ -248,6 +255,30 @@ pub const Stage = struct {
         return null;
     }
 };
+
+/// Frames that did not fit, and were not drawn.
+var refused: u32 = 0;
+
+fn count_refusal(_: gpuzi.FrameRefusal) void {
+    refused += 1;
+}
+
+test "a large screen full of numbers or of Chinese is drawn" {
+    const samples = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "js", "a.js", "[1, 22, 3, 44, 5, 66, 7, 88, 9, 10, 1, 22, 3, 44, 5, 66, 7, 88, 9, 10, 1, 22, 3, 44, 5, 66, 7, 88, 9]," },
+        .{ "py", "a.py", "中文的一行有很多字中文的一行有很多字中文的一行有很多字中文的一行有很多字中文的一行有很多字" },
+    };
+    for (samples) |sample| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (0..200) |_| try text.print(gpa, "{0s}{0s}{0s}\n", .{sample[2]});
+        var stage: Stage = undefined;
+        try stage.offline_in(sample[0], &.{.{ sample[1], text.items }}, .{ .width = 2560, .height = 1440 });
+        defer stage.deinit();
+        try testing.expect(stage.app.shown().len > 5_000);
+        try testing.expectEqual(0, refused);
+    }
+}
 
 test "a session is seen: its files, its text and its state" {
     var stage: Stage = undefined;
