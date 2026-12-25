@@ -128,6 +128,8 @@ fn add_badge(builder: *gpuzi.Builder, fails: u32) !void {
     var room: [12]u8 = undefined;
     const text = std.fmt.bufPrint(&room, "{d}", .{fails}) catch unreachable;
     try ui.text(builder, text, look.words(11, look.now.p.red));
+    var name: [40]u8 = undefined;
+    try builder.say(.{ .role = .status, .name = std.fmt.bufPrint(&name, "{d} failed {s}", .{ fails, if (fails == 1) "test" else "tests" }) catch unreachable });
 }
 
 fn add_file(page: *const Page, context: *const Context, builder: *gpuzi.Builder, row: paths.Row, at: u32, is_chosen: bool) !void {

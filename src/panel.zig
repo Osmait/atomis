@@ -283,7 +283,7 @@ fn add_output(page: *const Page, context: *const Context, builder: *gpuzi.Builde
 
 fn add_entry(page: *const Page, context: *const Context, builder: *gpuzi.Builder, entry: *const output_zig.Entry, at: u32, is_child: bool) !void {
     const p = &look.now.p;
-    const has_place = entry.place != null;
+    const has_place = entry.place != null or page.mention_in(entry.text) != null;
     if (is_child) try builder.open(.{ .style = .{ .direction = .row, .padding = .{ .left = 8 } } });
     if (is_child) try builder.leaf(.{ .fill = p.surface0, .style = .{ .width = .{ .points = 1 }, .shrink = 0 } });
     var style = ui.row(8, if (is_child) .{ .left = 12, .right = 4 } else ui.edges(0, 4));

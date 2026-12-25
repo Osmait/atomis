@@ -21,6 +21,13 @@ fn boxes_in(stage: *Stage, color: gpuzi.Color) u32 {
     return count;
 }
 
+/// The ones under or through some text, of one colour.
+fn lines_in(stage: *Stage, color: gpuzi.Color) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| count += @intFromBool(shape.kind != .letter and shape.bounds[3] < 4 and shape.bounds[2] > 20 and std.meta.eql(shape.color, color));
+    return count;
+}
+
 fn says(stage: *Stage, events: []const []const u8) !void {
     for (events) |event| try stage.client.hear_event(event);
     stage.client.news += 1;
@@ -84,11 +91,17 @@ test "a run beside its lines: values, logs, tests and errors, in their colours" 
     try stage.expect_seen("0x2A : int ×2");
     try stage.expect_seen("⇢ hello");
     try stage.press("ctrl+1");
+    // The numbers of the two tests have their colours, over the ones of the notes.
+    try testing.expect(letters_in(&stage, p.green) >= 2 and letters_in(&stage, p.red) > "✗0isfalse×badletter".len - 4);
+    // The folder of a test that fails says so.
+    try stage.expect_seen("1 failed test");
+    try testing.expectEqual(0, lines_in(&stage, p.dim));
     // It goes down with its line, and it is old.
     const before = stage.find("⇢ hello").?.y;
     try stage.press("ctrl+home");
     try stage.press("enter");
     try stage.expect_seen("42 : int ×2");
+    try testing.expect(lines_in(&stage, p.dim) >= 1);
     try testing.expectApproxEqAbs(before + @as(f32, @floatFromInt(look.now.row)), stage.find("⇢ hello").?.y, 0.5);
 }
 
@@ -257,4 +270,58 @@ test "another device: how many, its text, and work of here that it does not take
     try stage.clicks("keep mine");
     try testing.expect(!stage.sees("keep mine"));
     try expect_text(stage.model(), "xone = 2\n");
+}
+
+test "a traceback goes to its line" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "def f():\n    raise ValueError(1)\n\nf()\n" }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    try says(&stage, &.{
+        a_run[0],
+        \\{"type":"output","documentVersion":1,"runId":"r","stream":"stderr","category":"error","chunk":"File \"/s/generated/main.py\", line 2, in f\n"}
+        ,
+    });
+    try stage.clicks("b.py");
+    try stage.clicks("File \"/s/generated/main.py\", line 2, in f");
+    try testing.expectEqualStrings("main.py", stage.files.current().path);
+    try testing.expectEqual(1, stage.model().cursor_position().line);
+}
+
+test "the panels of the run and of the packages" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", program }});
+    defer stage.deinit();
+    try says(&stage, &a_run);
+    try says(&stage, &.{
+        \\{"type":"deps.catalog","supported":true,"manifest":"requirements.txt","runsUntrustedCode":false,"dependencies":[{"name":"numpy","version":"2.1.0"}]}
+        ,
+    });
+    try stage.press("ctrl+t");
+    try stage.clicks("Terminal options");
+    try stage.clicks("Runtime");
+    for ([_][]const u8{ "error", "Exit code", "2 / 1", "1/2" }) |text| try stage.expect_seen(text);
+    try stage.clicks("Terminal options");
+    try stage.clicks("Dependencies 1");
+    try stage.expect_seen("numpy");
+    try stage.expect_seen("2.1.0");
+    try stage.expect_seen("Remove numpy");
+}
+
+test "to clear a workspace, somebody has to say yes" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    try stage.clicks("Tree actions");
+    try stage.clicks("Clear workspace");
+    try stage.expect_seen("Clear the workspace?");
+    // What is written goes nowhere, and Escape says no.
+    try stage.write("x");
+    try stage.press("escape");
+    try expect_text(stage.model(), "a = 1\n");
+    try testing.expect(!stage.sees("Clear the workspace?") and stage.client.session.?.find("b.py") != null);
+    try stage.clicks("Tree actions");
+    try stage.clicks("Load demo workspace");
+    try stage.expect_seen("Load the demo workspace?");
+    try stage.press("enter");
+    try testing.expect(!stage.sees("Load the demo workspace?"));
 }

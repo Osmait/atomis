@@ -11,6 +11,7 @@ const dialogs = @import("dialogs.zig");
 const find_zig = @import("find.zig");
 const http_zig = @import("http.zig");
 const look = @import("look.zig");
+const output_zig = @import("output.zig");
 const panel = @import("panel.zig");
 const paths = @import("paths.zig");
 const quick_zig = @import("quick.zig");
@@ -635,8 +636,8 @@ pub const Page = struct {
             .zen => page.flip_layout("zen"),
             .toggle_tree => page.flip_layout("treeOpen"),
             .toggle_panel => page.flip_layout("termOpen"),
-            .load_demo => page.state.question = .load_demo,
-            .clear_workspace => page.state.question = .clear_workspace,
+            .load_demo => page.ask_question(context, .load_demo),
+            .clear_workspace => page.ask_question(context, .clear_workspace),
             .keep_mine => client.session.?.keep_mine() catch {},
             .fold_tree => {
                 page.data.shown.is_tree_closed = !page.data.shown.is_tree_closed;
@@ -659,11 +660,11 @@ pub const Page = struct {
             .rename_active => page.start_draft(context, .rename, files.current().path),
             .delete_active => {
                 page.set_target(files.current().path);
-                page.state.question = .delete_file;
+                page.ask_question(context, .delete_file);
             },
             .open_target => page.open_file(context, page.data.target),
             .rename_target => page.start_draft(context, .rename, page.data.target),
-            .delete_target => page.state.question = .delete_file,
+            .delete_target => page.ask_question(context, .delete_file),
             .new_file_at_target, .new_folder_at_target => {
                 const base = if (page.state.is_target_folder) page.data.target else std.fs.path.dirname(page.data.target) orelse "";
                 page.start_draft(context, if (what.what == .new_file_at_target) .file else .folder, base);
@@ -697,7 +698,7 @@ pub const Page = struct {
                 page.go_to_line(context, path, place.line, place.column, place.encoding);
             },
             .confirm => page.answer_question(context),
-            .refuse => page.state.question = .none,
+            .refuse => page.refuse(context),
             .retry => {},
             .history => page.state.has_history = what.at == 1,
             .test_case => {
@@ -909,12 +910,14 @@ pub const Page = struct {
         page.go_to_text(context);
     }
 
-    pub fn act_in_dialog(page: *Page, context: *Context, _: Action) void {
+    pub fn act_in_dialog(page: *Page, context: *Context, action: Action) void {
         defer page.settle(context);
+        // Only a question asks for this key.
+        if (action == .enter) return page.answer_question(context);
         if (page.state.is_capturing) {
             page.state.is_capturing = false;
         } else if (page.state.question != .none) {
-            page.state.question = .none;
+            page.refuse(context);
         } else if (page.state.renamed_workspace != null) {
             page.state.renamed_workspace = null;
             page.go_to_box(context, page.state.fields.workspace);
@@ -1006,7 +1009,7 @@ pub const Page = struct {
             .delete_workspace => {
                 const one = page.workspace_at(what.at) orelse return;
                 page.set_target(one.id);
-                page.state.question = .delete_workspace;
+                page.ask_question(context, .delete_workspace);
             },
             .open_scratch => {
                 page.data.files.send(true);
@@ -1200,11 +1203,22 @@ pub const Page = struct {
         return file.moves.now_of(client.run.version, line);
     }
 
+    /// The place of a file of the session that a text says, for what has no place of its own.
+    pub fn mention_in(page: *const Page, text: []const u8) ?output_zig.Mention {
+        const session = &(page.data.files.client.session orelse return null);
+        for (session.files.items) |*file| if (output_zig.mention_of(text, file.path)) |one| return one;
+        return null;
+    }
+
     fn press_entry(page: *Page, context: *Context, at: u32) void {
         const files = page.data.files;
         const entries = files.client.run.output.entries.items;
         if (at >= entries.len) return;
-        const place = entries[at].place orelse return;
+        const place = entries[at].place orelse {
+            const said = page.mention_in(entries[at].text) orelse return;
+            const own = page.keep_text(said.path) orelse return;
+            return page.go_to_line(context, own, page.line_now(own, said.line) orelse said.line, said.column, files.encoding_of(own, .{ .diagnostic = "runtime" }));
+        };
         page.state.pinned_entry = at;
         const path = page.keep_text(wire.path_of(place.path, files.entry())) orelse return;
         page.go_to_line(context, path, page.line_now(path, place.line) orelse place.line, place.column, files.encoding_of(path, .probe));
@@ -1390,6 +1404,17 @@ pub const Page = struct {
         files.follow() catch {};
         if (is_active) files.open(files.entry()) catch {};
         page.take_back(context, number, before);
+    }
+
+    /// The keys are for it until somebody answers: Enter says yes, as in Atomis, and Escape says no.
+    fn ask_question(page: *Page, context: *Context, question: Question) void {
+        page.state.question = question;
+        context.ask_focus(menu_key + 33);
+    }
+
+    fn refuse(page: *Page, context: *Context) void {
+        page.state.question = .none;
+        if (page.state.dialog == .none) page.go_to_text(context) else page.go_to_box(context, page.state.fields.workspace);
     }
 
     fn answer_question(page: *Page, context: *Context) void {
@@ -2182,6 +2207,12 @@ pub const Page = struct {
             .shadow = look.shadow,
             // A press inside is not one on what is behind.
             .on_click = context.on_with(.press, Press{ .what = .close_menu }),
+            .keys = &.{
+                .takes_focus = true,
+                .skips_tab = true,
+                .groups_tabs = true,
+                .answers = context.answers(Action, &.{ .escape, .enter }, .act_in_dialog),
+            },
             .style = .{ .width = .{ .points = 400 }, .margin = .{ .top = 140 }, .padding = .all(18), .gap = 10 },
         });
         try builder.say(.{ .role = .dialog, .name = words[0] });

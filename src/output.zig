@@ -63,6 +63,49 @@ fn escape_end(text: []const u8, start: usize) usize {
     }
 }
 
+pub const Mention = struct { path: []const u8, line: u32, column: u32 = 1 };
+
+/// The place that a text says of a file of the session, as a traceback does. Python says last where it
+/// went wrong, and the others first.
+pub fn mention_of(text: []const u8, path: []const u8) ?Mention {
+    var found: ?Mention = null;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, text, from, path)) |at| {
+        from = at + path.len;
+        if (at > 0 and std.mem.findScalar(u8, "/\\\" (\t\n", text[at - 1]) == null) continue;
+        const rest = text[from..];
+        const python = "\", line ";
+        if (std.mem.startsWith(u8, rest, python)) {
+            const line = number_at(rest[python.len..]) orelse continue;
+            found = .{ .path = path, .line = line[0] };
+        } else if (rest.len > 0 and rest[0] == ':') {
+            const line = number_at(rest[1..]) orelse continue;
+            const after = rest[1 + line[1] ..];
+            const column = if (after.len > 0 and after[0] == ':') number_at(after[1..]) else null;
+            return .{ .path = path, .line = line[0], .column = if (column) |one| one[0] else 1 };
+        }
+    }
+    return found;
+}
+
+/// The number that a text starts with, from 1, and how many letters it has.
+fn number_at(text: []const u8) ?struct { u32, usize } {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    const number = std.fmt.parseInt(u32, text[0..end], 10) catch return null;
+    return if (number == 0) null else .{ number, end };
+}
+
+test "the place that a traceback says" {
+    const python = "Traceback (most recent call last):\n  File \"/tmp/s/generated/main.py\", line 4, in <module>\n    f()\n  File \"/tmp/s/generated/main.py\", line 2, in f\nValueError: boom";
+    try std.testing.expectEqualDeep(Mention{ .path = "main.py", .line = 2 }, mention_of(python, "main.py").?);
+    try std.testing.expectEqualDeep(Mention{ .path = "main.rs", .line = 3, .column = 5 }, mention_of("panicked at src/main.rs:3:5:\nboom main.rs:9", "main.rs").?);
+    try std.testing.expectEqualDeep(Mention{ .path = "a.go", .line = 7 }, mention_of("\t/x/src/a.go:7 +0x1d", "a.go").?);
+    for ([_][]const u8{ "notmain.py:3", "main.py", "main.py:x", "main.py:0", "\"main.py\", line " }) |text| {
+        try std.testing.expectEqual(null, mention_of(text, "main.py"));
+    }
+}
+
 pub const Kind = enum { program, wrong, typed };
 
 pub const Entry = struct {
