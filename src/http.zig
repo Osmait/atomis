@@ -455,7 +455,7 @@ fn lines_of(arena: Allocator, text: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
-        var rest = line;
+        var rest = if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line;
         while (rest.len > line_max) {
             var end: usize = line_max;
             while (rest[end] & 0xC0 == 0x80) end -= 1;
@@ -581,8 +581,8 @@ pub const Http = struct {
     pub fn hear(http: *Http, status: u16, bytes: []const u8, now_ms: u64) !void {
         var exchange = http.going orelse return;
         http.going = null;
-        errdefer http.free(exchange);
         var arena = exchange.arena.promote(http.gpa);
+        errdefer arena.deinit();
         const own = arena.allocator();
         exchange.ms = now_ms -| http.start_ms;
         try read_answer(own, &exchange, status, bytes);
@@ -737,4 +737,16 @@ test "a request and its answer" {
     try http.hear(502, "HTTP/1.1 502 Bad Gateway\r\nx-atomis-proxy-error: 1\r\n\r\n{\"error\":\"nothing listens\"}", 41);
     try testing.expectEqualStrings("nothing listens", http.past.items[0].failure);
     try testing.expectEqual(4, http.past.items.len);
+    // One without the end of its head leaves nothing behind.
+    _ = (try http.ask("id", "key", .{ .path = "/", .head = "", .body = "" }, 40)).?;
+    try testing.expectError(error.WrongAnswer, http.hear(200, "HTTP/1.1 200 OK\r\n" ++ long_head, 41));
+    try testing.expectEqual(null, http.going);
+    _ = (try http.ask("id", "key", .{ .path = "/", .head = "", .body = "" }, 40)).?;
+    try http.hear(200, "HTTP/1.1 200 OK\r\n\r\none\r\ntwo\r\n", 41);
+    const lines = http.past.items[0].lines;
+    try testing.expectEqual(3, lines.len);
+    try testing.expectEqualStrings("one", lines[0]);
+    try testing.expectEqualStrings("two", lines[1]);
 }
+
+const long_head: [20_000]u8 = @splat('x');
