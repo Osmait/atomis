@@ -45,7 +45,8 @@ Each one says what was chosen and why. The newest is at the end.
     and the fixes are `Alt+Enter`.
 18. The leader, and `Shift+H` and `Shift+L`, are only heard when Vim waits for nothing. In Atomis `f` and then a space
     goes to the leader.
-19. `gc` works over a motion too, and `=` changes only the indentation. Formatting the file is `Ctrl+S`.
+19. `gc` works over a motion too. `=` formats what is selected, as in Atomis, and over a motion it changes only the
+    indentation. Formatting the file is `Ctrl+S`.
 20. `:q` closes the tab and `:qa` the window.
 21. The marks after `f` are only in the rows on the screen.
 
@@ -62,3 +63,17 @@ Each one says what was chosen and why. The newest is at the end.
 25. The icons of Lucide and of the languages, and the programs of the demos, are copies of the ones of Atomis, with
     their licences beside them.
 26. All the fonts that Atomis offers are given to gpuzi when it starts, and Settings says which ones are missing here.
+
+## Found while testing
+
+27. **The text of another device is one step of undo.** Atomis forgets all the undo of that file. Here somebody may take
+    it back, and what was written before it is still there.
+28. **A language server that ends by itself is not started again until another file is shown**, or the session is another
+    one. This is the rule of Atomis, and without it one that cannot start would be started for ever.
+29. **Columns are the ones of the server of now.** The table of the earlier native version is older than the server,
+    which gives the columns of the compilers in UTF-16 since then. `language.zig` has the new table, and
+    `window_server_test.zig` checks it with Python, C and Rust.
+30. **A traceback that has no place is read**, as the earlier native version did, and a press on it goes to its line.
+31. **A question has the keyboard until it is answered.** Enter says yes and Escape says no, as in Atomis.
+32. **Nothing is proposed without a language server.** Monaco gave the words of the file, and the editor that Atomis has
+    now does not.

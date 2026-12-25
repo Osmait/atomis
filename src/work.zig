@@ -170,12 +170,17 @@ pub const Work = struct {
         return work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_CODE_ACTION, tag, .{ .json = json.items });
     }
 
-    pub fn ask_format(work: *Work, model: *Model) bool {
+    /// The whole file, or only a part of it.
+    pub fn ask_format(work: *Work, model: *Model, part: ?c.blk_range) bool {
         const formatting = model.help.formatting;
-        if (c.blk_formatting_ask(formatting, null) != c.BLK_OK) return false;
+        if (c.blk_formatting_ask(formatting, if (part) |*range| range else null) != c.BLK_OK) return false;
         var state = sized(c.blk_formatting_state);
         _ = c.blk_formatting_state_get(formatting, &state);
-        if (work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_FORMATTING, .format, .{})) return true;
+        const is_asked = if (part) |range|
+            work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_RANGE_FORMATTING, .format, .{ .start = range.start, .end = range.end })
+        else
+            work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_FORMATTING, .format, .{});
+        if (is_asked) return true;
         c.blk_formatting_cancel(formatting);
         return false;
     }

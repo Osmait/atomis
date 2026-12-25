@@ -98,6 +98,7 @@ pub const Order = enum {
     fixes,
     rename,
     format,
+    format_selection,
     next_file,
     previous_file,
     close_file,

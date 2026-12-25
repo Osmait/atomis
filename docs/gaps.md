@@ -14,6 +14,10 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 | gpuzi | A dialog does not keep the focus inside | Settings, workspaces and the questions | `Escape` closes them, and a press outside too |
 | gpuzi | The hover of an element ends just before a press on it is heard | The menu of the right button over a value | The text remembers the last value under the mouse |
 | gpuzi | `HeadlessApp` gives what is drawn, and not its pixels | Tests that look at a picture | `ImageApp` draws it with the graphics card, in a step of its own |
+| gpuzi | A `label` inside something that writes text is not in what is read aloud | The values and the errors beside the lines | They say that they are a `status` or an `alert` |
+| Blinky | There is no edit without a step of undo | The text of another device | It is one step. Decision 27 |
+| Blinky | Vim does not know the stops of a proposal: what is selected there would start Visual mode | A proposal with arguments, in Insert mode | `code.zig` takes the selection away before the key goes to Vim |
+| Blinky | Nothing paints the other places of what is selected | A word that is selected | `code.zig` looks for it in the rows of the screen |
 | Blinky | `gs` and `gc` are actions without keys | The pairs and the comments of the Vim of Atomis | `vim.zig` gives keys to the actions |
 | Blinky | `commentstring` is empty for every language | `gcc` | `vim.zig` sets it when a file opens |
 | Blinky | `hlsearch` and `incsearch` are off, while the Vim of Atomis has them on | A search | `vim.zig` turns them on |

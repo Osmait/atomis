@@ -38,6 +38,7 @@ const plugs = [_]Plug{
     // The ones of Neovim after `gr` would make it wait, and here it is of Atomis.
     .{ .name = "references", .keys = &.{"gr"}, .run = .{ .order = .references } },
     .{ .name = "run", .keys = &.{"ZZ"}, .run = .{ .order = .run } },
+    .{ .name = "format-selection", .keys = &.{}, .run = .{ .order = .format_selection } },
     .{ .name = "symbols", .keys = &.{"gO"}, .run = .{ .order = .quick_symbol } },
     .{ .name = "problem-next", .keys = &.{"]d"}, .run = .{ .action = .problem_next } },
     .{ .name = "problem-previous", .keys = &.{"[d"}, .run = .{ .action = .problem_previous } },
@@ -60,6 +61,7 @@ const owned = [_]struct { u32, []const u8, []const u8 }{
     .{ c.BLK_VIM_MAP_NORMAL, "gsd", "<Plug>(surround-delete)" },
     .{ c.BLK_VIM_MAP_NORMAL, "gsc", "<Plug>(surround-change)" },
     .{ c.BLK_VIM_MAP_VISUAL, "gs", "<Plug>(surround-visual)" },
+    .{ c.BLK_VIM_MAP_VISUAL, "=", "<Plug>(format-selection)" },
     .{ c.BLK_VIM_MAP_NORMAL, "gcc", "<Plug>(comment-line)" },
     .{ c.BLK_VIM_MAP_NORMAL | c.BLK_VIM_MAP_VISUAL, "gc", "<Plug>(comment)" },
 };

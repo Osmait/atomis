@@ -548,14 +548,16 @@ pub const Page = struct {
             .references => page.open_quick(context, .references),
             .fixes => page.open_quick(context, .fixes),
             .rename => page.open_quick(context, .name),
-            .format => {
+            .format, .format_selection => {
+                const chosen = page.model_of().selected()[0];
+                const part: ?c.blk_range = if (order == .format) null else .{ .start = @min(chosen.anchor, chosen.cursor), .end = @max(chosen.anchor, chosen.cursor) };
                 // From Insert mode the cursor would be left where nobody put it.
                 if (page.data.files.vim) |*vim| if (vim.state(page.model_of())) |now| if (now.mode != c.BLK_VIM_NORMAL) {
                     var code = context.lease(page.state.code) orelse return;
                     defer code.release();
                     _ = code.value.press_vim(&code.context, vim, c.BLK_VIM_KEY_ESCAPE);
                 };
-                page.format(context);
+                page.format(part);
             },
             .next_file, .previous_file => {
                 page.data.files.step(order == .next_file);
@@ -596,9 +598,8 @@ pub const Page = struct {
         client.save_local();
     }
 
-    fn format(page: *Page, context: *Context) void {
-        _ = context;
-        if (page.data.files.work.ask_format(page.model_of())) return;
+    fn format(page: *Page, part: ?c.blk_range) void {
+        if (page.data.files.work.ask_format(page.model_of(), part)) return;
         page.say("No language server formats this", .{});
     }
 
