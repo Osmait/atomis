@@ -187,6 +187,29 @@ test "the clipboard: ends of lines of others, a line without a selection, severa
     try expect_text(stage.model(), "a\nb\n");
 }
 
+test "what is copied in a file is pasted in another as it was" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "one\ntwo\n" }, .{ "b.py", "1234\n5678\n" } });
+    defer stage.deinit();
+    // A line without a selection goes above the one of the cursor.
+    try stage.press("ctrl+c");
+    try stage.clicks("b.py");
+    try stage.press("right");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "one\n1234\n5678\n");
+    // And each cursor gets its part.
+    try testing.expect(stage.model().run(c.BLK_DO_SELECT_ALL, .{}));
+    try testing.expect(stage.model().run(c.BLK_DO_PASTE, .{ .text = "a\nb" }));
+    try stage.press("ctrl+alt+up");
+    try stage.press("shift+home");
+    try stage.press("ctrl+c");
+    try stage.clicks("main.py");
+    try stage.press("ctrl+home");
+    try stage.press("ctrl+alt+down");
+    try stage.press("ctrl+v");
+    try expect_text(stage.model(), "aone\nbtwo\n");
+}
+
 test "what cannot be done is said" {
     const text = try testing.allocator.alloc(u8, @import("model.zig").copied_bytes_max + 2);
     defer testing.allocator.free(text);

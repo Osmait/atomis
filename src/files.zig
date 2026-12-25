@@ -58,6 +58,7 @@ pub const Files = struct {
     /// What is shown when no file is open.
     blank: *File,
     languages: model_zig.Languages = .{},
+    copied: *model_zig.Copied,
     servers: std.EnumArray(Language, ?*Server) = .initFill(null),
     /// The ones that ended by themselves. They are not started again until another file is shown, as one
     /// that cannot start would be started for ever.
@@ -86,9 +87,13 @@ pub const Files = struct {
         errdefer gpa.destroy(blank);
         blank.* = .{ .path = try gpa.dupeSentinel(u8, "", 0) };
         errdefer gpa.free(blank.path);
+        const copied = try gpa.create(model_zig.Copied);
+        errdefer gpa.destroy(copied);
+        copied.* = .{};
+        blank.model.copied = copied;
         errdefer blank.model.close();
         try blank.model.open("", "");
-        return .{ .gpa = gpa, .client = client, .blank = blank, .names = .init(gpa), .opened = 1 };
+        return .{ .gpa = gpa, .client = client, .blank = blank, .copied = copied, .names = .init(gpa), .opened = 1 };
     }
 
     pub fn deinit(files: *Files) void {
@@ -97,6 +102,8 @@ pub const Files = struct {
         if (files.vim) |*vim| vim.stop();
         files.work.deinit();
         files.languages.deinit();
+        files.copied.deinit();
+        files.gpa.destroy(files.copied);
         files.list.deinit(files.gpa);
         files.trail.deinit(files.gpa);
         files.names.deinit();
@@ -149,6 +156,7 @@ pub const Files = struct {
         errdefer files.gpa.free(one.address);
         errdefer one.model.close();
         one.model.languages = try files.languages.of_file(path, text);
+        one.model.copied = files.copied;
         one.model.number = files.opened;
         files.opened += 1;
         try one.model.open(path, text);
