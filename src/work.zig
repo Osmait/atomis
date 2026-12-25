@@ -3,11 +3,13 @@
 //! to the files, all of them or none.
 const std = @import("std");
 const c = @import("blinky");
+const hints_zig = @import("hints.zig");
 const model_zig = @import("model.zig");
 const quick = @import("quick.zig");
 const server_zig = @import("server.zig");
 const files_zig = @import("files.zig");
 const Files = files_zig.Files;
+const Help = @import("help.zig").Help;
 const Model = model_zig.Model;
 const Row = quick.Row;
 const Server = server_zig.Server;
@@ -23,8 +25,11 @@ const edits_max = 1 << 14;
 const files_max = 1_000;
 const actions_max = 200;
 const json_max = 1 << 16;
+/// How many times a format is asked again, some 300 ms apart, and how many if the answer is null.
+const tries_max = 60;
+const nulls_max = 4;
 
-const Asked = enum(u64) {
+pub const Asked = enum(u64) {
     symbols = 100,
     project_symbols,
     references,
@@ -38,8 +43,8 @@ const Asked = enum(u64) {
     format,
 };
 
-/// What the page does after an answer.
-pub const News = enum { nothing, rows, said, edited };
+/// What the page does after an answer. After `later` it waits a moment and calls `ask_again`.
+pub const News = enum { nothing, rows, said, edited, later };
 
 pub const Work = struct {
     /// The question that waits, or zero.
@@ -54,6 +59,8 @@ pub const Work = struct {
     said: []const u8 = "",
     said_room: [160]u8 = undefined,
     smaller: ?*c.blk_smaller = null,
+    /// A format that a busy server refused, which `ask_again` asks some moments later.
+    format: struct { tries: u32 = 0, part: ?c.blk_range = null, model: ?*Model = null } = .{},
 
     pub fn deinit(work: *Work) void {
         if (work.smaller) |smaller| c.blk_smaller_destroy(smaller);
@@ -71,10 +78,11 @@ pub const Work = struct {
         work.request = 0;
         work.server = null;
         work.model = null;
+        work.format.model = null;
     }
 
     pub fn forget(work: *Work, model: *const Model) void {
-        if (work.model == model) work.cancel();
+        if (work.model == model or work.format.model == model) work.cancel();
     }
 
     pub fn forget_server(work: *Work, server: *const Server) void {
@@ -82,6 +90,7 @@ pub const Work = struct {
         work.request = 0;
         work.server = null;
         work.model = null;
+        work.format.model = null;
     }
 
     fn say(work: *Work, comptime format: []const u8, values: anytype) void {
@@ -174,15 +183,42 @@ pub const Work = struct {
     pub fn ask_format(work: *Work, model: *Model, part: ?c.blk_range) bool {
         const formatting = model.help.formatting;
         if (c.blk_formatting_ask(formatting, if (part) |*range| range else null) != c.BLK_OK) return false;
-        var state = sized(c.blk_formatting_state);
-        _ = c.blk_formatting_state_get(formatting, &state);
-        const is_asked = if (part) |range|
-            work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_RANGE_FORMATTING, .format, .{ .start = range.start, .end = range.end })
-        else
-            work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_FORMATTING, .format, .{});
-        if (is_asked) return true;
+        work.format = .{ .part = part };
+        if (work.send_format(model)) return true;
         c.blk_formatting_cancel(formatting);
         return false;
+    }
+
+    fn send_format(work: *Work, model: *Model) bool {
+        const part = work.format.part orelse
+            return work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_FORMATTING, .format, .{});
+        return work.ask(model, c.BLK_LSP_TEXT_DOCUMENT_RANGE_FORMATTING, .format, .{ .start = part.start, .end = part.end });
+    }
+
+    /// True if the server was too busy for a format, so it is asked again after some moments.
+    fn is_format_later(work: *Work, server: *Server, event: *const c.blk_lsp_event) bool {
+        if (event.tag != @backingInt(Asked.format)) return false;
+        // rust-analyzer also says null while it is busy. It may mean that all is formatted, so it is
+        // asked less times.
+        const is_null = event.kind == c.BLK_LSP_ANSWERED and hints_zig.is_null(server.link.lsp, event.value);
+        if (!is_null and !Help.is_busy(event)) return false;
+        work.format.tries += if (is_null) tries_max / nulls_max else 1;
+        if (work.format.tries > tries_max) return false;
+        work.format.model = work.model;
+        work.news = .later;
+        return true;
+    }
+
+    /// Some moments after the news were `later`.
+    pub fn ask_again(work: *Work) void {
+        const model = work.format.model orelse return;
+        work.format.model = null;
+        var state = sized(c.blk_formatting_state);
+        _ = c.blk_formatting_state_get(model.help.formatting, &state);
+        if (state.request == 0) return work.say("The text changed. Ask again", .{});
+        if (work.send_format(model)) return;
+        c.blk_formatting_cancel(model.help.formatting);
+        work.say("The language server cannot do it", .{});
     }
 
     // Answers -------------------------------------------------------------------------------------
@@ -196,6 +232,7 @@ pub const Work = struct {
         if (work.request == 0 or event.request != work.request or server != work.server) return;
         const model = work.model.?;
         work.request = 0;
+        if (work.is_format_later(server, event)) return;
         if (!is_answer) {
             const message = text_of(event.message);
             const end = std.mem.findScalar(u8, message, '\n') orelse message.len;

@@ -447,7 +447,7 @@ fn add_runtime(page: *const Page, builder: *gpuzi.Builder) !void {
         .{ "Signal", if (result) |one| one.signal orelse "—" else "—" },
         .{ "Timeout", if (result != null and result.?.timedOut) "yes" else "no" },
         .{ "Probes / values", std.fmt.bufPrint(&rooms[1], "{d} / {d}", .{ supported, run.values.items.len }) catch "" },
-        .{ "Tests", if (count == 0) "—" else std.fmt.bufPrint(&rooms[2], "{d}/{d}", .{ count - run.failing_count(), count }) catch "" },
+        .{ "Tests", if (count == 0) "—" else std.fmt.bufPrint(&rooms[2], "{d}/{d}", .{ run.good_count(), count }) catch "" },
         .{ "Toolchain", session.made.value.tool_of(@tagName(own), "run") orelse "—" },
         .{ "LSP", if (help.server) |server| if (server.link.is_ready) std.fmt.bufPrint(&rooms[3], "{s} connected", .{lsp_name}) catch lsp_name else std.fmt.bufPrint(&rooms[3], "{s} starting", .{lsp_name}) catch lsp_name else "none for this file" },
     };
@@ -469,7 +469,8 @@ pub fn tone_of_tests(page: *const Page) gpuzi.Color {
     const p = &look.now.p;
     const run = &page.data.files.client.run;
     if (run.summary == null or run.state.is_active() or run.all_tests().len == 0) return p.dim;
-    return if (page.data.shown.failing == 0) p.green else p.red;
+    if (page.data.shown.failing > 0) return p.red;
+    return if (page.data.shown.good == run.all_tests().len) p.green else p.dim;
 }
 
 pub fn score(page: *const Page, room: []u8) []const u8 {
@@ -477,8 +478,9 @@ pub fn score(page: *const Page, room: []u8) []const u8 {
     const count = run.all_tests().len;
     if (count == 0) return "0";
     const is_done = run.summary != null and !run.state.is_active() and run.state != .debouncing;
-    if (!is_done) return std.fmt.bufPrint(room, "—/{d}", .{count}) catch "";
-    return std.fmt.bufPrint(room, "{d}/{d}", .{ count - page.data.shown.failing, count }) catch "";
+    const good = page.data.shown.good;
+    if (!is_done or good + page.data.shown.failing == 0) return std.fmt.bufPrint(room, "—/{d}", .{count}) catch "";
+    return std.fmt.bufPrint(room, "{d}/{d}", .{ good, count }) catch "";
 }
 
 pub fn color_of_test(page: *const Page, id: []const u8) gpuzi.Color {

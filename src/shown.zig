@@ -44,6 +44,8 @@ pub const Shown = struct {
     problems: []const run_zig.Problem = &.{},
     rows: []const Row = &.{},
     failing: u32 = 0,
+    /// The ones that ran and went well.
+    good: u32 = 0,
     /// Of the code, for the view of HTTP. Nobody looks for them while it is not seen.
     routes: []const Route = &.{},
     has_routes: bool = false,
@@ -107,6 +109,7 @@ pub const Shown = struct {
         const session = &(client.session orelse return true);
         const run = &client.run;
         shown.failing = run.failing_count();
+        shown.good = run.good_count();
         shown.problems = try files.problems(arena);
         // The paths of the session can go away before the next time.
         const all = try arena.alloc([]const u8, session.files.items.len);

@@ -187,6 +187,25 @@ test "the clipboard: ends of lines of others, a line without a selection, severa
     try expect_text(stage.model(), "a\nb\n");
 }
 
+test "what cannot be done is said" {
+    const text = try testing.allocator.alloc(u8, @import("model.zig").copied_bytes_max + 2);
+    defer testing.allocator.free(text);
+    @memset(text, '\n');
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "one\n" }, .{ "long.py", text } });
+    defer stage.deinit();
+    try stage.press("f12");
+    try stage.expect_seen("No language server for this");
+    try stage.clicks("long.py");
+    inline for (.{ "ctrl+c", "ctrl+x" }) |keys| {
+        stage.client.say_status("", .{});
+        try stage.press("ctrl+a");
+        try stage.press(keys);
+        try stage.expect_seen("Too long for the clipboard");
+        try testing.expectEqual(text.len, c.blk_text_end(c.blk_document_text(stage.model().document)).byte);
+    }
+}
+
 test "a file keeps the ends of its lines and its mark" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", "a\r\nb\r\n" }, .{ "b.py", "\u{FEFF}c\nd\n" }, .{ "c.py", "\u{FEFF}e\r\n" } });

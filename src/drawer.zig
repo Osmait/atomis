@@ -88,6 +88,8 @@ pub fn words_of(page: *const Page, room: []u8) []const u8 {
     if (run.state.is_active()) return "running…";
     const summary = &(run.summary orelse return "not run yet").value;
     const failing = page.data.shown.failing;
+    const missing = run.all_tests().len - page.data.shown.good - failing;
+    if (failing == 0 and missing > 0) return std.fmt.bufPrint(room, "{d} did not run", .{missing}) catch "";
     if (failing == 0) return std.fmt.bufPrint(room, "all passing · {d:.0}ms", .{summary.durationMs}) catch "";
     return std.fmt.bufPrint(room, "{d} failing · {d:.0}ms", .{ failing, summary.durationMs }) catch "";
 }

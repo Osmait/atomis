@@ -431,6 +431,19 @@ test "rust-analyzer: hints, what a name is, proposals and format" {
     try own.write("uu2Gcclet  total=40+2;");
     try own.press("ctrl+s");
     try wait_text(&stage, "    let total = 40 + 2;");
+    // While it has something else to do it refuses a format, or answers null. Somebody asks again.
+    try own.write("cclet  total=41+1;");
+    try own.press("ctrl+s");
+    const files = &own.files;
+    var busy = std.mem.zeroes(c.blk_lsp_event);
+    busy.kind = c.BLK_LSP_FAILED;
+    busy.code = c.BLK_LSP_CODE_CONTENT_CHANGED;
+    busy.request = files.work.request;
+    busy.tag = @backingInt(@import("work.zig").Asked.format);
+    try testing.expect(busy.request != 0);
+    files.work.hear(files, files.current().model.help.server.?, &busy);
+    try testing.expect(files.work.request == 0);
+    try wait_text(&stage, "    let total = 41 + 1;");
 }
 
 test "pictures of a thin window" {

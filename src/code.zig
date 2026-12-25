@@ -527,8 +527,8 @@ pub const Code = struct {
         switch (action) {
             .copy, .cut => {
                 const text = code.data.model.copy() orelse {
-                    std.log.warn("nothing was copied: it is too long", .{});
-                    return;
+                    code.data.model.help.message = "Too long for the clipboard";
+                    return code.redraw(context);
                 };
                 context.copy(text);
                 if (action == .cut) code.do(context, c.BLK_DO_CUT, .{});
@@ -715,7 +715,9 @@ pub const Code = struct {
         code.close_menu(context);
         if (code.note_of_menu()) |note| return context.copy(note.text);
         // Without a selection it is the line.
-        if (code.data.model.copy()) |text| context.copy(text);
+        if (code.data.model.copy()) |text| return context.copy(text);
+        code.data.model.help.message = "Too long for the clipboard";
+        code.redraw(context);
     }
 
     pub fn paste_from_menu(code: *Code, context: *Context) void {

@@ -338,6 +338,15 @@ pub const Run = struct {
         return null;
     }
 
+    /// The tests that ran and did not fail. If the program ends before them, there are none.
+    pub fn good_count(run: *const Run) u32 {
+        var count: u32 = 0;
+        for (run.all_tests()) |*one| {
+            if (run.outcome_of(one.testId)) |outcome| count += @intFromBool(!outcome.is_failing());
+        }
+        return count;
+    }
+
     pub fn failing_count(run: *const Run) u32 {
         var count: u32 = 0;
         for (run.all_tests()) |*one| {

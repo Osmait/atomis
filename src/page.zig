@@ -9,6 +9,7 @@ const client_zig = @import("client.zig");
 const demos = @import("demos.zig");
 const dialogs = @import("dialogs.zig");
 const find_zig = @import("find.zig");
+const hints_zig = @import("hints.zig");
 const http_zig = @import("http.zig");
 const look = @import("look.zig");
 const output_zig = @import("output.zig");
@@ -389,6 +390,9 @@ pub const Page = struct {
         const files = page.data.files;
         const client = files.client;
         files.send(false);
+        const help = &page.model_of().help;
+        if (help.message.len > 0) client.say_status("{s}", .{help.message});
+        help.message = "";
         client.tick() catch |failure| client.say_status("Something could not be sent: {t}", .{failure});
         page.use_look(context);
         page.use_vim(context);
@@ -427,6 +431,11 @@ pub const Page = struct {
         page.settle(context);
     }
 
+    pub fn tick_work(page: *Page, context: *Context) void {
+        page.data.files.work.ask_again();
+        page.hear_work(context);
+    }
+
     fn use_look(page: *Page, context: *Context) void {
         const client = page.data.files.client;
         const appearance = &client.preferences.now.appearance;
@@ -435,6 +444,12 @@ pub const Page = struct {
         const dressed = &page.data.dressed;
         if (std.mem.eql(u8, dressed.palette, palette.id) and dressed.size == look.now.size and dressed.font == look.now.font) return;
         dressed.* = .{ .palette = palette.id, .size = look.now.size, .font = look.now.font };
+        // The code is drawn apart, and nothing else says to it that its colours are other ones.
+        if (context.lease(page.state.code)) |lease| {
+            var code = lease;
+            defer code.release();
+            code.context.notify();
+        }
         inline for (field_names) |name| {
             var field = context.lease(@field(page.state.fields, name)) orelse return;
             defer field.release();
@@ -2058,6 +2073,10 @@ pub const Page = struct {
             .rows => if (quick.is_open and quick.is_waiting) {
                 quick.give(work.rows.items) catch {};
                 quick.ask(context.read(page.state.fields.quick).?.text());
+            },
+            .later => {
+                _ = context.timers().after(context.on(.tick_work), hints_zig.wait_ns) catch work.cancel();
+                return;
             },
             .said, .edited => {
                 page.say("{s}", .{work.said});

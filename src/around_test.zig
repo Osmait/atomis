@@ -107,6 +107,32 @@ test "a run beside its lines: values, logs, tests and errors, in their colours" 
     try testing.expectApproxEqAbs(before + @as(f32, @floatFromInt(look.now.row)), stage.find("⇢ hello").?.y, 0.5);
 }
 
+test "another theme is seen in the code at once" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", program }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    const dark = look.now.p.text;
+    try testing.expect(letters_in(&stage, dark) > 0);
+    try stage.press("ctrl+,");
+    try stage.clicks("Appearance");
+    try stage.clicks("Latte");
+    try testing.expect(!std.meta.eql(dark, look.now.p.text));
+    try testing.expectEqual(0, letters_in(&stage, dark));
+}
+
+test "tests that did not run are not good ones" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", program }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    // The program ends before the tests: there is a summary, and nothing about any of them.
+    for (a_run) |line| {
+        if (std.mem.find(u8, line, "\"type\":\"test.result\"") == null) try says(&stage, &.{line});
+    }
+    try stage.expect_seen("—/2");
+    try stage.expect_seen("2 did not run");
+    try testing.expect(!stage.sees("2/2"));
+}
+
 test "a press on what a run said goes to its line, to the letter" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", program }, .{ "b.py", "b = 1\n" } });

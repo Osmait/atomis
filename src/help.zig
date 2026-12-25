@@ -77,6 +77,7 @@ pub const Help = struct {
     is_by_mouse: bool = false,
     /// The definition is in another file. The page takes it.
     elsewhere: ?Place = null,
+    /// For the line of the state. The page takes it and says it.
     message: []const u8 = "",
     proposals: std.ArrayList(c.blk_proposal) = .empty,
     arguments: Arguments = .{},
@@ -578,7 +579,6 @@ pub const Help = struct {
         if (try help.hints.hear(model, event)) return;
         switch (event.kind) {
             c.BLK_LSP_LOST => {
-                help.message = "The language server ended";
                 help.document = 0;
             },
             c.BLK_LSP_TOLD => if (event.method == c.BLK_LSP_TEXT_DOCUMENT_PUBLISH_DIAGNOSTICS) {
@@ -610,7 +610,10 @@ pub const Help = struct {
                 help.refused = @fromBackingInt(event.tag);
                 return;
             }
-            if (!is_answer) help.message = "The language server is busy: try again" else help.tries = 0;
+            // Nobody asked for what the mouse goes over.
+            const is_told = !is_answer and !help.is_by_mouse;
+            if (is_told) help.message = "The language server is busy: try again";
+            if (is_answer) help.tries = 0;
             if (!is_answer or event.is_old == 1) return;
             // It is too late for it.
             if (event.tag == @backingInt(Asked.words) and !help.is_telling) return;
@@ -622,7 +625,7 @@ pub const Help = struct {
     /// A server that is still reading the libraries refuses what it is asked, and it goes well some
     /// moments later.
     fn is_worth_again(help: *Help, event: *const c.blk_lsp_event) bool {
-        if (event.code != content_modified and event.code != server_cancelled) return false;
+        if (!is_busy(event)) return false;
         help.tries +|= 1;
         return help.tries <= tries_max;
     }
@@ -632,6 +635,11 @@ pub const Help = struct {
     fn is_null_worth_again(help: *Help) bool {
         help.tries +|= 1;
         return help.tries <= tries_max / 4;
+    }
+
+    /// The server refused it because the text changed or it had something else to do.
+    pub fn is_busy(event: *const c.blk_lsp_event) bool {
+        return event.kind == c.BLK_LSP_FAILED and (event.code == content_modified or event.code == server_cancelled);
     }
 
     pub fn has_refused(help: *const Help) bool {
