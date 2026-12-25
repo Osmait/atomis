@@ -451,7 +451,7 @@ pub const Work = struct {
     const Done = struct { files: u32 = 0, edits: u32 = 0 };
 
     /// A `WorkspaceEdit`. The files that were not open are opened, so somebody sees what changed and
-    /// may undo it. Nothing is edited before every file is open.
+    /// may undo it. Nothing is edited before every file is open and all the edits are read once.
     fn apply(_: *Work, files: *Files, lsp: ?*const c.blk_lsp, value: u32) !Done {
         var from = std.mem.zeroes(c.blk_lsp_answer);
         from.lsp = lsp;
@@ -471,6 +471,18 @@ pub const Work = struct {
         }
         const edits = try gpa.alloc(c.blk_edit, edits_max);
         defer gpa.free(edits);
+        for (list[0..count], 0..) |one, index| {
+            // What comes later for the same file is about a text that is not there yet.
+            const is_again = for (list[0..index]) |before| {
+                if (std.mem.eql(u8, text_of(before.address), text_of(one.address))) break true;
+            } else false;
+            if (is_again) continue;
+            const place = files.find(files.path_of(text_of(one.address)).?).?;
+            from.text = c.blk_document_text(files.list.items[place].model.document);
+            from.value = one.edits;
+            var edits_count: u32 = 0;
+            try check(c.blk_lsp_edits_get(&from, edits.ptr, edits_max, &edits_count));
+        }
         var done: Done = .{};
         for (list[0..count]) |one| {
             try files.open(files.path_of(text_of(one.address)).?);

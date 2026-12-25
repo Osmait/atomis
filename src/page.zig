@@ -963,6 +963,7 @@ pub const Page = struct {
             client.preferences.now.input = .terminal;
             client.choose(.input);
         }
+        page.data.files.send(true);
         client.open_seed(&seed);
         page.show_view(if (kind.serves) .http else .output);
         page.close_dialog(context);

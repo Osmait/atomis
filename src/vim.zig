@@ -10,8 +10,8 @@ const Order = action_zig.Order;
 const Model = model_zig.Model;
 const sized = model_zig.sized;
 
-/// Of all the files that are open. With more, the others have the usual keys.
-const windows_max = 64;
+/// Of all the files that are open, the one that shows nothing, and one that gets another name.
+const windows_max = @import("paths.zig").files_max + 2;
 /// Matches of the search that are painted, which are only the ones on the screen.
 pub const matches_max = 256;
 

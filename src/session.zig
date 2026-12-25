@@ -17,8 +17,12 @@ pub const File = struct {
     outside: u32 = 0,
     /// The server does not have this text: it was refused, or it is too large.
     is_kept_back: bool = false,
+    /// The window has a newer text, which is on its way here.
+    is_ahead: bool = false,
     /// The revision that its text comes from, when another device changed the file later.
     base: ?u64 = null,
+    /// The version of the session when `base` was set. The ones after it say it.
+    base_version: u64 = 0,
 
     fn deinit(file: *File, gpa: Allocator) void {
         gpa.free(file.path);
@@ -129,13 +133,13 @@ pub const Session = struct {
             if (one.kind == .rename and std.mem.eql(u8, one.other, path)) return true;
         }
         const file = session.find(path) orelse return false;
-        return file.is_kept_back;
+        return file.is_kept_back or file.is_ahead;
     }
 
     /// Something here would be lost if the session went away.
     pub fn has_work(session: *const Session) bool {
         if (session.pending.items.len > 0) return true;
-        for (session.files.items) |file| if (file.is_kept_back) return true;
+        for (session.files.items) |file| if (file.is_kept_back or file.is_ahead) return true;
         return false;
     }
 
@@ -172,6 +176,7 @@ pub const Session = struct {
 
     pub fn edit(session: *Session, path: []const u8, source: []const u8) !Edit {
         const file = session.find(path) orelse return .same;
+        file.is_ahead = false;
         if (std.mem.eql(u8, file.source, source)) return .same;
         const own = try session.gpa.dupe(u8, source);
         errdefer session.gpa.free(own);
@@ -371,9 +376,19 @@ pub const Session = struct {
                 gpa.free(own.source);
                 own.source = source;
             } else try session.add_file(file.path, "", file.source);
-            session.find(file.path).?.is_kept_back = file.is_kept_back;
+            const own = session.find(file.path).?;
+            own.is_kept_back = file.is_kept_back;
+            own.is_ahead = file.is_ahead;
+            own.base = file.base;
+            own.base_version = session.version;
+        }
+        // Who shows a file knows it by this number, and looks again only if the text is another one.
+        for (session.files.items) |*own| {
+            const before = old.find(own.path) orelse continue;
+            own.outside = before.outside +% @intFromBool(!std.mem.eql(u8, own.source, before.source));
         }
         std.mem.swap(std.ArrayList(Pending), &session.pending, &old.pending);
+        std.mem.swap(?[]u8, &session.conflict, &old.conflict);
         session.revision = old.revision;
         session.lists += 1;
     }
@@ -407,8 +422,13 @@ pub const Session = struct {
             .@"document.conflict" => {
                 const event = try wire.parse(wire.Changed, gpa, bytes);
                 defer event.deinit();
+                const before = session.revision orelse 0;
                 session.revision = event.value.revision;
-                if (event.value.path.len > 0) try session.set_conflict(event.value.path);
+                if (event.value.path.len == 0) return true;
+                if (session.find(event.value.path)) |file| {
+                    if (session.is_dirty(file.path)) session.keep_base(file, before);
+                }
+                try session.set_conflict(event.value.path);
             },
             .@"project.files" => {
                 if (head.documentVersion != session.version) return true;
@@ -436,6 +456,10 @@ pub const Session = struct {
         const accepted = session.pending.orderedRemove(at);
         defer accepted.deinit(session.gpa);
         if (accepted.kind != .edit) return;
+        // The server took a text that comes from there, so nothing newer was under it.
+        if (session.find(accepted.path)) |file| if (version > file.base_version) {
+            file.base = null;
+        };
         var index = at;
         while (index > 0) {
             index -= 1;
@@ -537,9 +561,15 @@ pub const Session = struct {
         if (event.path.len == 0) return;
         const file = session.find(event.path) orelse return;
         if (!session.is_dirty(event.path)) return session.replace(file, event.source);
-        // The next edit says what its text comes from, so that the server does not take it for a newer one.
-        if (file.base == null) file.base = @min(before, event.revision -| 1);
+        session.keep_base(file, before);
         try session.set_conflict(event.path);
+    }
+
+    /// The next edit says what its text comes from, so that the server does not take it for a newer one.
+    fn keep_base(session: *const Session, file: *File, before: u64) void {
+        if (file.base != null) return;
+        file.base = @min(before, session.revision.? -| 1);
+        file.base_version = session.version;
     }
 
     fn set_conflict(session: *Session, path: []const u8) !void {
@@ -699,4 +729,70 @@ test "a new session takes the work of the one that is gone" {
     try testing.expectEqual(null, session.find("b.py"));
     try session.connected();
     try expect_out(&session, "file.delete 2 b.py |file.create 3 n.py n|document.update 4 main.py mine|");
+}
+
+test "a new session: what others changed is seen, and what they changed under work of here is not lost" {
+    var old = try session_of(two_files);
+    defer old.deinit();
+    old.revision = 4;
+    old.find("b.py").?.outside = 7;
+    try old.connected();
+    old.disconnected();
+    _ = try old.edit("main.py", "mine\n");
+    const theirs = "{\"path\":\"main.py\",\"uri\":\"file:///w/src/main.py\",\"source\":\"theirs\\n\"},{\"path\":\"b.py\",\"uri\":\"file:///w/src/b.py\",\"source\":\"bb\\n\"}";
+    var session = try session_of(theirs);
+    defer session.deinit();
+    try session.take_work_of(&old);
+    // Who shows them has the text of `main.py` already, and not the one of `b.py`.
+    try testing.expectEqual(0, session.find("main.py").?.outside);
+    try testing.expectEqual(8, session.find("b.py").?.outside);
+    try session.connected();
+    try testing.expect(std.mem.indexOf(u8, session.out.items[0], "\"baseRevision\":4") != null);
+    // What the server says: where it is now, and that the edit came from before that.
+    try say(&session, "{\"type\":\"document.changed\",\"path\":\"\",\"source\":\"\",\"revision\":6}");
+    try say(&session, "{\"type\":\"project.changed\",\"revision\":6,\"files\":[" ++ theirs ++ "]}");
+    try say(&session, "{\"type\":\"document.conflict\",\"path\":\"main.py\",\"revision\":6}");
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":2}");
+    try testing.expectEqualStrings("mine\n", session.find("main.py").?.source);
+    // Somebody goes on writing without an answer, and that does not write over the other one.
+    _ = try session.edit("main.py", "mine too\n");
+    try testing.expect(std.mem.indexOf(u8, session.out.items[1], "\"baseRevision\":5") != null);
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":3}");
+    // The question goes with the work to one more session.
+    var third = try session_of(theirs);
+    defer third.deinit();
+    try third.take_work_of(&session);
+    try testing.expectEqualStrings("main.py", third.conflict.?);
+    try testing.expectEqual(5, third.find("main.py").?.base);
+    third.is_online = true;
+    try third.keep_mine();
+    try testing.expect(std.mem.indexOf(u8, third.out.items[0], "\"baseRevision\":6") != null);
+}
+
+test "an edit that the server took ends the base of the file" {
+    var session = try session_of(two_files);
+    defer session.deinit();
+    session.revision = 3;
+    try session.connected();
+    _ = try session.edit("b.py", "one\n");
+    try say(&session, "{\"type\":\"document.changed\",\"path\":\"b.py\",\"source\":\"theirs\\n\",\"revision\":5}");
+    // This one was sent before anybody here knew of the change, so it says nothing about it.
+    try say(&session, "{\"type\":\"document.saved\",\"documentVersion\":2}");
+    try testing.expectEqual(3, session.find("b.py").?.base);
+    _ = try session.edit("b.py", "two\n");
+    try say(&session, "{\"type\":\"document.saved\",\"documentVersion\":3}");
+    try testing.expectEqual(null, session.find("b.py").?.base);
+}
+
+test "a text that the window did not give yet is not written over" {
+    var session = try session_of(two_files);
+    defer session.deinit();
+    session.revision = 3;
+    try session.connected();
+    session.find("b.py").?.is_ahead = true;
+    try say(&session, "{\"type\":\"document.changed\",\"path\":\"b.py\",\"source\":\"theirs\\n\",\"revision\":4}");
+    try testing.expectEqual(0, session.find("b.py").?.outside);
+    try testing.expectEqualStrings("b.py", session.conflict.?);
+    _ = try session.edit("b.py", "large\n");
+    try testing.expect(std.mem.indexOf(u8, session.out.items[0], "\"baseRevision\":3") != null);
 }

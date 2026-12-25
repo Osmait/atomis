@@ -19,12 +19,14 @@ pub const Options = struct {
 
 pub const Sidecar = struct {
     inbox: *net.Inbox,
+    /// Of its news. The end of an old one may come after the start of the next.
+    id: u32,
     io: std.Io,
     child: std.process.Child,
     thread: std.Thread,
 
     /// The inbox hears `started` with the port, or `ended`.
-    pub fn start(inbox: *net.Inbox, io: std.Io, names: *const std.process.Environ.Map, options: Options) !*Sidecar {
+    pub fn start(inbox: *net.Inbox, id: u32, io: std.Io, names: *const std.process.Environ.Map, options: Options) !*Sidecar {
         const gpa = inbox.gpa;
         var own = try names.clone(gpa);
         defer own.deinit();
@@ -37,7 +39,7 @@ pub const Sidecar = struct {
         _ = own.swapRemove("ATOMIS_TOKEN");
         const sidecar = try gpa.create(Sidecar);
         errdefer gpa.destroy(sidecar);
-        sidecar.* = .{ .inbox = inbox, .io = io, .child = undefined, .thread = undefined };
+        sidecar.* = .{ .inbox = inbox, .id = id, .io = io, .child = undefined, .thread = undefined };
         sidecar.child = try std.process.spawn(io, .{
             .argv = &.{options.path},
             .environ_map = &own,
@@ -99,14 +101,14 @@ pub const Sidecar = struct {
                 while (line.next(&rest)) |text| {
                     if (index == 0 and !has_port) if (port_of(text)) |port| {
                         has_port = true;
-                        sidecar.inbox.push(.{ .kind = .started, .code = port });
+                        sidecar.inbox.push(.{ .kind = .started, .id = sidecar.id, .code = port });
                         continue;
                     };
                     tail.add(text);
                 }
             }
         }
-        sidecar.inbox.push(.{ .kind = .ended, .bytes = tail.all() });
+        sidecar.inbox.push(.{ .kind = .ended, .id = sidecar.id, .bytes = tail.all() });
     }
 };
 
@@ -206,7 +208,7 @@ test "it says its port, goes on talking, and ends with its input" {
     var names: std.process.Environ.Map = .init(testing.allocator);
     defer names.deinit();
     try names.put("PATH", "/usr/bin:/bin");
-    const sidecar: *Sidecar = try .start(&inbox, testing.io, &names, .{ .path = path });
+    const sidecar: *Sidecar = try .start(&inbox, 1, testing.io, &names, .{ .path = path });
     const started = try hear(&inbox, .started);
     try testing.expectEqual(4999, started.code);
     sidecar.stop();
@@ -224,7 +226,7 @@ test "one that ends before its port says why" {
     const path = try pretend(&own, "#!/bin/sh\necho broken\nexit 3\n", &room);
     var names: std.process.Environ.Map = .init(testing.allocator);
     defer names.deinit();
-    const sidecar: *Sidecar = try .start(&inbox, testing.io, &names, .{ .path = path });
+    const sidecar: *Sidecar = try .start(&inbox, 1, testing.io, &names, .{ .path = path });
     const ended = try hear(&inbox, .ended);
     defer testing.allocator.free(ended.bytes);
     try testing.expectEqualStrings("broken", ended.bytes);

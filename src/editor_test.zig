@@ -187,6 +187,24 @@ test "the clipboard: ends of lines of others, a line without a selection, severa
     try expect_text(stage.model(), "a\nb\n");
 }
 
+test "a file keeps the ends of its lines and its mark" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a\r\nb\r\n" }, .{ "b.py", "\u{FEFF}c\nd\n" }, .{ "c.py", "\u{FEFF}e\r\n" } });
+    defer stage.deinit();
+    const session = &stage.client.session.?;
+    try stage.write("x");
+    try expect_text(stage.model(), "xa\nb\n");
+    try testing.expectEqualStrings("xa\r\nb\r\n", session.find("main.py").?.source);
+    for ([_][2][]const u8{ .{ "b.py", "\u{FEFF}xc\nd\n" }, .{ "c.py", "\u{FEFF}xe\r\n" } }) |pair| {
+        try stage.clicks(pair[0]);
+        try stage.write("x");
+        try testing.expectEqualStrings(pair[1], session.find(pair[0]).?.source);
+    }
+    // One that comes from outside does not put them in the text.
+    try testing.expect(stage.model().replace_text("\u{FEFF}xe\r\nf\r\n"));
+    try expect_text(stage.model(), "xe\nf\n");
+}
+
 test "the next one that is the same, a surround and a tab" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{.{ "main.py", "ab cd ab\n" }});
@@ -542,10 +560,10 @@ test "a small file takes little memory" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const models = try std.testing.allocator.alloc(Model, 8);
     defer std.testing.allocator.free(models);
-    // As in the window, one of them for all the files.
-    const languages = try @import("model.zig").create_languages();
-    defer @import("blinky").blk_languages_destroy(languages);
-    for (models) |*model| model.* = .{ .languages = languages };
+    // As in the window, one of them for all the files of a language.
+    var languages: @import("model.zig").Languages = .{};
+    defer languages.deinit();
+    for (models) |*model| model.* = .{ .languages = try languages.of_file("a.cpp", "int one;\n") };
     defer for (models) |*model| model.close();
     try models[0].open("a.cpp", "int one;\n");
     const before = try memory_own();

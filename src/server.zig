@@ -109,7 +109,7 @@ pub const Server = struct {
     }
 
     /// The part of Blinky, which is another one each time that the server starts again.
-    fn open_client(server: *Server) bool {
+    pub fn open_client(server: *Server) bool {
         var options = sized(c.blk_lsp_options);
         options.allocator = model_zig.allocator;
         if (c.blk_lsp_create(&options, &server.link.lsp) != c.BLK_OK) return false;
@@ -220,7 +220,7 @@ pub const Server = struct {
         }
     }
 
-    fn read(server: *Server, files: *Files, whole: []const u8) void {
+    pub fn read(server: *Server, files: *Files, whole: []const u8) void {
         var rest = whole;
         while (true) {
             var taken: u64 = 0;

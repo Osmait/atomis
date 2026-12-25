@@ -84,6 +84,7 @@ pub const Client = struct {
     requests: net.Requests,
     disk: Disk,
     sidecar: ?*sidecar_zig.Sidecar = null,
+    sidecar_id: u32 = 0,
     port: u16 = 0,
     server_ms: u64 = 0,
     phase: Phase = .starting,
@@ -194,7 +195,8 @@ pub const Client = struct {
         client.port = 0;
         if (client.sidecar) |old| old.stop();
         client.sidecar = null;
-        client.sidecar = sidecar_zig.Sidecar.start(&client.inbox, client.io, client.names, client.options.server) catch |failure| {
+        client.sidecar_id = client.next_socket();
+        client.sidecar = sidecar_zig.Sidecar.start(&client.inbox, client.sidecar_id, client.io, client.names, client.options.server) catch |failure| {
             return client.fail("The server did not start: {t}\n{s}", .{ failure, client.options.server.path });
         };
     }
@@ -251,6 +253,7 @@ pub const Client = struct {
     fn hear(client: *Client, news: *const net.News) !bool {
         switch (news.kind) {
             .started => {
+                if (news.id != client.sidecar_id) return true;
                 client.port = news.code;
                 client.server_ms = client.now();
                 if (client.session == null) client.phase = .opening;
@@ -258,7 +261,7 @@ pub const Client = struct {
                 // The sessions of the other server are gone, and `alive` finds it out.
                 if (client.session != null) client.retry_ms = client.now();
             },
-            .ended => client.lose_server(news.bytes),
+            .ended => if (news.id == client.sidecar_id) client.lose_server(news.bytes),
             .opened, .message, .closed => {
                 const socket = client.socket orelse return false;
                 if (news.id != socket.id) return false;
@@ -473,8 +476,14 @@ pub const Client = struct {
         const opening = client.opening orelse return;
         if (status >= 200 and status < 300) {
             const made = try wire.parse(wire.Session, gpa, bytes);
-            errdefer made.deinit();
-            const session = try Session.init(gpa, made);
+            var session = Session.init(gpa, made) catch |failure| {
+                made.deinit();
+                return failure;
+            };
+            if (opening.is_recovery) if (client.session) |*old| session.take_work_of(old) catch |failure| {
+                session.deinit();
+                return failure;
+            };
             return client.adopt(session);
         }
         var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -503,19 +512,18 @@ pub const Client = struct {
             return client.open_scratch();
         }
         client.fail("The session did not open: {s}", .{reason});
+        // The one of before stays, and it may have waited for this to go on.
+        if (client.session != null and client.connection == .waiting and client.retry_ms == null) client.retry_ms = client.now();
     }
 
-    /// Takes the session, in the place of the one that was here.
+    /// Takes the session, in the place of the one that was here. It is of the client from the start.
     fn adopt(client: *Client, made: Session) !void {
         const gpa = client.gpa;
         const opening = client.opening.?;
         const is_recovery = opening.is_recovery;
-        var session = made;
+        const session = made;
         client.close_socket();
-        if (client.session) |*old| {
-            if (is_recovery) try session.take_work_of(old);
-            old.deinit();
-        }
+        if (client.session) |*old| old.deinit();
         client.session = session;
         client.run.deinit();
         client.run = .init(gpa);
@@ -623,7 +631,10 @@ pub const Client = struct {
         defer client.gpa.free(path);
         client.connection = .connecting;
         client.retry_ms = null;
-        client.socket = try net.Socket.open(&client.inbox, client.next_socket(), client.port, path);
+        client.socket = net.Socket.open(&client.inbox, client.next_socket(), client.port, path) catch |failure| {
+            std.log.scoped(.client).debug("no socket: {t}", .{failure});
+            return client.wait_to_retry("The connection cannot be made", client.tries + 1);
+        };
     }
 
     /// A number that no other socket of this window has.
@@ -1008,3 +1019,42 @@ test "a server that is not there says so" {
     try testing.expectEqual(.failed, client.phase);
     try testing.expect(std.mem.startsWith(u8, client.failure, "The server did not start"));
 }
+
+test "the end of an old server is not the one of the new" {
+    var own = testing.tmpDir(.{});
+    defer own.cleanup();
+    try own.dir.writeFile(testing.io, .{ .sub_path = "server", .data = "#!/bin/sh\ncat >/dev/null\n", .flags = .{ .permissions = .executable_file } });
+    var room: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = room[0..try own.dir.realPathFile(testing.io, "server", &room)];
+    var names = std.process.Environ.Map.init(testing.allocator);
+    defer names.deinit();
+    try names.put("PATH", "/usr/bin:/bin");
+    const client: *Client = try .create(testing.allocator, testing.io, &names, .{ .server = .{ .path = path } });
+    defer client.destroy();
+    client.start();
+    // Somebody did not want to wait for it. Its end is in the inbox when this is back.
+    client.retry_now();
+    client.hear_all(Nobody{});
+    try testing.expectEqual(.starting, client.phase);
+}
+
+test "a session that does not open leaves the one of before, which connects again" {
+    const text = "{\"sessionId\":\"s\",\"authToken\":\"t\",\"language\":\"py\",\"documentUri\":\"file:///w/main.py\",\"files\":[{\"path\":\"main.py\",\"uri\":\"file:///w/main.py\",\"source\":\"\"}]}";
+    var names = std.process.Environ.Map.init(testing.allocator);
+    defer names.deinit();
+    const client: *Client = try .create(testing.allocator, testing.io, &names, .{ .server = .{ .path = "/no/such/server" } });
+    defer client.destroy();
+    client.session = try Session.init(testing.allocator, try wire.parse(wire.Session, testing.allocator, text));
+    // The server forgot it while another one was on its way.
+    client.connection = .waiting;
+    client.open_scratch();
+    try client.hear_answer(.alive, 404, "");
+    try testing.expectEqual(null, client.retry_ms);
+    try client.hear_answer(.session, 500, "{\"error\":\"no room\"}");
+    try testing.expect(std.mem.find(u8, client.failure, "no room") != null);
+    try testing.expect(client.retry_ms != null);
+}
+
+const Nobody = struct {
+    pub fn hear_socket(_: Nobody, _: *const net.News) void {}
+};

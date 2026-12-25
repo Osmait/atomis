@@ -1,9 +1,11 @@
 //! What is around the text, without a server: what a run says beside the lines, where a press goes, the
 //! tree, the layout, the themes and the other devices.
 const std = @import("std");
+const c = @import("blinky");
 const gpuzi = @import("gpuzi");
 const look = @import("look.zig");
 const window = @import("window_test.zig");
+const Server = @import("server.zig").Server;
 const Stage = window.Stage;
 const expect_text = window.expect_text;
 const testing = std.testing;
@@ -272,6 +274,57 @@ test "another device: how many, its text, and work of here that it does not take
     try stage.clicks("keep mine");
     try testing.expect(!stage.sees("keep mine"));
     try expect_text(stage.model(), "xone = 2\n");
+}
+
+test "another device: a large text that is on its way is not written over" {
+    const text = try testing.allocator.alloc(u8, 100_000);
+    defer testing.allocator.free(text);
+    @memset(text, 'a');
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", text }});
+    defer stage.deinit();
+    try stage.client.session.?.connected();
+    try stage.write("x");
+    try testing.expect(stage.files.current().is_unsent());
+    try says(&stage, &.{
+        \\{"type":"document.changed","path":"main.py","source":"theirs\n","revision":4}
+        ,
+    });
+    try testing.expectEqual(100_001, c.blk_text_end(c.blk_document_text(stage.model().document)).byte);
+    try stage.expect_seen("not saved — main.py changed elsewhere");
+}
+
+test "a language server edits all the files or none" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    var server: Server = .{ .language = .py, .folder = &.{} };
+    try testing.expect(server.open_client());
+    defer c.blk_lsp_destroy(server.link.lsp);
+    defer server.framing.out.deinit(std.heap.c_allocator);
+    const first =
+        \\{"jsonrpc":"2.0","id":1,"method":"workspace/applyEdit","params":{"edit":{"changes":{
+        \\"file:///session/src/main.py":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"two"}],
+        \\"file:///session/src/b.py":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"c"}
+    ;
+    // The second one of the last file is over the same text.
+    const wrong =
+        \\,{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}},"newText":"d"}
+    ;
+    for ([_][]const u8{ wrong, "" }, [_][2][]const u8{ .{ "one = 1\n", "b = 1\n" }, .{ "two = 1\n", "c = 1\n" } }) |more, texts| {
+        const body = try std.mem.concat(gpa, u8, &.{ first, more, "]}}}}" });
+        defer gpa.free(body);
+        const whole = try std.fmt.allocPrint(gpa, "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        defer gpa.free(whole);
+        server.read(&stage.files, whole);
+        try testing.expectEqual(2, stage.files.list.items.len);
+        for ([_][]const u8{ "main.py", "b.py" }, texts) |path, text| {
+            const found = try stage.files.text_of(gpa, path);
+            defer gpa.free(found);
+            try testing.expectEqualStrings(text, found);
+        }
+        try testing.expectEqualStrings("main.py", stage.files.current().path);
+    }
 }
 
 test "a traceback goes to its line" {

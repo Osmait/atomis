@@ -57,7 +57,7 @@ pub const Files = struct {
     at: usize = 0,
     /// What is shown when no file is open.
     blank: *File,
-    languages: ?*c.blk_languages = null,
+    languages: model_zig.Languages = .{},
     servers: std.EnumArray(Language, ?*Server) = .initFill(null),
     /// The ones that ended by themselves. They are not started again until another file is shown, as one
     /// that cannot start would be started for ever.
@@ -86,12 +86,9 @@ pub const Files = struct {
         errdefer gpa.destroy(blank);
         blank.* = .{ .path = try gpa.dupeSentinel(u8, "", 0) };
         errdefer gpa.free(blank.path);
-        const languages = try model_zig.create_languages();
-        errdefer c.blk_languages_destroy(languages);
-        blank.model.languages = languages;
         errdefer blank.model.close();
         try blank.model.open("", "");
-        return .{ .gpa = gpa, .client = client, .blank = blank, .languages = languages, .names = .init(gpa), .opened = 1 };
+        return .{ .gpa = gpa, .client = client, .blank = blank, .names = .init(gpa), .opened = 1 };
     }
 
     pub fn deinit(files: *Files) void {
@@ -99,7 +96,7 @@ pub const Files = struct {
         files.close_file(files.blank);
         if (files.vim) |*vim| vim.stop();
         files.work.deinit();
-        if (files.languages) |languages| c.blk_languages_destroy(languages);
+        files.languages.deinit();
         files.list.deinit(files.gpa);
         files.trail.deinit(files.gpa);
         files.names.deinit();
@@ -151,7 +148,7 @@ pub const Files = struct {
         one.* = .{ .path = real, .address = try files.gpa.dupe(u8, address), .language = Language.of_server(path, files.client.language()) };
         errdefer files.gpa.free(one.address);
         errdefer one.model.close();
-        one.model.languages = files.languages;
+        one.model.languages = try files.languages.of_file(path, text);
         one.model.number = files.opened;
         files.opened += 1;
         try one.model.open(path, text);
@@ -260,9 +257,13 @@ pub const Files = struct {
             const size = c.blk_text_end(c.blk_document_text(one.model.document)).byte;
             if (!is_now and !is_due and size > quick_bytes) {
                 waits = true;
+                // Nothing from outside takes its place meanwhile.
+                if (files.client.session) |*session| if (session.find(one.path)) |own| {
+                    own.is_ahead = true;
+                };
                 continue;
             }
-            const text = one.model.whole_text(files.gpa) catch return;
+            const text = one.model.text_to_keep(files.gpa) catch return;
             defer files.gpa.free(text);
             files.client.edit(one.path, text) catch return;
             one.sent_content = one.model.document_info().content;
