@@ -568,6 +568,39 @@ test "an error of Python is where its letter is, after an accent and a face" {
     }
 }
 
+test "a value that is chosen by hand is followed, and the program runs again" {
+    try places.takes("window_run");
+    var stage: Stage = undefined;
+    try stage.init("window-by-hand");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = "total = 40\nprint(total)\n" }} });
+    try stage.wait_for("40 : int");
+    try stage.wait(is_finished);
+    // In Settings: no value is followed by itself.
+    try own.press("ctrl+,");
+    try own.clicks("Auto Inspect");
+    try own.press("escape");
+    try stage.wait_for("⇢ 40");
+    const last = own.client.now() + 20_000;
+    while (own.sees("40 : int")) {
+        if (own.client.now() > last) return error.TooLate;
+        try stage.step();
+    }
+    try stage.wait(is_finished);
+    // Beside the number of the first line.
+    const y = 39 + @import("code.zig").top_space + 0.5 * @as(f32, @floatFromInt(@import("look.zig").now.row));
+    try own.clicks_at(.left, 238 + 8, y);
+    try stage.wait_for("40 : int");
+    try stage.wait(is_finished);
+    try own.clicks_at(.left, 238 + 8, y);
+    const end = own.client.now() + 20_000;
+    while (own.sees("40 : int")) {
+        if (own.client.now() > end) return error.TooLate;
+        try stage.step();
+    }
+}
+
 test "a language server that cannot start is not started for ever" {
     try places.takes("window_run");
     var stage: Stage = undefined;

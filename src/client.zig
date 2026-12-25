@@ -870,10 +870,12 @@ pub const Client = struct {
         if (request) |one| client.ask(.http, one);
     }
 
-    /// A probe that the server does not follow by itself.
+    /// A probe that the server does not follow by itself. Its value comes with the run after it.
     pub fn toggle_probe(client: *Client, probe_id: []const u8) !void {
         try client.probes.toggle(client.gpa, probe_id);
+        if (client.connection != .open) return;
         client.send_settings();
+        client.ask_run(true);
     }
 
     pub fn change_dependency(client: *Client, name: []const u8, is_new: bool) !void {

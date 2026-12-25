@@ -34,3 +34,6 @@ It was not changed. What was seen, and what this app does:
   hints. The same program outside of the session has them. Everything else that was asked works.
 - **Go, TypeScript and Python have no language server here**: `gopls`, `typescript-language-server` and `pyright` are
   not installed. Their files have no help, and the app says it once.
+- **An error of a macro of Rust may have its place in the library.** `println!` outside of a function is told at
+  `macros.rs:145`, so no line of the file shows it. The state says that there is an error, and the list of problems
+  has it.

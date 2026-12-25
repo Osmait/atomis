@@ -7,16 +7,19 @@ Other work was going on in the computer, so the worst numbers are not only of th
 
 `zig-out/bin/atomis_bench FILE LINES` opens a file, repeats it up to some lines and uses it without a screen.
 
-| | 2,255 lines | 51,865 lines |
+| | With other work in the computer | Later, with less |
 | --- | --- | --- |
-| Opened and drawn | 5.8 ms | 12 ms |
-| A letter, the usual one | 0.21 ms | 0.32 ms |
-| A letter, 99 of each 100 | | 1.2 ms |
-| A letter, the worst one | | 14.5 ms |
-| The wheel, the usual one | 0.16 ms | 0.16 ms |
-| The wheel, 99 of each 100 | | 0.26 ms |
-| A jump to another place, the usual one | 0.65 ms | 0.67 ms |
-| A jump, 99 of each 100 | | 1.3 ms |
+| Opened and drawn | 12 ms | 7.6 ms |
+| A letter, the usual one | 0.32 ms | 0.15 ms |
+| A letter, 99 of each 100 | 1.2 ms | 0.66 ms |
+| A letter, the worst one | 14.5 ms | 7.5 ms |
+| The wheel, the usual one | 0.16 ms | 0.08 ms |
+| The wheel, 99 of each 100 | 0.26 ms | 0.11 ms |
+| A jump to another place, the usual one | 0.67 ms | 0.33 ms |
+| A jump, 99 of each 100 | 1.3 ms | 0.67 ms |
+
+These are of a file of more than 50,000 lines. With 2,255 lines, and the computer busy, it opens in 5.8 ms, and a letter
+is 0.21 ms, the wheel 0.16 ms and a jump 0.65 ms.
 
 This is the time of the program to have a frame ready. What the card and the desktop take is not in it.
 
@@ -32,8 +35,9 @@ From the start of the process, with the messages of Wayland:
 
 ## Memory
 
-The app has from 206 to 220 MB: 75 of its own, 118 of files that the system shares (the driver and the fonts), and
-13 shared with the desktop. The server has 19 MB more, without the language servers.
+Just opened, the app has from 206 to 220 MB: 75 of its own, 118 of files that the system shares (the driver and the
+fonts), and 13 shared with the desktop. After some minutes of use with rust-analyzer it had 270 MB, 135 of its own. What
+grew was not looked at. The server has from 19 to 23 MB more, without the language servers.
 
 ## At rest
 

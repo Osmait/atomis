@@ -77,3 +77,5 @@ Each one says what was chosen and why. The newest is at the end.
 31. **A question has the keyboard until it is answered.** Enter says yes and Escape says no, as in Atomis.
 32. **Nothing is proposed without a language server.** Monaco gave the words of the file, and the editor that Atomis has
     now does not.
+33. **The colours are only the ones of the lexers.** Atomis asks the language servers for more of them, and does not
+    paint them, so the look would not be the same.
