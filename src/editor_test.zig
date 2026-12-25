@@ -137,6 +137,10 @@ test "what is typed: pairs, indentation, deleting, undo and moving" {
     try testing.expectEqual("def f():\n    return".len, stage.model().selected()[0].cursor);
     try stage.press("alt+up");
     try expect_text(stage.model(), "    return some \ndef f():");
+    try stage.press("alt+shift+down");
+    try expect_text(stage.model(), "    return some \n    return some \ndef f():");
+    try stage.press("ctrl+shift+k");
+    try expect_text(stage.model(), "    return some \ndef f():");
     try stage.press("ctrl+a");
     try expect_selected(&stage, 0, end_of(&stage));
 }

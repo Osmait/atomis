@@ -120,6 +120,8 @@ test "a press on what a run said goes to its line, to the letter" {
     try stage.clicks("hello");
     try testing.expectEqualStrings("main.py", stage.files.current().path);
     try testing.expectEqual(1, stage.model().cursor_position().line);
+    // Its line stays marked.
+    try testing.expect(boxes_in(&stage, look.mix(look.now.editor, look.now.p.mauve, 0.1)) >= 1);
     // The parser of Python counts in UTF-16, where the face before it is two.
     try stage.press("ctrl+shift+m");
     try stage.press("enter");
