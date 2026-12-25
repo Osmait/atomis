@@ -378,11 +378,34 @@ fn add_answer(page: *const Page, context: *const Context, builder: *gpuzi.Builde
     builder.close();
     try add_opener(builder, http_key + 5, "Response headers", one.headers.len, page.state.has_answer_headers, context.on_with(.press, Press{ .what = .open_answer_headers }));
     if (page.state.has_answer_headers) for (one.headers) |*header| {
-        const end: u32 = @intCast(@min(header.name.len, room.len));
-        const text = std.fmt.bufPrint(&room, "{s}: {s}", .{ header.name, header.value }) catch header.name;
-        const bold: gpuzi.Text.Part = .{ .start = 0, .end = @min(end, @as(u32, @intCast(text.len))), .family = look.family(.bold) };
+        var line_room: [2048]u8 = undefined;
+        const text = header_line(&line_room, header.name, header.value);
+        const bold: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(@min(header.name.len, text.len)), .family = look.family(.bold) };
         try builder.leaf(.{ .style = .{ .shrink = 0 }, .text = .{ .bytes = text, .style = look.wrapped(look.words(11.5, p.subtext)), .parts = &.{bold} } });
     };
+}
+
+/// A header in one text. What does not fit is cut, and that is seen.
+fn header_line(room: []u8, name: []const u8, value: []const u8) []const u8 {
+    const more = "…";
+    var writer: std.Io.Writer = .fixed(room[0 .. room.len - more.len]);
+    writer.print("{s}: {s}", .{ name, value }) catch {
+        // Not in the middle of a letter, which has four bytes at most.
+        const all = writer.end;
+        const end = for (0..@min(4, all)) |back| {
+            if (std.unicode.utf8ValidateSlice(room[0 .. all - back])) break all - back;
+        } else all;
+        @memcpy(room[end..][0..more.len], more);
+        return room[0 .. end + more.len];
+    };
+    return writer.buffered();
+}
+
+test "a long header is cut at a letter" {
+    var room: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("a: 1234567890", header_line(&room, "a", "1234567890"));
+    try std.testing.expectEqualStrings("a: 1234567890…", header_line(&room, "a", "12345678901"));
+    try std.testing.expectEqualStrings("a: 123456789…", header_line(&room, "a", "123456789ñ"));
 }
 
 test "how much there is to read" {
