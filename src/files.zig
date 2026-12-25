@@ -289,12 +289,37 @@ pub const Files = struct {
         files.client.flush();
         const index = files.find(path) orelse return;
         const own = session.find(other) orelse return;
-        // Another name may be of another language, so it is another document.
+        const same = files.list.items[index];
+        if (try files.is_of_language(same, other, own.source)) return files.call_as(same, other, own.uri);
+        // Of another language, it is another document.
         const one = try files.create(other, own.uri, own.source);
         one.outside = own.outside;
         const old = files.list.items[index];
         files.list.items[index] = one;
         files.close_file(old);
+        files.help();
+    }
+
+    fn is_of_language(files: *Files, one: *const File, path: []const u8, text: []const u8) !bool {
+        if (one.language != Language.of_server(path, files.client.language())) return false;
+        return one.model.languages == try files.languages.of_file(path, text);
+    }
+
+    /// The same document under another name, with its undo and its cursors.
+    fn call_as(files: *Files, one: *File, path: []const u8, address: []const u8) !void {
+        const real = try files.gpa.dupeSentinel(u8, path, 0);
+        errdefer files.gpa.free(real);
+        const own = try files.gpa.dupe(u8, address);
+        // The server knows it by its address, so it is opened there again.
+        files.work.forget(&one.model);
+        if (one.model.help.server) |server| server.detach(&one.model);
+        one.model.help.forget_answers();
+        files.gpa.free(one.path);
+        files.gpa.free(one.address);
+        one.path = real;
+        one.address = own;
+        one.model.extension_set(path);
+        one.faults_seen = null;
         files.help();
     }
 

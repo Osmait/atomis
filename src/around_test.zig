@@ -202,6 +202,32 @@ test "the tree makes, renames and deletes, and the entry stays" {
     try testing.expect(stage.client.session.?.find("main.py") != null);
 }
 
+test "a file with another name keeps its undo, unless it is of another language now" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    try stage.clicks("b.py");
+    try stage.write("x");
+    try testing.expectEqualStrings("xb = 1\n", stage.client.session.?.find("b.py").?.source);
+    try stage.clicks("Tree actions");
+    try stage.clicks("Rename file");
+    try stage.press("ctrl+a");
+    try stage.write("d.py");
+    try stage.press("enter");
+    try stage.expect_seen("tab d.py");
+    try stage.press("ctrl+z");
+    try testing.expectEqualStrings("b = 1\n", stage.client.session.?.find("d.py").?.source);
+    try stage.write("y");
+    try stage.clicks("Tree actions");
+    try stage.clicks("Rename file");
+    try stage.press("ctrl+a");
+    try stage.write("d.md");
+    try stage.press("enter");
+    try stage.expect_seen("tab d.md");
+    try stage.press("ctrl+z");
+    try testing.expectEqualStrings("yb = 1\n", stage.client.session.?.find("d.md").?.source);
+}
+
 test "each tab keeps its cursor" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", "one\ntwo\nthree\n" }, .{ "b.py", "b = 1\n" } });

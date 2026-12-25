@@ -225,13 +225,18 @@ pub const Model = struct {
         return model.extension_room[0..model.extension_count];
     }
 
-    /// It has to be closed also if this fails.
-    pub fn open(model: *Model, path: []const u8, text: []const u8) !void {
+    pub fn extension_set(model: *Model, path: []const u8) void {
         const dotted = std.fs.path.extension(path);
+        model.extension_count = 0;
         if (dotted.len > 1 and dotted.len - 1 <= model.extension_room.len) {
             model.extension_count = @intCast(dotted.len - 1);
             @memcpy(model.extension_room[0..model.extension_count], dotted[1..]);
         }
+    }
+
+    /// It has to be closed also if this fails.
+    pub fn open(model: *Model, path: []const u8, text: []const u8) !void {
+        model.extension_set(path);
         var document = sized(c.blk_document_options);
         document.flags = c.BLK_DOCUMENT_REPLACES_INVALID;
         document.allocator = allocator;

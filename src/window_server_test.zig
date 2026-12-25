@@ -349,6 +349,35 @@ test "clangd: what a name is, where it is, its other names, proposals, hints, fi
     try wait_text(&stage, "int total = add(1, 2);");
 }
 
+test "clangd: a file with another name keeps its undo, and the server follows it" {
+    try places.takes("window_clangd");
+    var stage: Stage = undefined;
+    try stage.init("window-clangd-name");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .c, .files = &.{
+        .{ .path = "main.c", .source = "int main(void) { return 0; }\n" },
+        .{ .path = "part.c", .source = "int part(void) { return 0; }\n" },
+    } });
+    try own.clicks("part.c");
+    try wait_server(&stage, has_server);
+    try own.write("x");
+    try wait_server(&stage, has_problems);
+    try own.clicks("Tree actions");
+    try own.clicks("Rename file");
+    try own.press("ctrl+a");
+    try own.write("piece.c");
+    try own.press("enter");
+    try own.expect_seen("tab piece.c");
+    try testing.expect(!has_problems(&stage));
+    try wait_server(&stage, has_server);
+    // The server says them again, of the new name.
+    try wait_server(&stage, has_problems);
+    try own.write("u");
+    try testing.expect(try has_text(&stage, "int part(void)"));
+    try wait_server(&stage, has_no_problems);
+}
+
 fn has_arguments(stage: *Stage) bool {
     return help_of(stage).arguments.state().count > 0;
 }
