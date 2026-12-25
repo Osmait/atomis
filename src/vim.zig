@@ -235,6 +235,10 @@ pub const Vim = struct {
         var room: [80]u8 = undefined;
         const line = std.fmt.bufPrint(&room, "setlocal commentstring={s}", .{comment_of(model.extension())}) catch unreachable;
         _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+        // Tab, `>` and a new line write what the file already has.
+        const spaces = if (model.uses_tabs) "noet" else "et";
+        const indents = std.fmt.bufPrint(&room, "setlocal ts={d} sw=0 sts=-1 {s}", .{ model.tab_size, spaces }) catch unreachable;
+        std.debug.assert(c.blk_vim_command(vim.engine, model.vim_window, piece_of(indents), 0) == c.BLK_OK);
         return model.vim_window;
     }
 

@@ -417,6 +417,32 @@ test "Vim: the clipboard, the folds, the commands of files and the tabs" {
     try stage.expect_seen("Go to or run");
 }
 
+test "Vim: a new line has the indentation of the language and of the file" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.py", "def f():\n  a\n");
+    defer stage.deinit();
+    try stage.write("ggoif a:");
+    try stage.press("enter");
+    try stage.write("b");
+    try stage.press("escape");
+    try testing.expect(try has(&stage, "def f():\n  if a:\n    b\n  a\n"));
+    try stage.write(">>");
+    try testing.expect(try has(&stage, "  if a:\n      b\n"));
+}
+
+test "Vim: a bracket that closes goes back" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.cpp", "");
+    defer stage.deinit();
+    try stage.write("iint f() {");
+    try stage.press("enter");
+    try stage.write("a;");
+    try stage.press("enter");
+    try stage.write("}");
+    try stage.press("escape");
+    try expect_text(stage.model(), "int f() {\n    a;\n}");
+}
+
 test "Vim: one that is off lets the keys write" {
     var stage: Stage = undefined;
     try vim_stage(&stage, "main.py", "a\n");

@@ -29,7 +29,7 @@ The 61 rows of the study of requirements.
 | R5 | Read-only during a workspace switch | done | `window_test`: nothing is written while another workspace is on its way |
 | R6 | Word motions and word deletion (Ctrl+←/→, Ctrl+Backspace), double-click word (Monaco defaults; vim `w` `b` `e`) | done | `editor_test`: the mouse, and what is typed |
 | R7 | Auto-closing pairs and auto-surround | done | `editor_test`: what is typed, and the next one that is the same |
-| R8 | Auto-indent on Enter, Python indent after `:` | done | `editor_test`: what is typed, and the next one that is the same |
+| R8 | Auto-indent on Enter, Python indent after `:` | done | `editor_test`: what is typed, the next one that is the same, and with the keys of Vim |
 | R9 | Toggle line comment | done | `editor_test`: what is typed, and the next one that is the same |
 | R10 | Indent/outdent selection, Tab key (mobile Tab: `MobileEditorControls.tsx:122`) | done | `editor_test`: Tab and Shift+Tab over a selection, also of 50,000 lines |
 | R11 | Multi-cursor (Alt+click, Ctrl+Alt+↑/↓) | done | `editor_test`: the mouse (Alt), and the clipboard (Ctrl+Alt+Up) |
@@ -158,7 +158,7 @@ The source of its self-test has 207 of them. The {} are filled in when it runs.
 | C21 | highlights follow the edit | done | `editor_test`: what is typed |
 | C22 | auto-close inserts the pair | done | `editor_test`: what is typed |
 | C23 | typing over the closing bracket | done | `editor_test`: what is typed |
-| C24 | Enter indents after ':' | done | `editor_test`: what is typed |
+| C24 | Enter indents after ':' | done | `editor_test`: what is typed, also with the keys of Vim |
 | C25 | Backspace | done | `editor_test`: what is typed |
 | C26 | Ctrl+Backspace deletes a word | done | `editor_test`: what is typed |
 | C27 | Ctrl+Z undoes | done | `editor_test`: what is typed |

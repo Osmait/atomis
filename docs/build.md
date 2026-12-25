@@ -10,12 +10,12 @@ They are copies in `deps/`, which git ignores. Each one is a commit of a reposit
 | Folder | Commit | Version |
 | --- | --- | --- |
 | `deps/gpuzi` | `b6ca7cd` of `../gpuzi` | 0.6.0 |
-| `deps/blinky` | `791b61a2f0b10ec7648543b7f280b56ff2b13093`, `main` of `../editor-core` | 0.8.0 |
+| `deps/blinky` | `0ddb24e6196fd347a9a9a7e86bd624111400cbde`, `main` of `../editor-core` | 0.8.0 |
 
 ```sh
 mkdir -p deps/gpuzi deps/blinky
 git -C ../gpuzi archive b6ca7cd | tar -x -C deps/gpuzi
-git -C ../editor-core archive 791b61a2f0b10ec7648543b7f280b56ff2b13093 | tar -x -C deps/blinky
+git -C ../editor-core archive 0ddb24e6196fd347a9a9a7e86bd624111400cbde | tar -x -C deps/blinky
 ```
 
 Nobody changes what is in `deps/`. What they lack is in `gaps.md`.
