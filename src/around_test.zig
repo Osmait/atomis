@@ -327,3 +327,39 @@ test "to clear a workspace, somebody has to say yes" {
     try stage.press("enter");
     try testing.expect(!stage.sees("Load the demo workspace?"));
 }
+
+test "a run is followed through an edit, and a choice of another device is seen" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", program }});
+    defer stage.deinit();
+    try says(&stage, &a_run);
+    try stage.press("ctrl+home");
+    try stage.press("enter");
+    try stage.press("enter");
+    // The tests that failed opened over the output.
+    try stage.press("ctrl+t");
+    // It was the second line, and now it is the fourth one.
+    try stage.clicks("hello");
+    try testing.expectEqual(3, stage.model().cursor_position().line);
+    try says(&stage, &.{
+        \\{"type":"preferences.changed","origin":"another","preferences":{"atomis.value-fmt.v1":"hex"}}
+        ,
+    });
+    try stage.expect_seen("0x2A : int ×2");
+}
+
+test "another size of the letters" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one = 1\n" }});
+    defer stage.deinit();
+    const before = .{ stage.model().letter, look.now.row };
+    try stage.press("ctrl+,");
+    try stage.clicks("Appearance");
+    try stage.clicks("18");
+    try stage.press("escape");
+    try testing.expect(stage.model().letter > before[0]);
+    // As in Atomis: 11 more than the letters.
+    try testing.expectEqual(29, look.now.row);
+    try testing.expectEqual(18, stage.client.preferences.now.appearance.size);
+    look.use(look.palette_of(look.now.p.id), 13, 0, false);
+}

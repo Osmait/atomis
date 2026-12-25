@@ -270,6 +270,8 @@ test "a workspace and the choices are there the next time" {
     try write_file(stage.client, "main.py", "print('kept')\n");
     stage.client.preferences.now.format = .hex;
     stage.client.choose(.format);
+    stage.client.preferences.now.vim = false;
+    stage.client.choose(.vim);
     // It ends before the choices have their time to go.
     stage.client.destroy();
     stage.client = try stage.open();
@@ -278,6 +280,7 @@ test "a workspace and the choices are there the next time" {
     try testing.expectEqualStrings("Of the test", client.session.?.made.value.workspace.?.name);
     try testing.expectEqualStrings("print('kept')\n", client.session.?.find("main.py").?.source);
     try testing.expectEqual(.hex, client.preferences.now.format);
+    try testing.expect(!client.preferences.now.vim);
     client.list_workspaces();
     try stage.wait("the list", struct {
         fn f(own: *Client) bool {

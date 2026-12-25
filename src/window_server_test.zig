@@ -568,6 +568,24 @@ test "an error of Python is where its letter is, after an accent and a face" {
     }
 }
 
+test "a session with two languages runs the one of the file that is seen" {
+    try places.takes("window_run");
+    var stage: Stage = undefined;
+    try stage.init("window-two");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.seed(&.{ .language = .py, .files = &.{
+        .{ .path = "main.py", .source = "print('from python')\n" },
+        .{ .path = "main.c", .source = "#include <stdio.h>\nint main(void) {\n    puts(\"from c\");\n    return 0;\n}\n" },
+    } });
+    try stage.wait_for("from python");
+    try stage.wait(is_finished);
+    try own.clicks("main.c");
+    try own.press("ctrl+enter");
+    try stage.wait_for("from c");
+    try own.expect_seen("$ clang main.c && ./a.out");
+}
+
 test "a value that is chosen by hand is followed, and the program runs again" {
     try places.takes("window_run");
     var stage: Stage = undefined;
