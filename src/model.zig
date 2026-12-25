@@ -33,6 +33,8 @@ const colour_lines_in_step = 200;
 /// While the screen has no colours yet, it goes on for so long after each frame.
 const colour_ns_after_frame = 4 * std.time.ns_per_ms;
 const guides_max = 4_096;
+/// The longest selection whose other places are shown.
+pub const chosen_max = 200;
 /// The first look of the brackets that have a pair, one for each colour. They go after the ones of
 /// `find.zig` and `help.zig`.
 pub const look_pair = 16;
@@ -195,6 +197,7 @@ pub const Model = struct {
         view.settings.wide = 2 * view.settings.narrow;
         view.settings.control = view.settings.narrow;
         view.settings.wrap = c.BLK_WRAP_OFF;
+        view.settings.whitespace = c.BLK_WHITESPACE_SELECTED;
         view.settings.colour_lines = colour_lines_in_frame;
         model.settings = view.settings;
         try check(c.blk_view_create(&view, &model.view));
@@ -772,6 +775,25 @@ pub const Model = struct {
     }
 
     /// The lines that show how deep the text of a frame is, by row, until the next ones.
+    /// The marks beside the scroll bar, for as many pixels.
+    pub fn ruler_marks(model: *Model, height: u32, room: []c.blk_ruler_mark) []const c.blk_ruler_mark {
+        const count = c.blk_view_ruler(model.view, @max(height, 1), 4, room.ptr, @intCast(room.len));
+        return room[0..@min(count, room.len)];
+    }
+
+    /// The text of the main selection, if other ones like it may be shown: some letters of one line.
+    pub fn chosen_text(model: *Model, room: *[chosen_max]u8) []const u8 {
+        const main = model.selected()[0];
+        const start = @min(main.anchor, main.cursor);
+        const size = @max(main.anchor, main.cursor) - start;
+        if (size == 0 or size > room.len) return "";
+        var count: u64 = 0;
+        if (c.blk_text_read(c.blk_document_text(model.document), start, room, size, &count) != c.BLK_OK) return "";
+        const text = room[0..@intCast(count)];
+        const is_blank = std.mem.trim(u8, text, " \t").len == 0;
+        return if (is_blank or std.mem.findScalar(u8, text, '\n') != null) "" else text;
+    }
+
     pub fn guides_of(model: *Model, made: *const c.blk_frame) []const c.blk_guide {
         if (made.rows_count == 0) return &.{};
         var guides = sized(c.blk_guides);

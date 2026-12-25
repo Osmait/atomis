@@ -486,7 +486,7 @@ pub const Help = struct {
         options.decoration = .{
             .look = if (severity == 4) look_error else look_warning,
             .order = @intCast(severity),
-            .paint = c.BLK_PAINT_TEXT,
+            .paint = c.BLK_PAINT_TEXT | c.BLK_PAINT_RULER,
             .flags = c.BLK_DECORATION_IS_PROBLEM,
         };
         var mark: c.blk_mark = undefined;

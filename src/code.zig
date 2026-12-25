@@ -841,6 +841,9 @@ pub const Code = struct {
         var marks_room: [vim_zig.matches_max]vim_zig.Mark = undefined;
         const caret = code.caret_of_vim();
         const sought = if (code.data.vim) |vim| vim.letter_sought(model) else 0;
+        var chosen_room: [model_zig.chosen_max]u8 = undefined;
+        // In Visual mode the letter of the cursor is selected too, and the editor does not know it.
+        const chosen = model.chosen_text(&chosen_room);
         const marks = code.marks_of_vim(@intCast(range.first), @intCast(range.end), &marks_room);
         // The list describes some rows more than the ones that are seen. All of them are in one frame
         // unless they are too many for it.
@@ -860,6 +863,7 @@ pub const Code = struct {
             row.caret = caret;
             row.marks = marks;
             row.sought = sought;
+            row.chosen = chosen;
             const start = next;
             for (frame.rows[0..frame.rows_count], 0..) |*one, index| {
                 if (one.row < start or one.row != next or one.row >= range.end) continue;
@@ -881,12 +885,33 @@ pub const Code = struct {
             context.next_frame();
         }
         builder.close();
+        if (is_ready) try add_ruler_marks(model, builder, size[1]);
         if (is_ready) try code.add_sticky(context, builder);
         if (is_ready) try code.add_peek(context, builder, size);
         if (is_ready) try code.add_popup(context, builder, size);
         if (code.state.has_menu) try code.add_menu(context, builder, size);
         if (is_ready) try code.add_arguments(context, builder);
         builder.close();
+    }
+
+    /// Beside the scroll bar: where the errors are in the whole text, and what a search found.
+    fn add_ruler_marks(model: *Model, builder: *gpuzi.Builder, height: f32) !void {
+        var room: [256]c.blk_ruler_mark = undefined;
+        for (model.ruler_marks(@intFromFloat(@max(height, 1)), &room)) |*one| {
+            const color = switch (one.look) {
+                help_zig.look_error => look.now.p.red,
+                help_zig.look_warning => look.now.p.yellow,
+                find_zig.look_match => look.now.match,
+                find_zig.look_current => look.now.match_current,
+                else => continue,
+            };
+            try builder.leaf(.{ .fill = color, .style = .{
+                .position = .absolute,
+                .inset = .{ .right = .{ .points = 0 }, .top = .{ .points = top_space + @as(f32, @floatFromInt(one.part.from)) } },
+                .width = .{ .points = 6 },
+                .height = .{ .points = @floatFromInt(one.part.to - one.part.from) },
+            } });
+        }
     }
 
     fn caret_of_vim(code: *const Code) ?Caret {
@@ -1082,6 +1107,8 @@ const Row = struct {
     marks: []const vim_zig.Mark = &.{},
     /// The letter of `f` and the others, which is seen wherever it is.
     sought: u21 = 0,
+    /// What is selected, to show the others that are the same.
+    chosen: []const u8 = "",
     /// How far the text is moved to the left, and how much of it is seen.
     left: f32 = 0,
     room: f32 = 0,
@@ -1129,7 +1156,9 @@ const Row = struct {
         try row.add_guides(builder);
         try row.add_marks(builder);
         try row.add_marks_of_vim(builder);
+        if (row.chosen.len > 0) try row.add_same(builder);
         try row.add_selections(builder);
+        try row.add_blanks(builder);
         try row.add_letters(builder);
         if (row.sought != 0) try row.add_sought(builder);
         try row.add_problems(builder);
@@ -1344,6 +1373,31 @@ const Row = struct {
             // The line break is selected too.
             if (one.row_flags & c.BLK_ROW_ENDS == 0) end += row.letter;
             if (end > start) try row.add_box(builder, start, end - start, look.now.p.surface1);
+        }
+    }
+
+    /// The others that are the same as what is selected, in big letters or small ones.
+    fn add_same(row: *const Row, builder: *gpuzi.Builder) !void {
+        const text_of = row.text();
+        var at, const last = row.bytes_seen();
+        while (std.ascii.findIgnoreCasePos(text_of[0..last], at, row.chosen)) |found| {
+            at = @intCast(found + row.chosen.len);
+            const x = row.x_of(@intCast(found));
+            try row.add_box(builder, x, row.x_of(at) - x, look.now.p.surface0);
+        }
+    }
+
+    /// The blanks that are selected.
+    fn add_blanks(row: *const Row, builder: *gpuzi.Builder) !void {
+        for (row.frame.pieces[row.own().pieces..][0..row.own().pieces_count]) |piece| {
+            if (piece.flags & c.BLK_PIECE_BLANKS == 0) continue;
+            for (piece.range.start..piece.range.end) |index| {
+                const place: u32 = @intCast(index);
+                const x = row.x_of(place);
+                if (x < row.left or x > row.left + row.room) continue;
+                const is_tab = row.text()[index] == '\t';
+                try add_text(builder, x - row.left + if (is_tab) 0 else (row.x_of(place + 1) - x - row.letter) / 2, if (is_tab) "→" else "·", &.{}, text_style(look.now.p.dim));
+            }
         }
     }
 

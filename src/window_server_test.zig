@@ -94,6 +94,20 @@ test "a file runs, and its output, its values and its error are seen" {
     try own.write("Goprint(1/0)");
     try own.press("escape");
     try stage.wait_for("error");
+    // `:w` and `ZZ` run it again.
+    for ([_][]const u8{ ":w", "ZZ" }) |keys| {
+        const before = own.client.run.version;
+        const id = try gpa.dupe(u8, own.client.run.id.items);
+        defer gpa.free(id);
+        try own.write(keys);
+        if (keys[0] == ':') try own.press("enter");
+        const last = own.client.now() + 20_000;
+        while (std.mem.eql(u8, id, own.client.run.id.items) or !is_finished(own.client)) {
+            if (own.client.now() > last) return error.TooLate;
+            try stage.step();
+        }
+        try testing.expect(own.client.run.version >= before);
+    }
     try own.press("ctrl+j");
     try testing.expect(!own.sees("Show tests"));
     try own.press("ctrl+j");
@@ -325,6 +339,12 @@ test "clangd: what a name is, where it is, its other names, proposals, hints, fi
     try wait_server(&stage, has_no_problems);
     try own.write("4Gcc  int   total=add( 1,2 );");
     try own.press("ctrl+s");
+    try own.expect_seen("NORMAL");
+    try wait_text(&stage, "int total = add(1, 2);");
+    // It is one step, and `=` does the same with what is selected.
+    try own.write("u");
+    try testing.expect(try has_text(&stage, "  int   total=add( 1,2 );"));
+    try own.write("4GV=");
     try own.expect_seen("NORMAL");
     try wait_text(&stage, "int total = add(1, 2);");
 }

@@ -424,3 +424,76 @@ test "Vim: one that is off lets the keys write" {
     try expect_text(stage.model(), "dda\n");
     try testing.expect(!stage.sees("NORMAL"));
 }
+
+fn wide_in(stage: *Stage, color: gpuzi.Color) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| count += @intFromBool(shape.kind != .letter and shape.bounds[2] > 3 and std.meta.eql(shape.color, color));
+    return count;
+}
+
+test "the marks of a selection, of the brackets and beside the scroll bar" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "Total = total\n(a  b)\nif total:\n    if a:\n        b\n" }});
+    defer stage.deinit();
+    const p = &look.now.p;
+    // Two that are the same as the word that is selected, and the word itself under its selection.
+    const same = boxes_in(&stage, p.surface0);
+    try stage.waits(900);
+    try click(&stage, 0, 9.1);
+    try click(&stage, 0, 9.1);
+    try expect_selected(&stage, 8, 13);
+    try testing.expectEqual(same + 3, boxes_in(&stage, p.surface0));
+    // The brackets of the cursor, both of them.
+    try stage.waits(900);
+    try click(&stage, 2, 0.1);
+    try stage.run(&.{});
+    // The guides of the block of the cursor have the same colour, and are one pixel wide.
+    try testing.expectEqual(0, wide_in(&stage, p.surface1));
+    try testing.expect(boxes_in(&stage, p.surface1) >= 1);
+    try stage.waits(900);
+    try click(&stage, 1, 0.1);
+    try stage.run(&.{});
+    try testing.expectEqual(2, wide_in(&stage, p.surface1));
+    // The blanks that are selected are seen.
+    const before = letters(&stage);
+    try stage.waits(900);
+    try click(&stage, 1, 2.1);
+    try stage.run(&.{});
+    try stage.press("shift+right");
+    try stage.press("shift+right");
+    try testing.expectEqual(before + 2, letters(&stage));
+    // What is found has a mark beside the bar too, and the guides are down the blocks.
+    const marks = boxes_in(&stage, look.now.match);
+    try stage.press("ctrl+f");
+    try stage.press("ctrl+a");
+    try stage.write("a:");
+    for (0..3) |_| try stage.run(&.{});
+    try testing.expectEqual(1, stage.model().find.state().count);
+    try testing.expectEqual(marks + 2, boxes_in(&stage, look.now.match) + boxes_in(&stage, look.now.match_current));
+}
+
+test "Vim: groups in a replacement, marks, the word under the cursor, all the folds, and a letter that is sought" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.zig", "fn a() void {\n    if (b) {\n        c(a);\n    }\n}\nconst a = 1;\n");
+    defer stage.deinit();
+    const rows = stage.model().rows_count();
+    try stage.write("zM");
+    try testing.expect(stage.model().rows_count() <= rows - 3);
+    try stage.write("zR");
+    try testing.expectEqual(rows, stage.model().rows_count());
+    try stage.write("ggmaG'a");
+    try testing.expectEqual(0, stage.model().cursor_position().line);
+    try stage.write("w*");
+    try testing.expectEqual(2, stage.model().cursor_position().line);
+    try stage.write("N");
+    try testing.expectEqual(0, stage.model().cursor_position().line);
+    try stage.write("0:noh");
+    try stage.press("enter");
+    const yellow = letters_in(&stage, look.now.p.yellow);
+    try stage.write("f)");
+    try stage.write("0f(");
+    try testing.expect(letters_in(&stage, look.now.p.yellow) >= yellow);
+    try stage.write("G0k:s/\\(const\\) \\(a\\)/\\2 \\1/");
+    try stage.press("enter");
+    try testing.expect(try has(&stage, "}\na const = 1;"));
+}

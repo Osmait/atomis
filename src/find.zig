@@ -28,13 +28,13 @@ pub const Find = struct {
         options.text_bytes_max = bytes_max;
         options.allocator = model_zig.allocator;
         options.selections_max = model_zig.cursors_max;
-        const paint: u16 = c.BLK_PAINT_BACK;
+        const paint: u16 = c.BLK_PAINT_BACK | c.BLK_PAINT_RULER;
         options.looks.match = .{ .look = look_match, .paint = paint };
         options.looks.current = .{ .look = look_current, .order = 1, .paint = paint };
         options.looks.scope = .{
             .look = look_scope,
             .order = -1,
-            .paint = paint,
+            .paint = c.BLK_PAINT_BACK,
             .flags = c.BLK_DECORATION_WHOLE_LINE,
         };
         try model_zig.check(c.blk_finding_create(&options, &find.finding));
