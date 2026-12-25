@@ -527,3 +527,30 @@ test "Vim: groups in a replacement, marks, the word under the cursor, all the fo
     try stage.press("enter");
     try testing.expect(try has(&stage, "}\na const = 1;"));
 }
+
+/// The memory of this process that no other one has, in bytes.
+fn memory_own() !u64 {
+    var room: [4096]u8 = undefined;
+    const seen = try std.Io.Dir.cwd().readFile(std.testing.io, "/proc/self/smaps_rollup", &room);
+    const name = "Private_Dirty:";
+    const start = (std.mem.find(u8, seen, name) orelse return error.Unknown) + name.len;
+    const end = std.mem.findScalarPos(u8, seen, start, 'k') orelse return error.Unknown;
+    return 1024 * try std.fmt.parseInt(u64, std.mem.trim(u8, seen[start..end], " "), 10);
+}
+
+test "a small file takes little memory" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const models = try std.testing.allocator.alloc(Model, 8);
+    defer std.testing.allocator.free(models);
+    // As in the window, one of them for all the files.
+    const languages = try @import("model.zig").create_languages();
+    defer @import("blinky").blk_languages_destroy(languages);
+    for (models) |*model| model.* = .{ .languages = languages };
+    defer for (models) |*model| model.close();
+    try models[0].open("a.cpp", "int one;\n");
+    const before = try memory_own();
+    for (models[1..]) |*model| try model.open("a.cpp", "int one;\n");
+    const each = (try memory_own() -| before) / (models.len - 1);
+    if (each > 3 << 20) std.debug.print("each file takes {d} KB\n", .{each >> 10});
+    try std.testing.expect(each <= 3 << 20);
+}

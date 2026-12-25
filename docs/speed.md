@@ -35,9 +35,10 @@ From the start of the process, with the messages of Wayland:
 
 ## Memory
 
-Just opened, the app has from 206 to 220 MB: 75 of its own, 118 of files that the system shares (the driver and the
-fonts), and 13 shared with the desktop. After some minutes of use with rust-analyzer it had 270 MB, 135 of its own. What
-grew was not looked at. The server has from 19 to 23 MB more, without the language servers.
+Just opened, the app has 103 MB as the system shares them out (PSS), and 53 that no other program has. With eight files
+open it has 122 and 74, so each file takes from 1 to 3 MB. It was 285 and 237 before the allocator of `model.zig` asked
+Linux for small pages: the system gave 2 MB for each byte that Blinky wrote, and each file took some 17 MB. A test says how
+much a small file may take. A long session with a language server was not measured again. The server has from 19 to 23 MB more, without the language servers.
 
 ## At rest
 

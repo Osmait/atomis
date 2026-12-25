@@ -1,5 +1,6 @@
 //! A file with its editor, its colours and its view. All that the window asks of Blinky is here.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("blinky");
 const grammars = @import("blinky_grammars");
 const Find = @import("find.zig").Find;
@@ -63,15 +64,30 @@ pub fn now_ns() u64 {
     return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
 }
 
+/// From so many bytes on, a block has its own pages of the system.
+const block_paged_min = 64 << 10;
+/// And from here on they may be of 2 MB, which are faster if most of them are used.
+const block_huge_min = 64 << 20;
+
+fn heap_of(size: u64) std.mem.Allocator {
+    return if (size < block_paged_min) std.heap.c_allocator else std.heap.page_allocator;
+}
+
 /// Not `alloc`, which fills what it gives in a safe build: Blinky reserves for the worst case and uses
-/// a small part, so the rest would become memory of the computer for nothing.
+/// a small part, so the rest would become memory of the computer for nothing. For the same reason the
+/// pages are small: with the ones of 2 MB, that Linux gives by itself, an empty file took 12 MB.
 fn allocate(_: ?*anyopaque, size: u64, _: u64) callconv(.c) ?*anyopaque {
-    return std.heap.c_allocator.rawAlloc(size, .@"64", @returnAddress());
+    const bytes = heap_of(size).rawAlloc(size, .@"64", @returnAddress()) orelse return null;
+    if (builtin.os.tag == .linux and size >= block_paged_min and size < block_huge_min) {
+        // It is only advice. A system without huge pages refuses it, and there is nothing to do.
+        _ = std.os.linux.madvise(bytes, size, std.os.linux.MADV.NOHUGEPAGE);
+    }
+    return bytes;
 }
 
 fn release(_: ?*anyopaque, memory: ?*anyopaque, size: u64, _: u64) callconv(.c) void {
     const bytes: [*]u8 = @ptrCast(memory orelse return);
-    std.heap.c_allocator.rawFree(bytes[0..size], .@"64", @returnAddress());
+    heap_of(size).rawFree(bytes[0..size], .@"64", @returnAddress());
 }
 
 pub const allocator: c.blk_allocator = .{ .context = null, .allocate = allocate, .release = release };
