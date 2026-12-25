@@ -228,6 +228,24 @@ test "a file with another name keeps its undo, unless it is of another language 
     try testing.expectEqualStrings("yb = 1\n", stage.client.session.?.find("d.md").?.source);
 }
 
+test "the way back goes to a file that has another name now" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "b.py", "one\ntwo\n" } });
+    defer stage.deinit();
+    const files = &stage.files;
+    try stage.clicks("b.py");
+    try stage.press("down");
+    files.leave_mark();
+    try files.rename("b.py", "d.py");
+    try files.open("main.py");
+    try testing.expect(files.go_back());
+    try testing.expectEqualStrings("d.py", files.current().path);
+    try testing.expectEqual(1, files.current().model.cursor_position().line);
+    // Only the last ones are kept.
+    for (0..100) |_| files.leave_mark();
+    try testing.expectEqual(64, files.trail.items.len);
+}
+
 test "each tab keeps its cursor" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", "one\ntwo\nthree\n" }, .{ "b.py", "b = 1\n" } });

@@ -48,7 +48,8 @@ pub const File = struct {
     }
 };
 
-const Step = struct { path: []const u8, place: u64 };
+/// A place to come back to. The name is its own, as it may live longer than the file.
+const Step = struct { path: []u8, place: u64 };
 
 pub const Files = struct {
     gpa: Allocator,
@@ -70,8 +71,6 @@ pub const Files = struct {
     /// How many files were opened up to now.
     opened: u32 = 0,
     trail: std.ArrayList(Step) = .empty,
-    /// The names of `trail`, which live longer than their files.
-    names: std.heap.ArenaAllocator,
     /// The keys of Vim, for all the files. Null for the usual ones.
     vim: ?Vim = null,
     /// `client.sessions` when the files were taken, and which session it was.
@@ -93,7 +92,7 @@ pub const Files = struct {
         blank.model.copied = copied;
         errdefer blank.model.close();
         try blank.model.open("", "");
-        return .{ .gpa = gpa, .client = client, .blank = blank, .copied = copied, .names = .init(gpa), .opened = 1 };
+        return .{ .gpa = gpa, .client = client, .blank = blank, .copied = copied, .opened = 1 };
     }
 
     pub fn deinit(files: *Files) void {
@@ -106,7 +105,6 @@ pub const Files = struct {
         files.gpa.destroy(files.copied);
         files.list.deinit(files.gpa);
         files.trail.deinit(files.gpa);
-        files.names.deinit();
         files.gpa.free(files.session_id);
         files.* = undefined;
     }
@@ -189,8 +187,8 @@ pub const Files = struct {
             if (server.*) |own| own.stop();
             server.* = null;
         }
+        for (files.trail.items) |mark| files.gpa.free(mark.path);
         files.trail.clearRetainingCapacity();
-        _ = files.names.reset(.retain_capacity);
     }
 
     pub fn step(files: *Files, is_next: bool) void {
@@ -287,6 +285,11 @@ pub const Files = struct {
         const session = &(files.client.session orelse return);
         try session.rename(path, other);
         files.client.flush();
+        for (files.trail.items) |*mark| if (std.mem.eql(u8, mark.path, path)) {
+            const own = try files.gpa.dupe(u8, other);
+            files.gpa.free(mark.path);
+            mark.path = own;
+        };
         const index = files.find(path) orelse return;
         const own = session.find(other) orelse return;
         const same = files.list.items[index];
@@ -498,16 +501,17 @@ pub const Files = struct {
         if (files.is_empty()) return;
         const one = files.current();
         const step_now: Step = .{
-            .path = files.names.allocator().dupe(u8, one.path) catch return,
+            .path = files.gpa.dupe(u8, one.path) catch return,
             .place = one.model.selected()[0].cursor,
         };
-        if (files.trail.items.len == trail_max) _ = files.trail.orderedRemove(0);
-        files.trail.append(files.gpa, step_now) catch {};
+        if (files.trail.items.len == trail_max) files.gpa.free(files.trail.orderedRemove(0).path);
+        files.trail.append(files.gpa, step_now) catch files.gpa.free(step_now.path);
     }
 
     /// False if there is no place to go back to.
     pub fn go_back(files: *Files) bool {
         while (files.trail.pop()) |mark| {
+            defer files.gpa.free(mark.path);
             files.open(mark.path) catch continue;
             files.go_to(mark.place);
             return true;
