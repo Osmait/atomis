@@ -175,6 +175,7 @@ pub const Vim = struct {
     pub fn start() !Vim {
         var options = sized(c.blk_vim_options);
         options.windows_max = windows_max;
+        options.flags = c.BLK_VIM_CLOSES_PAIRS;
         options.allocator = model_zig.allocator;
         var engine: ?*c.blk_vim = null;
         try model_zig.check(c.blk_vim_create(&options, &engine));

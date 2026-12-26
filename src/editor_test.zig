@@ -503,15 +503,30 @@ test "Vim: a new line has the indentation of the language and of the file" {
 
 test "Vim: a bracket that closes goes back" {
     var stage: Stage = undefined;
-    try vim_stage(&stage, "main.cpp", "");
+    try vim_stage(&stage, "main.cpp", "int f() {");
     defer stage.deinit();
-    try stage.write("iint f() {");
-    try stage.press("enter");
-    try stage.write("a;");
+    try stage.write("oa;");
     try stage.press("enter");
     try stage.write("}");
     try stage.press("escape");
     try expect_text(stage.model(), "int f() {\n    a;\n}");
+}
+
+test "Vim: what opens closes by itself" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.cpp", "");
+    defer stage.deinit();
+    try stage.write("if(\"a");
+    try expect_text(stage.model(), "f(\"a\")");
+    try stage.write("\");");
+    try expect_text(stage.model(), "f(\"a\");");
+    try stage.write("[");
+    try stage.press("backspace");
+    try expect_text(stage.model(), "f(\"a\");");
+    try stage.write("{");
+    try stage.press("enter");
+    try stage.write("b");
+    try expect_text(stage.model(), "f(\"a\");{\n    b\n}");
 }
 
 test "Vim: one that is off lets the keys write" {
