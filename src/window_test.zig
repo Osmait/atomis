@@ -316,6 +316,32 @@ fn with_vim(stage: *Stage, files: []const [2][]const u8) !void {
     try stage.expect_seen("NORMAL");
 }
 
+test "what is typed after : and / is seen without the bar of the state too" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "one two\n" }});
+    defer stage.deinit();
+    for ([_]bool{ true, false }) |has_bar| {
+        stage.client.preferences.now.chrome.statusBar = has_bar;
+        try stage.hears();
+        try testing.expectEqual(has_bar, stage.sees("NORMAL"));
+        try stage.write("/two");
+        try stage.expect_seen("two");
+        try stage.press("escape");
+        try testing.expect(!stage.sees("two"));
+        try stage.write(":nothing");
+        try stage.expect_seen("nothing");
+        try stage.press("enter");
+        try stage.expect_seen("E492: Not an editor command: nothing");
+        // Over the text it goes with the next key, and in the bar it stays, as in Vim.
+        try stage.write("l");
+        try testing.expectEqual(has_bar, stage.sees("E492: Not an editor command: nothing"));
+        try stage.write("qa");
+        try stage.expect_seen("@a");
+        try stage.write("q");
+        try testing.expect(!stage.sees("@a"));
+    }
+}
+
 test "nothing is written while another workspace is on its way" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{.{ "main.py", "one\n" }});

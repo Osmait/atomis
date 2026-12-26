@@ -171,6 +171,8 @@ pub const Vim = struct {
     is_out: bool = false,
     /// The letter that `f`, `t` and the others went to, while only `;` and `,` came after it.
     sought: u21 = 0,
+    /// It said something with the last key. The state keeps the message until there is another one.
+    has_said: bool = false,
 
     pub fn start() !Vim {
         var options = sized(c.blk_vim_options);
@@ -258,6 +260,7 @@ pub const Vim = struct {
             if (vim.state(model)) |now| now.mode == c.BLK_VIM_NORMAL else false;
         var is_unused: u32 = 0;
         if (which != ';' and which != ',') vim.sought = 0;
+        vim.has_said = false;
         _ = c.blk_vim_key(vim.engine, window, which, now_ms, &is_unused);
         return if (is_unused == 1) .unused else .used;
     }
@@ -313,6 +316,7 @@ pub const Vim = struct {
         while (c.blk_vim_event_next(vim.engine, &event) == c.BLK_OK) {
             if (event.kind == c.BLK_VIM_EVENT_REQUEST) return event;
             if (event.kind == c.BLK_VIM_EVENT_FIND) vim.sought = @truncate(event.letter);
+            if (event.kind == c.BLK_VIM_EVENT_MESSAGE) vim.has_said = true;
             if (event.kind == c.BLK_VIM_EVENT_BELL and vim.is_back) vim.is_out = true;
         }
         return null;

@@ -247,6 +247,34 @@ fn add_line_of_vim(builder: *gpuzi.Builder, now: *const c.blk_vim_state) !void {
     builder.close();
 }
 
+/// What Vim has to show when nothing is below everything: the line that is typed, the macro that is
+/// recorded and what it says, until the next key. It is over the text, so nothing moves when it comes.
+pub fn add_vim_alone(page: *const Page, builder: *gpuzi.Builder) !void {
+    const p = &look.now.p;
+    const files = page.data.files;
+    const vim = if (files.vim) |*own| own else return;
+    const now = vim.state(&files.current().model) orelse return;
+    const message = if (vim.has_said) vim_zig.slice_of(now.message) else "";
+    const is_typing = now.mode == c.BLK_VIM_COMMAND_LINE;
+    if (!is_typing and now.recording == 0 and message.len == 0) return;
+    try builder.open(.{ .style = .{
+        .position = .absolute,
+        .inset = .{ .left = .{ .points = 0 }, .right = .{ .points = 0 }, .bottom = .{ .points = 0 } },
+        .direction = .row,
+        .align_items = .center,
+    }, .fill = p.mantle, .clips = true });
+    try builder.leaf(.{ .style = .{ .width = .{ .points = 4 }, .shrink = 0 } });
+    try add_line_of_vim(builder, &now);
+    if (!is_typing and message.len > 0) {
+        const color = if (now.message_level == c.BLK_VIM_FAILS) p.red else p.text;
+        var fills = ui.fills;
+        fills.min_height = .auto;
+        fills.padding = ui.edges(5, 10);
+        try builder.leaf(.{ .style = fills, .text = .{ .bytes = message, .style = look.cut(look.words(12, color)) } });
+    }
+    builder.close();
+}
+
 // Zen ---------------------------------------------------------------------------------------------
 
 /// The colour of how the last run went.

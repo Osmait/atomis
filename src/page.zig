@@ -2130,7 +2130,8 @@ pub const Page = struct {
         }
         builder.close();
         builder.close();
-        if (!layout.zen and client.preferences.now.chrome.statusBar) try bars.add_state(page, context, builder);
+        const has_state = !layout.zen and client.preferences.now.chrome.statusBar;
+        if (has_state) try bars.add_state(page, context, builder) else try bars.add_vim_alone(page, builder);
         if (layout.zen) try bars.add_pill(page, context, builder);
         switch (page.state.menu) {
             .none, .method => {},
