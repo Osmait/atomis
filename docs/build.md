@@ -9,13 +9,13 @@ They are copies in `deps/`, which git ignores. Each one is a commit of a reposit
 
 | Folder | Commit | Version |
 | --- | --- | --- |
-| `deps/gpuzi` | `b6ca7cd` of `../gpuzi` | 0.6.0 |
-| `deps/blinky` | `a3a13ada`, `main` of `../editor-core` | 0.8.0 |
+| `deps/gpuzi` | `ebe0c78`, `main` of `../gpuzi` | 0.8.0 |
+| `deps/blinky` | `353b6cea` of `../editor-core` | 0.8.0 |
 
 ```sh
 mkdir -p deps/gpuzi deps/blinky
-git -C ../gpuzi archive b6ca7cd | tar -x -C deps/gpuzi
-git -C ../editor-core archive a3a13ada | tar -x -C deps/blinky
+git -C ../gpuzi archive ebe0c78 | tar -x -C deps/gpuzi
+git -C ../editor-core archive 353b6cea | tar -x -C deps/blinky
 ```
 
 Nobody changes what is in `deps/`. What they lack is in `gaps.md`.

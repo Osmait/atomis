@@ -145,6 +145,17 @@ test "what is typed: pairs, indentation, deleting, undo and moving" {
     try expect_selected(&stage, 0, end_of(&stage));
 }
 
+test "what helps to write a word stays where the word starts" {
+    var stage: Stage = undefined;
+    try stage.offline("zig", &.{.{ "src/main.zig", "ab std.debug.pri(x)\n" }});
+    defer stage.deinit();
+    const model = stage.model();
+    // One row for each place: after a blank, in a word, at its end, and after a point.
+    for ([_][2]u64{ .{ 0, 0 }, .{ 1, 0 }, .{ 2, 0 }, .{ 3, 3 }, .{ 6, 3 }, .{ 7, 7 }, .{ 12, 7 }, .{ 13, 13 }, .{ 16, 13 }, .{ 17, 17 } }) |row| {
+        try testing.expectEqual(row[1], model.start_of_written(row[0]));
+    }
+}
+
 test "going down keeps the column, and a page goes down" {
     const text = try repeated("1234567890\n12\n", 200, "");
     defer gpa.free(text);

@@ -909,6 +909,15 @@ pub const Model = struct {
         return box;
     }
 
+    /// Where the word that is written there starts, or that place if there is none before it, or if
+    /// it started in the row above. What helps to write a word stays there while it gets longer.
+    pub fn start_of_written(model: *Model, place: u64) u64 {
+        var word: c.blk_range = undefined;
+        if (c.blk_editor_word(model.editor, place, &word) != c.BLK_OK) return place;
+        if (word.start >= place or word.end < place) return place;
+        return if (model.box_of(word.start).top == model.box_of(place).top) word.start else place;
+    }
+
     /// The place under a pixel, counted from the start of the whole text.
     pub fn hit(model: *Model, x: f32, y: f64) c.blk_view_hit {
         var info = sized(c.blk_view_info);

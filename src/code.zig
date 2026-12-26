@@ -1011,14 +1011,15 @@ pub const Code = struct {
         });
     }
 
-    /// Below the cursor, or above it if it does not fit there.
+    /// Below what is written, or above it if it does not fit there. It stays in its column while a
+    /// word is written.
     fn add_popup(code: *const Code, context: *const Context, builder: *gpuzi.Builder, size: [2]f32) !void {
         const model = code.data.model;
         const high = Popup.height(model);
         if (high == 0) return;
         const scroll = context.scroll_of(code.list_key()) orelse return;
         const is_words = !model.help.is_open();
-        const box = model.box_of(if (is_words) model.help.words_place else model.selected()[0].cursor);
+        const box = model.box_of(if (is_words) model.help.words_place else model.start_of_written(model.selected()[0].cursor));
         const top: f32 = @floatCast(@as(f64, @floatFromInt(box.top)) - scroll[1]);
         if (top < 0 or top >= size[1]) return;
         const below = top + row_high();

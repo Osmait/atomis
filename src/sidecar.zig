@@ -118,11 +118,16 @@ pub const Sidecar = struct {
 /// Where Go, Rust, Python and Neovim put compilers and language servers. An app that the desktop starts
 /// may not have them in its `PATH`, and neither may a shell. What is there already goes before.
 fn places_of_programs(gpa: Allocator, names: *const std.process.Environ.Map) ![]u8 {
+    const usual = names.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin";
     var all: std.ArrayList(u8) = .empty;
     errdefer all.deinit(gpa);
-    try all.appendSlice(gpa, names.get("PATH") orelse "/usr/local/bin:/usr/bin:/bin");
-    const home = names.get("HOME") orelse return all.toOwnedSlice(gpa);
-    if (home.len == 0 or home[0] != '/') return all.toOwnedSlice(gpa);
+    const home = names.get("HOME") orelse "";
+    const has_home = home.len > 0 and home[0] == '/';
+    // Atomis needs that version of Zig, and the one of the system may be newer, so it goes first. A
+    // folder that is not there does nothing.
+    if (has_home) try all.print(gpa, "{s}/.local/share/zig-0.16:", .{home});
+    try all.appendSlice(gpa, usual);
+    if (!has_home) return all.toOwnedSlice(gpa);
     for ([_][]const u8{ "go/bin", ".cargo/bin", ".local/bin", ".local/share/nvim/mason/bin" }) |place| {
         try all.print(gpa, ":{s}/{s}", .{ home, place });
     }
@@ -250,12 +255,12 @@ test "one that ends before its port says why" {
     sidecar.stop();
 }
 
-test "the programs of the person are found, after the ones of the path" {
+test "the programs of the person are found after the ones of the path, and the Zig of Atomis before" {
     const gpa = std.testing.allocator;
     var names: std.process.Environ.Map = .init(gpa);
     defer names.deinit();
     for ([_][3][]const u8{
-        .{ "/usr/bin", "/home/one", "/usr/bin:/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
+        .{ "/usr/bin", "/home/one", "/home/one/.local/share/zig-0.16:/usr/bin:/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
         .{ "/usr/bin", "", "/usr/bin" },
     }) |case| {
         try names.put("PATH", case[0]);

@@ -28,8 +28,8 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 
 It was not changed. What was seen, and what this app does:
 
-- **Zig sessions do not run here.** The server wants Zig 0.16 and this computer has 0.17.1. The app says it, and lets
-  somebody edit.
+- **Zig sessions need Zig 0.16.** The server takes no other, and the one of a system may be newer. The app looks first in
+  `~/.local/share/zig-0.16`. Without it, it says so and lets somebody edit.
 - **Inside a session rust-analyzer does not know the macros of the library**, such as `vec!`, so what they give has no
   hints. The same program outside of the session has them. Everything else that was asked works.
 - **TypeScript has no language server here**: `typescript-language-server` is not installed. Its files have no help, and
