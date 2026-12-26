@@ -280,7 +280,10 @@ pub const Vim = struct {
     pub fn letter_sought(vim: *Vim, model: *const Model) u21 {
         if (vim.sought == 0) return 0;
         const now = vim.state(model) orelse return 0;
-        return if (now.mode == c.BLK_VIM_NORMAL) vim.sought else 0;
+        return switch (now.mode) {
+            c.BLK_VIM_NORMAL, c.BLK_VIM_VISUAL, c.BLK_VIM_VISUAL_LINE, c.BLK_VIM_VISUAL_BLOCK => vim.sought,
+            else => 0,
+        };
     }
 
     /// Whether a key is on its own: Normal mode, with no other one before it that waits.

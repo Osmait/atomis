@@ -614,6 +614,37 @@ test "Vim: groups in a replacement, marks, the word under the cursor, all the fo
     try testing.expect(try has(&stage, "}\na const = 1;"));
 }
 
+/// As high as a row: not the lines under the letters, nor the name of the mode.
+fn boxes_sought(stage: *Stage) u32 {
+    var count: u32 = 0;
+    for (stage.app.shown()) |shape| {
+        const is_box = shape.kind != .letter and shape.bounds[3] == @as(f32, @floatFromInt(look.now.row));
+        count += @intFromBool(is_box and std.meta.eql(shape.color, look.now.p.yellow));
+    }
+    return count;
+}
+
+test "Vim: where `;` can go has a box, in Visual mode too, and it is gone with the next key" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.zig", "const a = 1; // aXbXcXd\n// X and X\n");
+    defer stage.deinit();
+    const before = boxes_sought(&stage);
+    // Three in the line, and the cursor is over one of them.
+    try stage.write("fX");
+    try testing.expectEqual(before + 2, boxes_sought(&stage));
+    try stage.write(";");
+    try testing.expectEqual(before + 2, boxes_sought(&stage));
+    // `t` stays beside it, so all of them are seen.
+    try stage.write("0tX");
+    try testing.expectEqual(before + 3, boxes_sought(&stage));
+    try stage.write("l");
+    try testing.expectEqual(before, boxes_sought(&stage));
+    try stage.write("0vfX");
+    try testing.expectEqual(before + 2, boxes_sought(&stage));
+    try stage.press("escape");
+    try testing.expectEqual(before, boxes_sought(&stage));
+}
+
 test "the edits of a server: one step of undo, and the cursor comes back" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{.{ "main.py", "a = 1\nprint(a)\n" }});

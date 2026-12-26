@@ -843,6 +843,7 @@ pub const Code = struct {
         var marks_room: [vim_zig.matches_max]vim_zig.Mark = undefined;
         const caret = code.caret_of_vim();
         const sought = if (code.data.vim) |vim| vim.letter_sought(model) else 0;
+        const sought_line = if (sought != 0) code.line_of_vim() else null;
         var chosen_room: [model_zig.chosen_max]u8 = undefined;
         // In Visual mode the letter of the cursor is selected too, and the editor does not know it.
         const chosen = model.chosen_text(&chosen_room);
@@ -865,6 +866,7 @@ pub const Code = struct {
             row.caret = caret;
             row.marks = marks;
             row.sought = sought;
+            row.sought_line = sought_line;
             row.chosen = chosen;
             const start = next;
             for (frame.rows[0..frame.rows_count], 0..) |*one, index| {
@@ -920,6 +922,12 @@ pub const Code = struct {
         const vim = code.data.vim orelse return null;
         const now = vim.state(code.data.model) orelse return null;
         return .{ .box = code.data.model.box_of(now.cursor), .shape = now.cursor_shape, .mode = now.mode };
+    }
+
+    fn line_of_vim(code: *const Code) ?u32 {
+        const vim = code.data.vim orelse return null;
+        const now = vim.state(code.data.model) orelse return null;
+        return @intCast(code.data.model.position_of(now.cursor).line);
     }
 
     /// What the search of Vim found in some rows.
@@ -1110,6 +1118,8 @@ const Row = struct {
     marks: []const vim_zig.Mark = &.{},
     /// The letter of `f` and the others, which is seen wherever it is.
     sought: u21 = 0,
+    /// The line of the cursor: `;` and `,` go to no other one.
+    sought_line: ?u32 = null,
     /// What is selected, to show the others that are the same.
     chosen: []const u8 = "",
     /// How far the text is moved to the left, and how much of it is seen.
@@ -1461,21 +1471,24 @@ const Row = struct {
         }
     }
 
-    /// Each letter that `;` could go to, over itself with another colour. The one of the cursor is seen
-    /// already.
+    /// The letter that was sought, over itself. Where `;` and `,` can go it is in a box, and in the other
+    /// lines it only has another colour. The one of the cursor is seen already.
     fn add_sought(row: *const Row, builder: *gpuzi.Builder) !void {
         var room: [4]u8 = undefined;
         const letter = room[0 .. std.unicode.utf8Encode(row.sought, &room) catch return];
         if (letter[0] <= ' ') return;
         const text_of = row.text();
+        const is_near = row.sought_line == row.own().line;
+        const fill = if (is_near) look.now.p.yellow else look.now.editor;
+        const ink = if (is_near) look.now.editor else look.now.p.yellow;
         var at, const last = row.bytes_seen();
         while (std.mem.findPos(u8, text_of[0..last], at, letter)) |found| {
             at = @intCast(found + letter.len);
             const x = row.x_of(@intCast(found));
-            if (row.caret) |caret| if (caret.box.row == row.own().row and @as(f32, @floatFromInt(caret.box.left)) == x) continue;
-            const part: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(letter.len), .is_underlined = true, .family = look.family(.bold) };
-            try row.add_box(builder, x, row.x_of(at) - x, look.now.editor);
-            try add_text(builder, x - row.left, letter, &.{part}, text_style(look.now.p.yellow));
+            if (row.caret) |caret| if (caret.box.row == row.own().row and @abs(@as(f32, @floatFromInt(caret.box.left)) - x) < 1) continue;
+            const part: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(letter.len), .is_underlined = !is_near, .family = look.family(.bold) };
+            try row.add_box(builder, x, row.x_of(at) - x, fill);
+            try add_text(builder, x - row.left, letter, &.{part}, text_style(ink));
         }
     }
 
