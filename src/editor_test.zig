@@ -655,6 +655,15 @@ fn boxes_sought(stage: *Stage) u32 {
     return count;
 }
 
+/// Of the block of Vim, which is as high as a row and as wide as a letter: a button has its colour.
+fn caret_left(stage: *Stage) f32 {
+    for (stage.app.shown()) |shape| {
+        const is_box = shape.kind != .letter and shape.bounds[3] == @as(f32, @floatFromInt(look.now.row));
+        if (is_box and shape.bounds[2] < 2 * stage.model().letter and std.meta.eql(shape.color, look.now.caret_block)) return shape.bounds[0];
+    }
+    return -1;
+}
+
 test "Vim: `f` goes on in the other lines, and where `;` can go has a box, until the next key" {
     var stage: Stage = undefined;
     try vim_stage(&stage, "main.zig", "const a = 1; // aXbXcXd\n// X and X\n");
@@ -693,6 +702,11 @@ test "Vim: a hint of the server has no box for the letter of `f`, as no key goes
     // The cursor is over the first of the two that are in the text.
     try stage.write("fX");
     try testing.expectEqual(before + 1, boxes_sought(&stage));
+    // The cursor is over its letter, and not over the hint that goes before it.
+    try stage.write("08l");
+    const next = caret_left(&stage);
+    try stage.write("h");
+    try testing.expectApproxEqAbs(next - stage.model().letter, caret_left(&stage), 1);
 }
 
 test "the edits of a server: one step of undo, and the cursor comes back" {

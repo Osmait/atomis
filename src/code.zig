@@ -1279,7 +1279,7 @@ const Row = struct {
         for (row.marks) |mark| {
             const number = row.own().row;
             if (number < mark.row_first or number > mark.row_last) continue;
-            const start = if (number == mark.row_first) mark.left else Model.pixels(row.own().start_width);
+            const start = if (number == mark.row_first) row.past_hints(mark.left) else Model.pixels(row.own().start_width);
             const end = if (number == mark.row_last) mark.right else Model.pixels(row.own().width);
             const color = if (mark.is_current) look.now.match_current else look.now.match;
             if (end > start) try row.add_box(builder, start, end - start, color);
@@ -1289,7 +1289,7 @@ const Row = struct {
     fn add_caret(row: *const Row, builder: *gpuzi.Builder) !void {
         const caret = row.caret orelse return;
         if (caret.box.row != row.own().row or row.context == null) return;
-        const left: f32 = @floatFromInt(caret.box.left);
+        const left = row.caret_left(caret);
         const width = row.width_at(left);
         const color = look.now.caret_block;
         switch (caret.shape) {
@@ -1307,6 +1307,26 @@ const Row = struct {
             c.BLK_VIM_CURSOR_HIDDEN => {},
             else => try row.add_low_box(builder, left, width, if (caret.shape == c.BLK_VIM_CURSOR_HALF) row_high() / 2 else 3),
         }
+    }
+
+    /// A bar is between two letters, and anything else is over one.
+    fn caret_left(row: *const Row, caret: Caret) f32 {
+        const left: f32 = @floatFromInt(caret.box.left);
+        return if (caret.shape == c.BLK_VIM_CURSOR_BAR) left else row.past_hints(left);
+    }
+
+    /// Where the letter of a place starts: a hint of the server before it is not of it. The same place
+    /// if there are only hints until the end.
+    fn past_hints(row: *const Row, left: f32) f32 {
+        const pieces = row.frame.pieces[row.own().pieces..][0..row.own().pieces_count];
+        var piece: usize = 0;
+        for (row.letters) |one| {
+            if (Model.pixels(one.left) - left <= -1) continue;
+            while (piece < pieces.len and pieces[piece].range.end <= one.range.start) piece += 1;
+            const is_hint = piece < pieces.len and pieces[piece].range.start <= one.range.start and row.ink_of(pieces[piece]).is_hint;
+            if (!is_hint) return if (Model.pixels(one.left) - left < 1) left else Model.pixels(one.left);
+        }
+        return left;
     }
 
     /// Of the letter that starts there. After the last one it is the usual one.
@@ -1477,7 +1497,7 @@ const Row = struct {
             // A hint of the server is not in the text, and no key goes there.
             if (piece < pieces.len and pieces[piece].range.start <= found and row.ink_of(pieces[piece]).is_hint) continue;
             const x = row.x_of(@intCast(found));
-            if (row.caret) |caret| if (caret.box.row == row.own().row and @abs(@as(f32, @floatFromInt(caret.box.left)) - x) < 1) continue;
+            if (row.caret) |caret| if (caret.box.row == row.own().row and @abs(row.caret_left(caret) - x) < 1) continue;
             const part: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(letter.len), .family = look.family(.bold) };
             try row.add_box(builder, x, row.x_of(at) - x, look.now.p.yellow);
             try add_text(builder, x - row.left, letter, &.{part}, text_style(look.now.editor));
