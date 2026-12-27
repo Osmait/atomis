@@ -1687,7 +1687,7 @@ pub const Page = struct {
                 } else if (std.mem.eql(u8, name, "format")) {
                     page.indent_in_vim(context, event.start, event.end);
                 },
-                c.BLK_VIM_REQUEST_COMMAND => is_failed = !page.command_of_vim(context, name, vim_zig.slice_of(event.text)),
+                c.BLK_VIM_REQUEST_COMMAND => is_failed = !page.command_of_vim(context, name, vim_zig.slice_of(event.text), &event),
                 else => {},
             }
             if (!waits) continue;
@@ -1716,8 +1716,8 @@ pub const Page = struct {
     }
 
     /// False if it was not done, and then the line below says why.
-    fn command_of_vim(page: *Page, context: *Context, name: []const u8, text: []const u8) bool {
-        const Known = enum { write, wall, update, quit, wq, xit, exit, qall, quitall, wqall, xall, edit, buffer, bnext, bprevious, bNext, bdelete, only };
+    fn command_of_vim(page: *Page, context: *Context, name: []const u8, text: []const u8, event: *const c.blk_vim_event) bool {
+        const Known = enum { write, wall, update, quit, wq, xit, exit, qall, quitall, wqall, xall, edit, split, tabedit, Open, buffer, bnext, bprevious, bNext, bdelete, only };
         const files = page.data.files;
         const known = std.meta.stringToEnum(Known, name) orelse {
             page.say("There is no :{s} here", .{name});
@@ -1742,22 +1742,73 @@ pub const Page = struct {
                 files.step(known == .bnext);
                 page.show_file(context);
             },
-            .edit, .buffer => {
+            // The text may be of anybody, so only what a browser shows safely goes out.
+            .Open => {
+                if (!std.mem.startsWith(u8, rest, "https://") and !std.mem.startsWith(u8, rest, "http://")) {
+                    page.say("Only http:// and https:// open here", .{});
+                    return false;
+                }
+                context.open_link(rest);
+            },
+            // There is one editor, so each file is a tab of it.
+            .edit, .buffer, .split, .tabedit => {
                 if (rest.len == 0) {
                     page.open_quick(context, .files);
                     return true;
                 }
+                var room: [512]u8 = undefined;
+                const is_of_keys = event.flags & c.BLK_VIM_EVENT_OF_KEYS != 0;
+                const own = page.path_named(rest, &room);
+                if (own == null and is_of_keys) {
+                    page.say("There is no {s} in the workspace", .{rest});
+                    return false;
+                }
+                const path = own orelse rest;
                 files.leave_mark();
-                const is_new = files.client.session.?.find(rest) == null;
-                if (is_new and (known == .buffer or !page.create_file(rest))) return false;
-                files.open(rest) catch |failure| {
+                if (own == null and (known == .buffer or !page.create_file(path))) return false;
+                files.open(path) catch |failure| {
                     page.say("Cannot open it: {t}", .{failure});
                     return false;
                 };
+                if (event.flags & c.BLK_VIM_EVENT_HAS_COUNT != 0) {
+                    files.go_to_position(event.count -| 1, event.column, c.BLK_ENCODING_UTF8);
+                }
                 page.show_file(context);
             },
         }
         return true;
+    }
+
+    /// A file of the session with the name that a text gives it: from the root, or beside the file of now.
+    fn path_named(page: *const Page, name: []const u8, room: []u8) ?[]const u8 {
+        const files = page.data.files;
+        const session = &(files.client.session orelse return null);
+        if (session.find(name)) |file| return file.path;
+        const folder = std.fs.path.dirnamePosix(files.current().path) orelse "";
+        for ([_][]const u8{ folder, "" }) |base| {
+            var count: usize = 0;
+            const parts = [_][]const u8{ base, name };
+            for (parts) |part| {
+                var pieces = std.mem.tokenizeScalar(u8, part, '/');
+                while (pieces.next()) |piece| {
+                    if (std.mem.eql(u8, piece, ".")) continue;
+                    if (std.mem.eql(u8, piece, "..")) {
+                        if (count == 0) return null;
+                        count = std.mem.findScalarLast(u8, room[0..count], '/') orelse 0;
+                        continue;
+                    }
+                    if (count + piece.len + 1 > room.len) return null;
+                    if (count > 0) {
+                        room[count] = '/';
+                        count += 1;
+                    }
+                    @memcpy(room[count..][0..piece.len], piece);
+                    count += piece.len;
+                }
+            }
+            if (session.find(room[0..count])) |file| return file.path;
+        }
+        return null;
     }
 
     fn say(page: *Page, comptime words: []const u8, values: anytype) void {

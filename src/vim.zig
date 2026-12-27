@@ -177,7 +177,7 @@ pub const Vim = struct {
     pub fn start() !Vim {
         var options = sized(c.blk_vim_options);
         options.windows_max = windows_max;
-        options.flags = c.BLK_VIM_CLOSES_PAIRS;
+        options.flags = c.BLK_VIM_CLOSES_PAIRS | c.BLK_VIM_FINDS_LINES;
         options.allocator = model_zig.allocator;
         var engine: ?*c.blk_vim = null;
         try model_zig.check(c.blk_vim_create(&options, &engine));
@@ -222,6 +222,12 @@ pub const Vim = struct {
         return wrong;
     }
 
+    /// For the marks that go from one file to another. One without a good name has them too, only in it.
+    pub fn name_again(vim: *Vim, model: *const Model) void {
+        if (model.vim_window == 0) return;
+        _ = c.blk_vim_window_name(vim.engine, model.vim_window, piece_of(model.name));
+    }
+
     /// Null if there are too many.
     fn window_of(vim: *Vim, model: *Model) ?u32 {
         if (model.vim_window != 0) return model.vim_window;
@@ -230,6 +236,7 @@ pub const Vim = struct {
             model.vim_window = 0;
             return null;
         }
+        vim.name_again(model);
         if (!vim.has_options) {
             // As the Vim of Atomis, which shows what a search finds, also while it is typed.
             for ([_][]const u8{ "set hlsearch", "set incsearch" }) |line| _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);

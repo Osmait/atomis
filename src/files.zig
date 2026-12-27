@@ -153,6 +153,7 @@ pub const Files = struct {
         one.* = .{ .path = real, .address = try files.gpa.dupe(u8, address), .language = Language.of_server(path, files.client.language()) };
         errdefer files.gpa.free(one.address);
         errdefer one.model.close();
+        one.model.name = one.path;
         one.model.languages = try files.languages.of_file(path, text);
         one.model.copied = files.copied;
         one.model.number = files.opened;
@@ -321,6 +322,8 @@ pub const Files = struct {
         files.gpa.free(one.address);
         one.path = real;
         one.address = own;
+        one.model.name = real;
+        if (files.vim) |*vim| vim.name_again(&one.model);
         one.model.extension_set(path);
         one.faults_seen = null;
         files.help();

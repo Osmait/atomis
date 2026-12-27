@@ -488,6 +488,34 @@ test "Vim: the clipboard, the folds, the commands of files and the tabs" {
     try stage.expect_seen("Go to or run");
 }
 
+test "Vim: the file under the cursor, and a mark that goes from one file to another" {
+    var stage: Stage = undefined;
+    const main = "// see lib/two.zig:2, ./lib/two.zig and no.zig\nlast\n";
+    try stage.offline("zig", &.{ .{ "main.zig", main }, .{ "lib/two.zig", "two\n// ../main.zig three.zig\n" }, .{ "lib/three.zig", "three\n" } });
+    defer stage.deinit();
+    stage.client.preferences.now.vim = true;
+    try stage.hears();
+    try stage.run(&.{});
+    try stage.write("jlmAgg7lgF");
+    try stage.waits(10);
+    try expect_text(stage.model(), "two\n// ../main.zig three.zig\n");
+    try testing.expectEqual(1, stage.model().cursor_position().line);
+    // Beside the file where it is written.
+    try stage.write("$gf");
+    try stage.waits(10);
+    try expect_text(stage.model(), "three\n");
+    // To the letter of the mark.
+    try stage.write("`A");
+    try stage.waits(10);
+    try expect_text(stage.model(), main);
+    try testing.expectEqual(std.mem.find(u8, main, "ast").?, stage.model().selected()[0].cursor);
+    // One that is not there is not made.
+    try stage.write("gg$gf");
+    try stage.waits(10);
+    try expect_text(stage.model(), main);
+    try stage.expect_seen("There is no no.zig in the workspace");
+}
+
 test "Vim: a new line has the indentation of the language and of the file" {
     var stage: Stage = undefined;
     try vim_stage(&stage, "main.py", "def f():\n  a\n");
@@ -624,23 +652,25 @@ fn boxes_sought(stage: *Stage) u32 {
     return count;
 }
 
-test "Vim: where `;` can go has a box, in Visual mode too, and it is gone with the next key" {
+test "Vim: `f` goes on in the other lines, and where `;` can go has a box, until the next key" {
     var stage: Stage = undefined;
     try vim_stage(&stage, "main.zig", "const a = 1; // aXbXcXd\n// X and X\n");
     defer stage.deinit();
     const before = boxes_sought(&stage);
-    // Three in the line, and the cursor is over one of them.
+    // Five in two lines, and the cursor is over one of them.
     try stage.write("fX");
-    try testing.expectEqual(before + 2, boxes_sought(&stage));
-    try stage.write(";");
-    try testing.expectEqual(before + 2, boxes_sought(&stage));
+    try testing.expectEqual(before + 4, boxes_sought(&stage));
+    try stage.write(";;;");
+    try testing.expectEqual(before + 4, boxes_sought(&stage));
+    try testing.expectEqual(1, stage.model().cursor_position().line);
+    try stage.write("gg");
     // `t` stays beside it, so all of them are seen.
     try stage.write("0tX");
-    try testing.expectEqual(before + 3, boxes_sought(&stage));
+    try testing.expectEqual(before + 5, boxes_sought(&stage));
     try stage.write("l");
     try testing.expectEqual(before, boxes_sought(&stage));
     try stage.write("0vfX");
-    try testing.expectEqual(before + 2, boxes_sought(&stage));
+    try testing.expectEqual(before + 4, boxes_sought(&stage));
     try stage.press("escape");
     try testing.expectEqual(before, boxes_sought(&stage));
 }
