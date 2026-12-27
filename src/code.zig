@@ -1468,9 +1468,14 @@ const Row = struct {
         const letter = room[0 .. std.unicode.utf8Encode(row.sought, &room) catch return];
         if (letter[0] <= ' ') return;
         const text_of = row.text();
+        const pieces = row.frame.pieces[row.own().pieces..][0..row.own().pieces_count];
+        var piece: usize = 0;
         var at, const last = row.bytes_seen();
         while (std.mem.findPos(u8, text_of[0..last], at, letter)) |found| {
             at = @intCast(found + letter.len);
+            while (piece < pieces.len and pieces[piece].range.end <= found) piece += 1;
+            // A hint of the server is not in the text, and no key goes there.
+            if (piece < pieces.len and pieces[piece].range.start <= found and row.ink_of(pieces[piece]).is_hint) continue;
             const x = row.x_of(@intCast(found));
             if (row.caret) |caret| if (caret.box.row == row.own().row and @abs(@as(f32, @floatFromInt(caret.box.left)) - x) < 1) continue;
             const part: gpuzi.Text.Part = .{ .start = 0, .end = @intCast(letter.len), .family = look.family(.bold) };

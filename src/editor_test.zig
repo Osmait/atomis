@@ -4,9 +4,12 @@ const std = @import("std");
 const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const code_zig = @import("code.zig");
+const hints_zig = @import("hints.zig");
 const look = @import("look.zig");
 const window_test = @import("window_test.zig");
-const Model = @import("model.zig").Model;
+const model_zig = @import("model.zig");
+const server_zig = @import("server.zig");
+const Model = model_zig.Model;
 const Stage = window_test.Stage;
 const expect_text = window_test.expect_text;
 const testing = std.testing;
@@ -673,6 +676,23 @@ test "Vim: `f` goes on in the other lines, and where `;` can go has a box, until
     try testing.expectEqual(before + 4, boxes_sought(&stage));
     try stage.press("escape");
     try testing.expectEqual(before, boxes_sought(&stage));
+}
+
+test "Vim: a hint of the server has no box for the letter of `f`, as no key goes there" {
+    var stage: Stage = undefined;
+    try vim_stage(&stage, "main.zig", "const a = 1; // aXbXc\n");
+    defer stage.deinit();
+    const before = boxes_sought(&stage);
+    var hint = model_zig.sized(c.blk_hint);
+    hint.start = 7;
+    hint.end = 7;
+    hint.look = hints_zig.look_hint;
+    hint.text = server_zig.piece_of(": XX");
+    var mark: c.blk_mark = undefined;
+    try testing.expectEqual(c.BLK_OK, c.blk_view_hint_add(stage.model().view, &hint, &mark));
+    // The cursor is over the first of the two that are in the text.
+    try stage.write("fX");
+    try testing.expectEqual(before + 1, boxes_sought(&stage));
 }
 
 test "the edits of a server: one step of undo, and the cursor comes back" {
