@@ -215,11 +215,22 @@ struct Inner {
     live_input: Option<LiveSender>,
 }
 
+/// When a run was asked for.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// The Stop generation.
+    stops: u64,
+    /// Its number, when it came from `request_run`.
+    request: Option<u64>,
+}
+
 pub struct RunScheduler {
     /// Bumped by every Stop (and by `close`): a run that was already on its
     /// way to starting when one arrived — waiting for the run it replaces,
     /// or for the start lock — sees the change and does not start.
     stops: std::sync::atomic::AtomicU64,
+    /// Counts `request_run`: of those that wait only the last one starts.
+    requests: std::sync::atomic::AtomicU64,
     /// Set once the socket that owns this scheduler is gone: nothing starts
     /// after that, whoever asks (an install that finished late, say).
     closed: std::sync::atomic::AtomicBool,
@@ -250,6 +261,7 @@ impl RunScheduler {
         let language = session.language;
         Arc::new(RunScheduler {
             stops: std::sync::atomic::AtomicU64::new(0),
+            requests: std::sync::atomic::AtomicU64::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
             session,
             outbox,
@@ -320,21 +332,34 @@ impl RunScheduler {
                 inner.debounce = None;
                 scheduler.stops.load(std::sync::atomic::Ordering::SeqCst)
             };
-            scheduler.start_run(version, Some(target), false, stops).await;
+            scheduler.start_run(version, Some(target), false, Asked { stops, request: None }).await;
         });
         inner.debounce = Some((tag, handle));
     }
 
     pub async fn run(self: &Arc<Self>, version: u64, language: Option<Language>) {
         let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
-        self.start_run(version, language, false, stops).await;
+        self.start_run(version, language, false, Asked { stops, request: None }).await;
+    }
+
+    /// `run`, without waiting until it starts: it waits for the run before
+    /// it to end, for up to [`SUPERSEDED_GRACE`]. A Stop or an edit that
+    /// comes meanwhile takes it back, and so does the next one asked for.
+    pub fn request_run(self: &Arc<Self>, version: u64, language: Option<Language>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Both read here: what comes after this call is after this request.
+        let stops = self.stops.load(SeqCst);
+        let request = self.requests.fetch_add(1, SeqCst) + 1;
+        let scheduler = Arc::clone(self);
+        let asked = Asked { stops, request: Some(request) };
+        tokio::spawn(async move { scheduler.start_run(version, language, false, asked).await });
     }
 
     /// A run whose program reads what the user types (`write_stdin`)
     /// instead of the Input text, with time to wait for it.
     pub async fn run_interactive(self: &Arc<Self>, version: u64, language: Option<Language>) {
         let stops = self.stops.load(std::sync::atomic::Ordering::SeqCst);
-        self.start_run(version, language, true, stops).await;
+        self.start_run(version, language, true, Asked { stops, request: None }).await;
     }
 
     /// Stops a server nobody calls: once SERVER_IDLE_MS pass without a
@@ -404,16 +429,17 @@ impl RunScheduler {
         sent.map_err(str::to_string)
     }
 
-    /// Whether a run asked for at `stops` may still start.
-    fn may_start(&self, stops: u64) -> bool {
-        !self.closed.load(std::sync::atomic::Ordering::SeqCst)
-            && self.stops.load(std::sync::atomic::Ordering::SeqCst) == stops
+    /// Whether a run asked for then may still start.
+    fn may_start(&self, asked: Asked) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        !self.closed.load(SeqCst)
+            && self.stops.load(SeqCst) == asked.stops
+            && asked.request.is_none_or(|request| self.requests.load(SeqCst) == request)
     }
 
-    /// `stops`: the Stop generation the run was asked at.
-    async fn start_run(self: &Arc<Self>, version: u64, language: Option<Language>, interactive: bool, stops: u64) {
+    async fn start_run(self: &Arc<Self>, version: u64, language: Option<Language>, interactive: bool, asked: Asked) {
         let _start = self.start.lock().await;
-        if !self.may_start(stops) {
+        if !self.may_start(asked) {
             return;
         }
         let snapshot = self.session.current().await;
@@ -454,7 +480,7 @@ impl RunScheduler {
             }
             // The wait may have outlasted the edit this run was for, or a
             // Stop may have arrived while nothing was registered to cancel.
-            if self.session.version().await != version || !self.may_start(stops) {
+            if self.session.version().await != version || !self.may_start(asked) {
                 return;
             }
         }
@@ -475,7 +501,7 @@ impl RunScheduler {
             // Checked where the token is registered: a Stop bumps the count
             // before it takes this lock, so it either is seen here or finds
             // the token to cancel — never neither.
-            if !self.may_start(stops) {
+            if !self.may_start(asked) {
                 return;
             }
             inner.last_language = target;
