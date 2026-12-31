@@ -461,6 +461,76 @@ def _run_instrumented(source, env=None, timeout=None):
     return stdout.decode(errors="replace"), [json.loads(line) for line in records.splitlines()]
 
 
+def _loop_values(stdout):
+    """Each printed line with the loop value its marker carries, or None."""
+    return [
+        (text, marker[1] if marker[0] else None)
+        for text, *marker in re.findall(
+            "([^\\n]*)\\n\x1eATOMIS_LOG:\\d+:\\d+:\\d+(?:(:\\d+:\\d+:\\w+:)([^\x1f]*))?\x1f", stdout
+        )
+    ]
+
+
+class UnboundLoopVariableTests(unittest.TestCase):
+    """Python takes a name away: at the end of `except … as name`, and with
+    `del`. A marker that then read it ended a good program."""
+
+    BODY = (
+        "    for e in ['1', 'x']:\n"
+        "        print('before')\n"
+        "        try:\n"
+        "            int(e)\n"
+        "        except ValueError as e:\n"
+        "            print('bad')\n"
+        "        print('after')\n"
+    )
+    SEEN = [("before", "'1'"), ("after", "'1'"), ("before", "'x'"), ("bad", None), ("after", None)]
+
+    def test_a_handler_that_takes_the_loop_variable(self):
+        for scope in ("if True:\n%s", "def f():\n%sf()\n", "async def f():\n%simport asyncio\nasyncio.run(f())\n"):
+            with self.subTest(scope):
+                stdout, _ = _run_instrumented(scope % self.BODY)
+                self.assertEqual(_loop_values(stdout), self.SEEN)
+
+    def test_a_handler_in_the_body_of_a_class(self):
+        # A function there does not see the names of the class: no value,
+        # and never the one of a global of the same name.
+        stdout, _ = _run_instrumented("e = 'global'\nclass C:\n" + self.BODY)
+        self.assertEqual([text for text, _ in _loop_values(stdout)], [text for text, _ in self.SEEN])
+        self.assertNotIn("global", stdout)
+
+    def test_del_of_the_loop_variable(self):
+        stdout, _ = _run_instrumented(
+            "for x in [1, 2]:\n    print('has')\n    del (x)\n    print('gone')\n"
+            "n = 1\nwhile n:\n    del n\n    print('while')\n    n = 0\n"
+            "for a, b in [(1, 2)]:\n    del b, a\n    print('pair')\n"
+        )
+        self.assertEqual(
+            _loop_values(stdout),
+            [("has", "1"), ("gone", None), ("has", "2"), ("gone", None), ("while", None), ("pair", None)],
+        )
+
+    def test_a_function_that_takes_a_global_or_a_nonlocal(self):
+        stdout, _ = _run_instrumented(
+            "def drop():\n    global x\n    del x\n"
+            "for x in [1]:\n    drop()\n    print('global')\n"
+            "def outer():\n    def inner():\n        nonlocal y\n        del y\n"
+            "    for y in [1]:\n        inner()\n        print('nonlocal')\n"
+            "outer()\n"
+        )
+        self.assertEqual(_loop_values(stdout), [("global", None), ("nonlocal", None)])
+
+    def test_a_name_that_stays_is_read_as_before(self):
+        # Another loop's handler, or one of another function, says nothing
+        # about this variable: no function is made only to read it.
+        result = instrument(
+            "for e in [1]:\n    print(e)\n    def f():\n        try: pass\n        except E as e: pass\n"
+            "for x in [1]:\n    try: pass\n    except E as e: pass\n    print(x)\n",
+            "file:///main.py", True, [], 1,
+        )
+        self.assertNotIn("lambda", result["generated"])
+
+
 class RuntimeTests(unittest.TestCase):
     def test_a_probe_heavy_loop_finishes_and_ends_on_its_last_value(self):
         stdout, records = _run_instrumented(

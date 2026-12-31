@@ -364,8 +364,20 @@ def _print_loop(printer, fd, file_id, line, column, loop_line, loop_column, vari
     )
 
 
+def _print_loop_read(printer, fd, file_id, line, column, loop_line, loop_column, variable, read):
+    """`_print_loop` for a variable that the program may have taken away
+    (`del`, the end of an `except … as`): without it, the marker says only
+    the place."""
+    try:
+        value = read()
+    except NameError:
+        return _print(printer, fd, file_id, line, column)
+    return _print_loop(printer, fd, file_id, line, column, loop_line, loop_column, variable, value)
+
+
 builtins._atomis_probe = _probe
 builtins._atomis_log = _log
 builtins._atomis_log_loop = _log_loop
 builtins._atomis_print = _print
 builtins._atomis_print_loop = _print_loop
+builtins._atomis_print_loop_read = _print_loop_read
