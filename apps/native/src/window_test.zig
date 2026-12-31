@@ -8,6 +8,7 @@ const main = @import("main.zig");
 const page_zig = @import("page.zig");
 const code_zig = @import("code.zig");
 const look = @import("look.zig");
+const net = @import("net.zig");
 const wire = @import("wire.zig");
 const icons = @import("icons.zig");
 const Client = @import("client.zig").Client;
@@ -144,6 +145,25 @@ pub const Stage = struct {
             if (index == 1) moment.event = .{ .desktop = .{ .menu = .of(order) } };
         }
         try stage.app.run(stage.ui.view(), &moments);
+    }
+
+    /// Files that another program gives, each one with a zero at its end. `is_let_go` is false for the
+    /// ones that are only over the window.
+    pub fn drops(stage: *Stage, x: f32, y: f32, places: []const u8, is_let_go: bool) !void {
+        var moments: [4]gpuzi.testing.Moment = undefined;
+        for (&moments, 0..) |*moment, index| {
+            stage.time_ns += std.time.ns_per_ms;
+            moment.* = .{ .time_ns = stage.time_ns };
+            if (index == 1) moment.event = .{ .drop = .{ .over = .{ .at = .{ .x = x, .y = y }, .kinds = .{ .files = true } } } };
+            if (index == 2 and is_let_go) moment.event = .{ .drop = .{ .dropped = .{ .at = .{ .x = x, .y = y }, .kind = .files, .bytes = places } } };
+        }
+        try stage.app.run(stage.ui.view(), &moments);
+        const end_ms = net.now_ms() + 5000;
+        while (stage.client.arrivals.thread != null) {
+            if (net.now_ms() > end_ms) return error.TooLate;
+            _ = std.c.poll(undefined, 0, 1);
+            try stage.hears();
+        }
     }
 
     pub fn waits(stage: *Stage, ms: u64) !void {

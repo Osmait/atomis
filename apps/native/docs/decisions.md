@@ -104,3 +104,7 @@ What Atomis does not have, and somebody missed here.
 37. **A folder of the tree gets another name or goes away with all that is in it.** The server knows only files, so each
     one goes by itself. The folder where the run starts stays, two folders do not become one, and other capitals are
     not another name. One without files goes away without a question.
+38. **Files of the computer come in when they fall on the tree**: in the folder that is under them, or beside the entry.
+    They are read in a thread. Only texts up to 1 MiB come in, and never over a file that is there. What stays out is
+    said. `Show in Finder`, or `Show in folder` on Linux, is for the files of a workspace: the ones of a scratch session
+    go away with it.

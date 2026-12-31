@@ -12,6 +12,7 @@ test {
     _ = @import("preferences.zig");
     _ = @import("session.zig");
     _ = @import("client.zig");
+    _ = @import("arrivals.zig");
     _ = @import("http.zig");
     _ = @import("demos.zig");
     _ = @import("overlay.zig");

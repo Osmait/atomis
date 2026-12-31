@@ -15,17 +15,23 @@ const row_key: u64 = 1 << 32;
 const more_key: u64 = 2 << 32;
 const add_key: u64 = 3 << 32;
 const step = 14;
+/// For what is over the tree and over none of its rows.
+pub const no_row = std.math.maxInt(u32);
+const shown_in = if (action_zig.is_mac) "Show in Finder" else "Show in folder";
 
 pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
     const p = &look.now.p;
     const has_focus = builder.has_focus(page_zig.tree_key);
+    // Where the files that somebody drags would go: a folder, or all of the tree.
+    const drop: ?[]const u8 = if (page.state.over_drop) |at| page.folder_of(at) else null;
+    const is_drop = if (drop) |folder| folder.len == 0 else false;
     try builder.open(.{
         .key = page_zig.tree_key,
         .fill = p.mantle,
-        .border_width = if (has_focus) 1 else 0,
-        .border_color = look.now.mauve_border,
+        .border_width = if (has_focus or is_drop) 1 else 0,
+        .border_color = if (is_drop) p.mauve else look.now.mauve_border,
         .style = .{ .width = .{ .points = look.scaled(236) }, .shrink = 0 },
-        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_tree) },
+        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_tree), .on_drop = context.on_with(.drop_files, no_row), .on_drop_over = context.on_hover(.over_drop, no_row) },
     });
     try top.add_side_line(page, context, builder);
     try add_workspace(page, context, builder);
@@ -43,7 +49,8 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
             try add_draft(page, builder, row.depth);
             continue;
         }
-        const is_chosen = has_focus and index == page.state.tree_at;
+        const is_drop_here = if (drop) |folder| row.is_folder and std.mem.eql(u8, row.path, folder) else false;
+        const is_chosen = (has_focus and index == page.state.tree_at) or is_drop_here;
         if (row.is_folder) try add_folder(page, context, builder, row, @intCast(index), is_chosen) else try add_file(page, context, builder, row, @intCast(index), is_chosen);
         const is_here = row.is_folder and (draft.kind == .file or draft.kind == .folder) and std.mem.eql(u8, draft.base, row.path);
         if (is_here) try add_draft(page, builder, row.depth + 1);
@@ -169,7 +176,7 @@ fn open_row(context: *const Context, builder: *gpuzi.Builder, row: paths.Row, at
         .pointer = .pointer,
         .on_click = context.on_with(.press, page_zig.Press{ .what = .tree_row, .at = at }),
         .style = style,
-        .keys = &.{ .on_other_press = context.on(.press_other_in_tree), .on_hover = context.on_hover(.over_tree, at) },
+        .keys = &.{ .on_other_press = context.on(.press_other_in_tree), .on_hover = context.on_hover(.over_tree, at), .on_drop = context.on_with(.drop_files, at), .on_drop_over = context.on_hover(.over_drop, at) },
     });
     try builder.say(.{ .role = .tree_item, .name = row.path, .states = .{ .is_chosen = state.is_active } });
 }
@@ -192,6 +199,11 @@ fn add_draft(page: *const Page, builder: *gpuzi.Builder, depth: u32) !void {
     builder.close();
 }
 
+/// The files of a scratch session are in a folder that goes away with it.
+fn has_place(page: *const Page) bool {
+    return page.data.files.client.session.?.made.value.workspace != null;
+}
+
 /// The menu of the folder of the sources, under its button.
 pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
     const Action = page_zig.What;
@@ -209,6 +221,7 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .{ .flask_conical, "Load demo workspace", .load_demo, false },
         .{ .play, "Open a demo…", .demos, false },
         .{ .eraser, "Clear workspace", .clear_workspace, false },
+        .{ .folder_open, shown_in, .show_workspace, !has_place(page) },
         null,
         .{ .panel_left_close, "Hide tree", .toggle_tree, false },
     };
@@ -249,6 +262,8 @@ pub fn add_file_menu(page: *const Page, context: *const Context, builder: *gpuzi
             .{ .code, "Open", .open_target, false },
             .{ .pencil, "Rename", .rename_target, is_entry },
             .{ .trash_2, "Delete", .delete_target, is_entry },
+            // A folder without files is only in this window.
+            .{ .folder_open, shown_in, .show_target, !has_place(page) or page.count_in(target) == 0 },
         };
         for (items[@intFromBool(is_folder)..]) |one| {
             try ui.menu_item(builder, key, .{

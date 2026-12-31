@@ -11,6 +11,7 @@ const session_zig = @import("session.zig");
 const run_zig = @import("run.zig");
 const preferences_zig = @import("preferences.zig");
 const Language = @import("language.zig").Language;
+const Arrivals = @import("arrivals.zig").Arrivals;
 const Allocator = std.mem.Allocator;
 const Session = session_zig.Session;
 
@@ -85,6 +86,8 @@ pub const Client = struct {
     inbox: net.Inbox,
     requests: net.Requests,
     disk: Disk,
+    /// The files of this computer that come in. The page takes them.
+    arrivals: Arrivals,
     sidecar: ?*sidecar_zig.Sidecar = null,
     sidecar_id: u32 = 0,
     port: u16 = 0,
@@ -148,6 +151,7 @@ pub const Client = struct {
             .inbox = .{ .gpa = gpa },
             .requests = .{ .inbox = &client.inbox },
             .disk = .{ .io = io, .gpa = gpa },
+            .arrivals = .{ .io = io, .inbox = &client.inbox },
             .run = .init(gpa),
             .http = .{ .gpa = gpa },
             .preferences = .{ .gpa = gpa, .origin = net.random_name() },
@@ -164,6 +168,7 @@ pub const Client = struct {
         client.requests.stop();
         if (client.sidecar) |sidecar| sidecar.stop();
         client.disk.stop();
+        client.arrivals.stop();
         client.inbox.deinit();
         if (client.session) |*session| session.deinit();
         client.run.deinit();
@@ -295,6 +300,7 @@ pub const Client = struct {
                 if (client.asked.get(asked) != news.id) return true;
                 try client.hear_answer(asked, news.code, news.bytes);
             },
+            .arrived => {},
         }
         return true;
     }

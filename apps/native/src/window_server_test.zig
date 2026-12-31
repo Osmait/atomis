@@ -225,6 +225,14 @@ test "a workspace is made, gets another name, and goes away" {
     try stage.wait(is_kept);
     try testing.expectEqual(2, session.files.items.len);
     try testing.expect(session.find("core/one/a.py") != null);
+    // What "Show in Finder" gives is really there.
+    for ([_][]const u8{ "core/one/a.py", "core", "" }) |path| {
+        const place = (try own.files.disk_path(gpa, path)).?;
+        defer gpa.free(place);
+        const kind = (try std.Io.Dir.cwd().statFile(testing.io, place, .{})).kind;
+        try testing.expectEqual(if (std.mem.endsWith(u8, path, ".py")) std.Io.File.Kind.file else .directory, kind);
+        if (path.len == 0) try testing.expect(std.mem.endsWith(u8, place, "/src"));
+    }
     try own.clicks("first");
     try stage.wait_for("Rename first");
     try own.clicks("Rename first");

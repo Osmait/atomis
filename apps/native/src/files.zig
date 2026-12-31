@@ -360,6 +360,22 @@ pub const Files = struct {
         return null;
     }
 
+    /// Where a file or a folder of the session is on the disk, or the folder of them all with an empty
+    /// path. The server is always one of this computer. The caller frees it.
+    pub fn disk_path(files: *const Files, gpa: Allocator, path: []const u8) !?[]u8 {
+        const session = &(files.client.session orelse return null);
+        const folder = session.folder_address();
+        const start = "file://";
+        if (!std.mem.startsWith(u8, folder, start)) return null;
+        var place: std.ArrayList(u8) = .empty;
+        errdefer place.deinit(gpa);
+        var at: usize = start.len;
+        while (at < folder.len) try place.append(gpa, letter_of(folder, &at));
+        try place.appendSlice(gpa, path);
+        if (path.len == 0) place.shrinkRetainingCapacity(std.mem.trimEnd(u8, place.items, "/").len);
+        return try place.toOwnedSlice(gpa);
+    }
+
     /// The caller frees it.
     pub fn text_of(files: *const Files, gpa: Allocator, path: []const u8) ![]u8 {
         if (files.find(path)) |index| return files.list.items[index].model.whole_text(gpa);

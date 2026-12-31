@@ -43,6 +43,8 @@ pub const News = struct {
         closed,
         /// Of a request. The code is zero if nobody answered, and then the bytes say why.
         answered,
+        /// The files of this computer were read.
+        arrived,
     };
 };
 
@@ -162,7 +164,7 @@ fn wait(socket: system.fd_t, events: i16, milliseconds: c_int) i16 {
     return if (system.poll(&polled, 1, milliseconds) > 0) polled[0].revents else 0;
 }
 
-fn now_ms() u64 {
+pub fn now_ms() u64 {
     var time: system.timespec = undefined;
     std.debug.assert(system.clock_gettime(.MONOTONIC, &time) == 0);
     return @as(u64, @intCast(time.sec)) * 1000 + @as(u64, @intCast(time.nsec)) / std.time.ns_per_ms;

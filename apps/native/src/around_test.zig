@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("blinky");
 const gpuzi = @import("gpuzi");
+const action_zig = @import("action.zig");
 const look = @import("look.zig");
 const window = @import("window_test.zig");
 const Server = @import("server.zig").Server;
@@ -251,6 +252,44 @@ test "a folder gets another name with all that it has, and goes away whole" {
     try testing.expectEqual(2, session.files.items.len);
     try testing.expect(!stage.sees("core"));
     try testing.expectEqualStrings("main.py", stage.files.current().path);
+}
+
+test "files of the computer fall in a folder of the tree, or beside the entry" {
+    var own = testing.tmpDir(.{});
+    defer own.cleanup();
+    for ([_][2][]const u8{ .{ "a.py", "one = 1\n" }, .{ "main.py", "two = 2\n" }, .{ "b.py", "three = 3\n" }, .{ "photo.png", "\x89PNG\x00" } }) |file| {
+        try own.dir.writeFile(testing.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    var room: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = room[0..try own.dir.realPathFile(testing.io, ".", &room)];
+    var places: [2][4096]u8 = undefined;
+    const two = try std.fmt.bufPrint(&places[0], "{0s}/a.py\x00{0s}/photo.png\x00", .{root});
+    const three = try std.fmt.bufPrint(&places[1], "{0s}/main.py\x00{0s}/b.py\x00{0s}/photo.png\x00", .{root});
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "lib/x.py", "b = 1\n" } });
+    defer stage.deinit();
+    const session = &stage.client.session.?;
+    // Over a file it is for the folder of the file.
+    const row = stage.find("lib/x.py").?;
+    try stage.drops(row.x + 60, row.y + 9, "", false);
+    {
+        const page = stage.ui.read(stage.page).?;
+        try testing.expectEqualStrings("lib", page.folder_of(page.state.over_drop.?));
+    }
+    try stage.drops(row.x + 60, row.y + 9, two, true);
+    try testing.expectEqual(null, stage.ui.read(stage.page).?.state.over_drop);
+    try testing.expectEqualStrings("one = 1\n", session.find("lib/a.py").?.source);
+    try stage.expect_seen("tab lib/a.py");
+    try stage.expect_seen("photo.png did not come in: it is not a text");
+    // Under the rows, and over a name that is there.
+    try stage.drops(row.x + 60, 600, three, true);
+    try testing.expectEqualStrings("a = 1\n", session.find("main.py").?.source);
+    try testing.expectEqualStrings("three = 3\n", session.find("b.py").?.source);
+    try stage.expect_seen("main.py and 1 more did not come in: there is another one with its name");
+    try testing.expectEqual(4, session.files.items.len);
+    // Nothing is only of the disk in a session without a workspace.
+    try stage.clicks_with(.right, "b.py");
+    try stage.expect_seen(if (action_zig.is_mac) "Show in Finder" else "Show in folder");
 }
 
 test "a folder without files has another name or goes away, and the one of the entry stays" {
@@ -522,7 +561,7 @@ test "a language server edits all the files or none" {
 }
 
 /// The keys that copy in a box, which on a Mac are not the ones of Vim.
-const copy_keys = if (@import("action.zig").is_mac) "super+c" else "ctrl+c";
+const copy_keys = if (action_zig.is_mac) "super+c" else "ctrl+c";
 
 /// The button goes down after the end of a text of the panel, and up before its start.
 fn drags_over(stage: *Stage, name: []const u8) !void {

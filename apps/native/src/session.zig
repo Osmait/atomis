@@ -124,9 +124,13 @@ pub const Session = struct {
 
     /// The address beside the one of the entry.
     fn uri_of(session: *const Session, path: []const u8) ![]u8 {
+        return std.mem.concat(session.gpa, u8, &.{ session.folder_address(), path });
+    }
+
+    /// Of the folder of the files, with its last sign.
+    pub fn folder_address(session: *const Session) []const u8 {
         const main = session.made.value.documentUri;
-        const folder = main[0..main.len -| session.entry.len];
-        return std.mem.concat(session.gpa, u8, &.{ folder, path });
+        return main[0..main.len -| session.entry.len];
     }
 
     pub fn find(session: *const Session, path: []const u8) ?*File {

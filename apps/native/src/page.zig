@@ -36,6 +36,7 @@ const Model = @import("model.zig").Model;
 const Popup = @import("popup.zig").Popup;
 const Quick = quick_zig.Quick;
 const Shown = @import("shown.zig").Shown;
+const Arrival = @import("arrivals.zig").File;
 
 pub const page_key: u64 = 1;
 pub const tree_key: u64 = 16;
@@ -82,6 +83,8 @@ pub const What = enum(u8) {
     delete_target,
     new_file_at_target,
     new_folder_at_target,
+    show_target,
+    show_workspace,
     dock_right,
     dock_bottom,
     maximize,
@@ -325,6 +328,8 @@ pub const Page = struct {
         /// The row of the tree that the keys choose.
         tree_at: u32 = 0,
         over_tree: ?u32 = null,
+        /// The row where files of the computer would fall, or `tree.no_row` for the rest of the tree.
+        over_drop: ?u32 = null,
         over_entry: ?u32 = null,
         /// The entry whose place stays marked in the text.
         pinned_entry: ?u32 = null,
@@ -520,6 +525,7 @@ pub const Page = struct {
         };
         if (went) page.show_file(context);
         page.hear_work(context);
+        page.take_arrivals(context);
         page.settle(context);
     }
 
@@ -715,6 +721,8 @@ pub const Page = struct {
                 page.ask_question(context, .delete_file);
             },
             .open_target => page.open_file(context, page.data.target),
+            .show_target => page.show_in_folder(context, page.data.target),
+            .show_workspace => page.show_in_folder(context, ""),
             .rename_target => page.start_draft(context, if (page.state.is_target_folder) .rename_folder else .rename, page.data.target),
             .delete_target => if (!page.state.is_target_folder)
                 page.ask_question(context, .delete_file)
@@ -1353,6 +1361,82 @@ pub const Page = struct {
         context.notify();
     }
 
+    fn show_in_folder(page: *Page, context: *Context, path: []const u8) void {
+        const files = page.data.files;
+        const place = (files.disk_path(files.gpa, path) catch return) orelse return;
+        defer files.gpa.free(place);
+        context.show_in_folder(place);
+    }
+
+    /// The folder of a row, or of the file that it is of.
+    pub fn folder_of(page: *const Page, at: u32) []const u8 {
+        const row = page.row_of(at) orelse return "";
+        return if (row.is_folder) row.path else std.fs.path.dirname(row.path) orelse "";
+    }
+
+    pub fn over_drop(page: *Page, context: *Context, hovered: gpuzi.Hovered) void {
+        if (hovered.is_over) page.state.over_drop = hovered.tag else if (page.state.over_drop == hovered.tag) page.state.over_drop = null;
+        context.notify();
+    }
+
+    /// Files of the computer were let go over a row, or over the rest of the tree.
+    pub fn drop_files(page: *Page, context: *Context, at: u32) void {
+        const client = page.data.files.client;
+        page.state.over_drop = null;
+        client.arrivals.start(context.told_paths(), page.folder_of(at), client.sessions) catch |failure| switch (failure) {
+            error.OthersAreComing => page.say("Other files are still coming in", .{}),
+            else => page.say("Cannot read them: {t}", .{failure}),
+        };
+        page.settle(context);
+    }
+
+    /// The ones that came are in the session, and the first one is seen. Of the others it says one.
+    fn take_arrivals(page: *Page, context: *Context) void {
+        const files = page.data.files;
+        const client = files.client;
+        const arrivals = &client.arrivals;
+        if (!arrivals.are_here()) return;
+        defer arrivals.forget();
+        // They were for the files of before.
+        if (arrivals.session != client.sessions) return;
+        var arena: std.heap.ArenaAllocator = .init(files.gpa);
+        defer arena.deinit();
+        var first: ?[]const u8 = null;
+        var refused: ?*const Arrival = null;
+        var why: []const u8 = "";
+        var others = arrivals.left_out;
+        for (arrivals.files.items) |*one| {
+            const failure = one.failure orelse blk: {
+                const path = std.fs.path.join(arena.allocator(), &.{ arrivals.folder, one.name() }) catch return;
+                break :blk page.take_arrival(arena.allocator(), path, one.text) orelse {
+                    first = first orelse path;
+                    continue;
+                };
+            };
+            if (refused == null) {
+                refused = one;
+                why = failure;
+            } else others += 1;
+        }
+        client.flush();
+        client.news += 1;
+        if (first) |path| page.open_file(context, path);
+        const one = refused orelse return;
+        if (others == 0) page.say("{s} did not come in: {s}", .{ one.name(), why }) else page.say("{s} and {d} more did not come in: {s}", .{ one.name(), others, why });
+    }
+
+    /// Null if it is in the session, or why it is not.
+    fn take_arrival(page: *Page, arena: std.mem.Allocator, path: []const u8, text: []const u8) ?[]const u8 {
+        const session = &page.data.files.client.session.?;
+        const lacks = "there is no memory for it";
+        if (!paths.is_good(path)) return "its name cannot be used here";
+        const all = session.paths(arena) catch return lacks;
+        if (paths.conflict_of(all, path, null) != null) return "there is another one with its name";
+        if (all.len >= paths.files_max) return std.fmt.comptimePrint("a project can contain at most {d} files", .{paths.files_max});
+        session.create(path, text) catch return lacks;
+        return null;
+    }
+
     fn open_file(page: *Page, context: *Context, path: []const u8) void {
         const files = page.data.files;
         files.send(true);
@@ -1506,7 +1590,7 @@ pub const Page = struct {
         page.take_back(context, number, before);
     }
 
-    fn count_in(page: *const Page, folder: []const u8) u32 {
+    pub fn count_in(page: *const Page, folder: []const u8) u32 {
         var count: u32 = 0;
         for (page.data.files.client.session.?.files.items) |*file| count += @intFromBool(paths.is_of(file.path, folder));
         return count;
