@@ -619,6 +619,45 @@ test "the marks of a selection, of the brackets and beside the scroll bar" {
     try testing.expectEqual(marks + 2, boxes_in(&stage, look.now.match) + boxes_in(&stage, look.now.match_current));
 }
 
+const folded = "fn a() void {\n    one();\n    two();\n    six();\n}\nconst last = 1;\n";
+
+test "Vim: a fold that hides the cursor opens, so an operator takes one line and not all of it" {
+    // Typed one by one, and together as an input method or a repeated key gives them.
+    for ([_]bool{ false, true }) |is_together| {
+        var stage: Stage = undefined;
+        try vim_stage(&stage, "main.zig", folded);
+        defer stage.deinit();
+        const rows = stage.model().rows_count();
+        try stage.write("zM");
+        try testing.expect(stage.model().rows_count() < rows);
+        // Moving over it leaves it closed.
+        try stage.write("jk");
+        try testing.expect(stage.model().rows_count() < rows);
+        try stage.write("/two");
+        try stage.press("enter");
+        try testing.expectEqual(rows, stage.model().rows_count());
+        try stage.write("zM");
+        try testing.expect(stage.model().rows_count() < rows);
+        if (is_together) try stage.gives("ndd") else try stage.write("ndd");
+        try expect_text(stage.model(), "fn a() void {\n    one();\n    six();\n}\nconst last = 1;\n");
+    }
+}
+
+test "a fold that hides the cursor opens after a search, and one that closes over the cursor stays" {
+    var stage: Stage = undefined;
+    try stage.offline("zig", &.{.{ "main.zig", folded }});
+    defer stage.deinit();
+    const rows = stage.model().rows_count();
+    try stage.press("ctrl+home");
+    try stage.press("down");
+    try stage.press("ctrl+shift+[");
+    try testing.expect(stage.model().rows_count() < rows);
+    try stage.press("ctrl+f");
+    try stage.write("two");
+    try stage.press("enter");
+    try testing.expectEqual(rows, stage.model().rows_count());
+}
+
 test "Vim: groups in a replacement, marks, the word under the cursor, all the folds, and a letter that is sought" {
     var stage: Stage = undefined;
     try vim_stage(&stage, "main.zig", "fn a() void {\n    if (b) {\n        c(a);\n    }\n}\nconst a = 1;\n");

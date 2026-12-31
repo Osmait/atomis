@@ -144,6 +144,7 @@ pub const Code = struct {
 
     /// Something changed the text, the cursors or the folds.
     pub fn changed(code: *Code, context: *Context) void {
+        code.data.model.open_hidden();
         if (code.data.vim) |vim| vim.follow(code.data.model, false);
         code.follow(context);
         code.reveal(context);
@@ -283,7 +284,12 @@ pub const Code = struct {
         letters = view.iterator();
         const leads = if (code.data.leader) |leader| leader.takes(first) and vim.is_at_rest(code.data.model) else false;
         // A command, as `r`, takes one of several code points whole, as an emoji with its tone of skin.
-        if (!leads and !vim.is_writing(code.data.model)) return code.give_vim(context, vim, text);
+        if (!leads and !vim.is_writing(code.data.model)) {
+            for (text) |byte| if (byte >= 0x80) return code.give_vim(context, vim, text);
+            // Several commands: a fold may have to open between two of them.
+            for (0..text.len) |at| code.give_vim(context, vim, text[at..][0..1]);
+            return;
+        }
         while (letters.nextCodepoint()) |letter| {
             if (code.data.leader) |leader| if (leader.takes(letter) and vim.is_at_rest(code.data.model)) {
                 if (code.state.on_leader) |handler| context.tell(handler.with(@as(u32, letter)));

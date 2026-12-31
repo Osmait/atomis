@@ -663,6 +663,12 @@ pub const Model = struct {
         return c.blk_folds_do(model.folds orelse return false, &command) == c.BLK_OK;
     }
 
+    /// Opens the fold that hides a cursor. It has to be before the next key: Vim takes a closed fold as
+    /// one line, and an operator would take all of it.
+    pub fn open_hidden(model: *Model) void {
+        if (model.folds) |folds| _ = c.blk_folds_reveal(folds);
+    }
+
     /// A click on the arrow of a line.
     pub fn press_fold(model: *Model, line: u32) bool {
         while (model.step_folds()) {}

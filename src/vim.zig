@@ -274,6 +274,7 @@ pub const Vim = struct {
         if (which != ';' and which != ',') vim.sought = 0;
         vim.has_said = false;
         _ = c.blk_vim_key(vim.engine, window, which, now_ms, &is_unused);
+        model.open_hidden();
         return if (is_unused == 1) .unused else .used;
     }
 
@@ -284,6 +285,7 @@ pub const Vim = struct {
         vim.has_said = false;
         if (!std.mem.eql(u8, text, ";") and !std.mem.eql(u8, text, ",")) vim.sought = 0;
         _ = c.blk_vim_text(vim.engine, window, piece_of(text), now_ms);
+        model.open_hidden();
     }
 
     /// Whether letters go in the text, or in the line of a command.

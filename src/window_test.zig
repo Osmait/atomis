@@ -198,6 +198,17 @@ pub const Stage = struct {
         }
     }
 
+    /// Several letters in one event, as an input method gives them.
+    pub fn gives(stage: *Stage, text: []const u8) !void {
+        const key: gpuzi.testing.Key = @fromBackingInt(1);
+        var stroke = gpuzi.testing.stroke("a");
+        stroke.symbol = .of(text[0]);
+        try stage.run(&.{
+            .{ .key_pressed = .{ .key = key, .stroke = stroke, .text = gpuzi.testing.KeyText.of(text).? } },
+            .{ .key_released = key },
+        });
+    }
+
     pub fn clicks(stage: *Stage, name: []const u8) !void {
         try stage.clicks_with(.left, name);
     }
