@@ -16,8 +16,8 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    crash_location, classify_execution, dedupe_diagnostics, execute_program, instrument_files, report_limit_remainder, report_timed_out_remainder,
-    truncate_chars, ExecuteConfig, InstrumentConfig,
+    crash_location, classify_execution, dedupe_diagnostics, editor_columns, execute_program, instrument_files, report_limit_remainder, report_timed_out_remainder,
+    truncate_chars, ColumnUnit, ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
 
@@ -548,20 +548,19 @@ pub async fn run(
     if result.exit_code != Some(0) || result.signal.is_some() {
         let location =
             crash_location(&result.stderr, &session.root, &snapshot.files, "ts|js|mjs|cjs");
-        emit(RunnerEvent::Diagnostic {
-            owner: "runtime".to_string(),
-            diagnostics: vec![AppDiagnostic {
-                message: "Program threw or exited abnormally".to_string(),
-                path: location.as_ref().map(|(path, _, _)| path.clone()),
-                severity: Severity::Error,
-                line: location.as_ref().map_or(1, |(_, line, _)| *line),
-                column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
-                end_line: None,
-                end_column: None,
-                code: None,
-                source: Some("runtime".to_string()),
-            }],
-        });
+        let mut diagnostics = vec![AppDiagnostic {
+            message: "Program threw or exited abnormally".to_string(),
+            path: location.as_ref().map(|(path, _, _)| path.clone()),
+            severity: Severity::Error,
+            line: location.as_ref().map_or(1, |(_, line, _)| *line),
+            column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("runtime".to_string()),
+        }];
+        editor_columns(&mut diagnostics, &session.root, &snapshot.files, ColumnUnit::Utf16, true);
+        emit(RunnerEvent::Diagnostic { owner: "runtime".to_string(), diagnostics });
         run_tests(&test_catalog, tests.take(), &cancel, &events).await;
         metrics.reason = Some("abnormal exit".to_string());
         return RunnerOutcome {
@@ -1245,7 +1244,7 @@ ok 3 - a\\nb
 #[cfg(test)]
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
-    use crate::languages::whole_run::whole_run;
+    use crate::languages::whole_run::{column, whole_run};
     use crate::protocol::{Language, TestStatus};
 
     #[tokio::test]
@@ -1300,5 +1299,16 @@ describe('a group', () => {
         assert!(status == TestStatus::Skipped && message.starts_with("not run"), "{message}");
         let (status, message) = run.test("of a file that cannot start");
         assert!(status == TestStatus::Failed && message.starts_with("not run") && message.contains("nothing.ts"), "{message}");
+    }
+
+    /// Of the file that the user wrote: the copy that runs has more text in
+    /// the line, before and in the print.
+    #[tokio::test]
+    async fn an_error_is_where_the_user_wrote_it() {
+        let source = "const none: any = undefined;\nconst a = \"ñ😀\"; console.log(a, none.x);\n";
+        let run = whole_run(Language::Ts, &[("main.ts", source)]).await;
+        assert_eq!(run.state, TerminalState::RuntimeError, "{}", run.output);
+        let places: Vec<_> = run.diagnostics.iter().filter(|d| d.source.as_deref() == Some("runtime")).map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        assert_eq!(places, [(Some("src/main.ts"), 2, column(source, 2, "x)"))], "{}", run.output);
     }
 }

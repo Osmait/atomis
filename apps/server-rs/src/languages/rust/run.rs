@@ -138,6 +138,38 @@ impl DirectBuild {
     }
 }
 
+/// The program that runs is a copy: `file!()`, `dbg!` and a panic say the
+/// path of the file that the user has.
+const REMAP: &str = "--remap-path-prefix=generated=src";
+
+/// `cargo build` of the program, with the paths of the user's files.
+fn cargo_build_args(manifest_path: String) -> Vec<String> {
+    let beside_a_library = manifest_path != "Cargo.toml";
+    let mut args: Vec<String> = if beside_a_library {
+        // The library is a crate of its own, and only flags for all of them
+        // get to it. `program_manifest` puts the manifest two folders down,
+        // and cargo names the files from there.
+        let flags = r#"build.rustflags=["--remap-path-prefix=../../generated=src"]"#;
+        vec!["build".into(), "--config".into(), flags.into()]
+    } else {
+        vec!["rustc".into()]
+    };
+    args.extend([
+        "--manifest-path".into(),
+        manifest_path,
+        "--bin".into(),
+        "atomis-session".into(),
+        "--message-format=json".into(),
+        "--quiet".into(),
+        "--offline".into(),
+    ]);
+    if !beside_a_library {
+        // For this crate alone: no dependency is built again.
+        args.extend(["--".into(), REMAP.into()]);
+    }
+    args
+}
+
 fn direct_args(root: &std::path::Path, manifest: &str, build: DirectBuild) -> Option<Vec<String>> {
     if root.join("build.rs").exists() || root.join("src/lib.rs").exists() || declares_dependencies(manifest) {
         return None;
@@ -158,7 +190,7 @@ fn direct_args(root: &std::path::Path, manifest: &str, build: DirectBuild) -> Op
     if matches!(build, DirectBuild::Tests) {
         args.push("--test".into());
     } else {
-        args.extend(["--crate-type".into(), "bin".into()]);
+        args.extend(["--crate-type".into(), "bin".into(), REMAP.into()]);
     }
     args.extend([
         "--error-format=json".into(),
@@ -898,16 +930,7 @@ pub async fn run(
         Some(compile) => compile,
         None => supervisor::run(
             "cargo",
-            &[
-                "build".into(),
-                "--manifest-path".into(),
-                manifest_path,
-                "--bin".into(),
-                "atomis-session".into(),
-                "--message-format=json".into(),
-                "--quiet".into(),
-                "--offline".into(),
-            ],
+            &cargo_build_args(manifest_path),
             RunOptions {
                 cwd: session.root.clone(),
                 limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 8 * 1024 * 1024, 512 * 1024),
@@ -974,20 +997,19 @@ pub async fn run(
     let result = &execution.result;
     if result.exit_code != Some(0) || result.signal.is_some() {
         let location = crash_location(panic_report(&result.stderr), &session.root, &snapshot.files, "rs");
-        emit(RunnerEvent::Diagnostic {
-            owner: "runtime".to_string(),
-            diagnostics: vec![AppDiagnostic {
-                message: "Program panicked or exited abnormally".to_string(),
-                path: location.as_ref().map(|(path, _, _)| path.clone()),
-                severity: Severity::Error,
-                line: location.as_ref().map_or(1, |(_, line, _)| *line),
-                column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
-                end_line: None,
-                end_column: None,
-                code: None,
-                source: Some("runtime".to_string()),
-            }],
-        });
+        let mut diagnostics = vec![AppDiagnostic {
+            message: "Program panicked or exited abnormally".to_string(),
+            path: location.as_ref().map(|(path, _, _)| path.clone()),
+            severity: Severity::Error,
+            line: location.as_ref().map_or(1, |(_, line, _)| *line),
+            column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("runtime".to_string()),
+        }];
+        editor_columns(&mut diagnostics, &session.root, &snapshot.files, ColumnUnit::Display, true);
+        emit(RunnerEvent::Diagnostic { owner: "runtime".to_string(), diagnostics });
         run_tests(session, settings, &test_catalog, test_build.take(), &cancel, &events).await;
         metrics.reason = Some("abnormal exit".to_string());
         return RunnerOutcome {
@@ -1366,7 +1388,7 @@ mod panic_report_tests {
 #[cfg(test)]
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
-    use crate::languages::whole_run::whole_run;
+    use crate::languages::whole_run::{column, whole_run};
     use crate::protocol::{Language, TestStatus};
 
     #[tokio::test]
@@ -1410,6 +1432,27 @@ fn h_waits() {}
         let (status, message) = run.test("g_fails");
         assert!(status == TestStatus::Failed && message.contains("from g"), "{message}");
         assert_eq!(run.test("h_waits").0, TestStatus::Skipped);
+    }
+
+    /// Of the file that the user wrote: the copy that runs has more text in
+    /// the line, before and in the print.
+    #[tokio::test]
+    async fn a_panic_is_where_the_user_wrote_it() {
+        let source = "mod other;\nfn main() {\n\tlet v = \"日😀\"; println!(\"ñ {}\", if v.is_empty() { 1 } else { panic!(\"no\") });\n}\n";
+        let run = whole_run(Language::Rust, &[("main.rs", source), ("other.rs", "")]).await;
+        assert_eq!(run.state, TerminalState::RuntimeError, "{}", run.output);
+        let places: Vec<_> = run.diagnostics.iter().filter(|d| d.source.as_deref() == Some("runtime")).map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        assert_eq!(places, [(Some("src/main.rs"), 3, column(source, 3, "panic!"))], "{}", run.output);
+        assert!(!run.output.contains("generated/"), "{}", run.output);
+        // With a library cargo builds it, and with a dependency too.
+        let library = "pub fn half(n: i32) -> i32 { let zero = n - n; if zero == 0 { panic!(\"half\") } zero }\n";
+        let main = "fn main() {\n    let place = file!(); println!(\"{place}\");\n    atomis_session::half(3);\n}\n";
+        let run = whole_run(Language::Rust, &[("main.rs", main), ("lib.rs", library)]).await;
+        assert!(run.output.contains("src/main.rs\n"), "{}", run.output);
+        let places: Vec<_> = run.diagnostics.iter().filter(|d| d.source.as_deref() == Some("runtime")).map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        assert_eq!(places, [(Some("src/lib.rs"), 1, column(library, 1, "panic!"))], "{}", run.output);
+        let run = whole_run(Language::Rust, &[("main.rs", "fn main() {\n    let place = file!();\n    assert_eq!(place, \"src/main.rs\");\n}\n")]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
     }
 
     /// The answer of the instrumenter is of more than 1 MiB. Patterns: they

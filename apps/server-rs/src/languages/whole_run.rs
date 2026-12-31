@@ -30,6 +30,13 @@ pub(crate) struct WholeRun {
     pub values: HashMap<String, Vec<(String, u32)>>,
 }
 
+/// The column of the editor (UTF-16, from 1) where `text` is in a line.
+pub(crate) fn column(source: &str, line: usize, text: &str) -> u32 {
+    let line = source.lines().nth(line - 1).expect("the line");
+    let at = line.find(text).expect("the text");
+    u32::try_from(line[..at].encode_utf16().count()).expect("a short line") + 1
+}
+
 pub(crate) async fn whole_run(language: Language, files: &[(&str, &str)]) -> WholeRun {
     // Compilers of a machine that is busy: the limit is for a program that
     // hangs, and no test here waits for it.

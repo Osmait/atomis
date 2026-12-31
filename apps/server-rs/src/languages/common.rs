@@ -647,6 +647,9 @@ pub fn crash_location(
     let project = ProjectPaths::new(root, files);
     let extensions: Vec<&str> = extensions.split('|').collect();
     let mut best: Option<(usize, usize, String, u32, Option<u32>)> = None;
+    // Each place that has a column: node's first line has none, and the
+    // stack under it says the same place with one.
+    let mut with_column: Vec<(usize, String, u32, u32)> = Vec::new();
     for file in files {
         let has_extension = file
             .path
@@ -676,6 +679,9 @@ pub fn crash_location(
                 let Some((line, column)) = line_and_column(&text[position + spelling.len()..]) else {
                     continue;
                 };
+                if let Some(column) = column {
+                    with_column.push((position, format!("src/{}", file.path), line, column));
+                }
                 let better = best.as_ref().is_none_or(|(at, length, ..)| {
                     position < *at || (position == *at && spelling.len() > *length)
                 });
@@ -685,7 +691,12 @@ pub fn crash_location(
             }
         }
     }
-    best.map(|(_, _, path, line, column)| (path, line, column))
+    let (_, _, path, line, column) = best?;
+    let column = column.or_else(|| {
+        let same = with_column.iter().filter(|(_, other, at, _)| *other == path && *at == line);
+        same.min_by_key(|(position, ..)| *position).map(|(_, _, _, column)| *column)
+    });
+    Some((path, line, column))
 }
 
 /// `:line[:column]` at the start of `rest`.
@@ -707,6 +718,46 @@ pub enum ColumnUnit {
     Bytes,
     /// Unicode scalar values: rustc.
     CodePoints,
+    /// The editor's own: node.
+    Utf16,
+    /// The columns of a terminal: a panic of Rust, whose compiler counts
+    /// characters in its messages.
+    Display,
+}
+
+impl ColumnUnit {
+    fn size(self, c: char) -> usize {
+        match self {
+            ColumnUnit::Bytes => c.len_utf8(),
+            ColumnUnit::CodePoints => 1,
+            ColumnUnit::Utf16 => c.len_utf16(),
+            ColumnUnit::Display => display_width(c),
+        }
+    }
+}
+
+/// The width that rustc gives a character: 4 for a tab, 2 for the wide ones
+/// of East Asia and the emoji, and none for what is drawn over another.
+/// Without the tables of a crate, so a rare one can be a column off.
+fn display_width(c: char) -> usize {
+    match u32::from(c) {
+        0x09 => 4,
+        0x0300..=0x036f | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f => 0,
+        0x1100..=0x115f
+        | 0x2e80..=0x303e
+        | 0x3041..=0xa4cf
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1f64f
+        | 0x1f680..=0x1f6ff
+        | 0x1f900..=0x1f9ff
+        | 0x1fa70..=0x1faff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
 }
 
 /// Which characters of `generated` are the characters of `source`, for a
@@ -975,19 +1026,13 @@ pub fn editor_columns(
             // The column as a character index in the compiled line, and
             // how far past its end it points (an `expected ';'` at the end).
             let wanted = column.saturating_sub(1) as usize;
-            let (index, past_end) = match unit {
-                ColumnUnit::CodePoints => (wanted.min(compiled_chars.len()), wanted.saturating_sub(compiled_chars.len())),
-                ColumnUnit::Bytes => {
-                    let mut bytes = 0;
-                    let mut chars = 0;
-                    while chars < compiled_chars.len() && bytes + compiled_chars[chars].len_utf8() <= wanted {
-                        bytes += compiled_chars[chars].len_utf8();
-                        chars += 1;
-                    }
-                    let inside = chars < compiled_chars.len();
-                    (chars, if inside { 0 } else { wanted - bytes })
-                }
-            };
+            let mut units = 0;
+            let mut index = 0;
+            while index < compiled_chars.len() && units + unit.size(compiled_chars[index]) <= wanted {
+                units += unit.size(compiled_chars[index]);
+                index += 1;
+            }
+            let past_end = if index < compiled_chars.len() { 0 } else { wanted - units };
             let source_chars: Vec<char> = source_line.chars().collect();
             let source_index = if compiled_line == source_line {
                 index
