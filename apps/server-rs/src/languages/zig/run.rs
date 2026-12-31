@@ -108,13 +108,19 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
-    // The incremental compile server first, when the session qualifies;
-    // `None` from it means "build the classic way", silently.
+    // The incremental compile server first, or the compiler alone, when the
+    // session qualifies; `None` means "build the classic way", silently.
     let compile_started = std::time::Instant::now();
-    let fast = if compile_server::eligible(&session.id, &session.root).await {
-        fast_compile(session, settings, !test_catalog.is_empty(), &cancel).await
+    let way = if compile_server::eligible(&session.id, &session.root).await {
+        Some(FastWay::Server)
+    } else if compile_server::direct(&session.root).await {
+        Some(FastWay::Once)
     } else {
         None
+    };
+    let fast = match way {
+        Some(way) => fast_compile(way, session, settings, !test_catalog.is_empty(), &cancel).await,
+        None => None,
     };
     if cancel.is_cancelled() {
         metrics.compilation_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
@@ -129,7 +135,7 @@ pub async fn run(
             });
             built
         }
-        Some(Err(errors)) => {
+        Some(Err(Refused { errors, timed_out })) => {
             metrics.compilation_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
             // What the classic build would have streamed on stderr.
             emit(RunnerEvent::Output {
@@ -142,8 +148,9 @@ pub async fn run(
                 owner: "compiler".to_string(),
                 diagnostics: editor_diagnostics(parse_compiler_diagnostics_with_origin(&errors, &generated_path_str), session, &snapshot.files),
             });
-            metrics.exit_code = Some(1);
-            metrics.reason = Some("compiler error".to_string());
+            metrics.timed_out = timed_out;
+            metrics.exit_code = (!timed_out).then_some(1);
+            metrics.reason = Some(if timed_out { "compilation timed out" } else { "compiler error" }.to_string());
             return RunnerOutcome {
                 result: metrics,
                 terminal_state: TerminalState::CompileError,
@@ -175,24 +182,42 @@ struct Executables {
     tests: std::path::PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum FastWay {
+    /// The compile server of the session.
+    Server,
+    /// A compiler for this build only.
+    Once,
+}
+
+/// A program that did not compile: the errors in the compiler's text format.
+struct Refused {
+    errors: String,
+    timed_out: bool,
+}
+
 /// The program and, when there are tests, the test binary, each from its
-/// compile server, in parallel. `None`: build the classic way instead.
-/// `Some(Err)`: the compiler's errors, in its text format.
+/// compiler, in parallel. `None`: build the classic way instead.
 async fn fast_compile(
+    way: FastWay,
     session: &Session,
     settings: &SessionSettings,
     has_tests: bool,
     cancel: &CancellationToken,
-) -> Option<Result<(std::path::PathBuf, std::path::PathBuf), String>> {
+) -> Option<Result<(std::path::PathBuf, std::path::PathBuf), Refused>> {
     use compile_server::{Kind, Update};
     // The compiler needs none of what Network or Serve widen, and a policy
     // that changed with them restarted both servers (and their warm cache)
     // on every toggle.
     let sandbox = settings.sandbox.then(|| std::sync::Arc::clone(&session.sandbox_policy));
-    let program = compile_server::update(&session.id, Kind::Program, &session.root, sandbox.as_ref(), cancel);
+    let build = async |kind| match way {
+        FastWay::Server => compile_server::update(&session.id, kind, &session.root, sandbox.as_ref(), cancel).await,
+        FastWay::Once => compile_server::build_once(kind, &session.root, sandbox.as_ref(), cancel).await,
+    };
+    let program = build(Kind::Program);
     let tests = async {
         if has_tests {
-            compile_server::update(&session.id, Kind::Tests, &session.root, sandbox.as_ref(), cancel).await
+            build(Kind::Tests).await
         } else {
             // Never run: a placeholder that reads as "built".
             Some(Update::Built(session.root.join("zig-out/bin/atomis-tests")))
@@ -204,21 +229,20 @@ async fn fast_compile(
         // program does not import) after them. Both come from the same
         // sources, so most errors appear in both — the parser dedupes.
         (Some(program), Some(tests)) => {
-            let mut errors = String::new();
+            let mut refused = Refused { errors: String::new(), timed_out: false };
             for update in [program, tests] {
-                if let Update::Failed(text) = update {
-                    errors.push_str(&text);
+                match update {
+                    Update::Failed(text) => refused.errors.push_str(&text),
+                    Update::TimedOut => refused.timed_out = true,
+                    Update::Built(_) => {}
                 }
             }
-            Some(Err(errors))
+            Some(Err(refused))
         }
         _ => None,
     }
 }
 
-/// `zig build instrumented [tests]`: the path for tests, package
-/// dependencies, libc, other systems, and whenever the compile server
-/// cannot be used. On failure, the finished outcome to return.
 /// Zig counts byte columns; the editor counts UTF-16 of the source (see
 /// `editor_columns`). Only a position in the instrumented copy is mapped
 /// through its insertions: the test build compiles `src/` itself, and its
@@ -245,6 +269,9 @@ fn editor_diagnostics(
         .collect()
 }
 
+/// `zig build instrumented [tests]`: the path for package dependencies, for
+/// libc on Linux, and whenever the compiler alone cannot be used. On
+/// failure, the finished outcome to return.
 #[expect(clippy::too_many_arguments, reason = "the run's state, threaded through; splitting it is MYP-878's runner refactor")]
 async fn classic_compile(
     session: &Session,
@@ -525,7 +552,10 @@ async fn run_tests(
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
     use crate::languages::whole_run::{column, whole_run};
+    use crate::domain::session::{SessionSettings, Snapshot};
+    use crate::languages::runtime::RunnerEvent;
     use crate::protocol::{Language, Severity, TestStatus};
+    use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
     async fn files_in_folders_find_the_runtime() {
@@ -639,5 +669,79 @@ test "h is quiet" {
         assert_eq!(run.state, TerminalState::CompileError);
         let all = format!("{} {:?}", run.output, run.diagnostics);
         assert!(all.contains("@as(comptime_int, 8)"), "{all}");
+    }
+
+    /// Runs `main.zig` in the session of `root` with this input.
+    async fn run_in(root: &std::path::Path, main: &str, input: &str) -> (TerminalState, Vec<RunnerEvent>) {
+        // The sandbox of Linux is not what is looked at here.
+        let settings = SessionSettings { sandbox: false, ..SessionSettings::default() };
+        std::fs::write(root.join("src/main.zig"), main).unwrap();
+        let session = crate::domain::scheduler::tests::test_session_for(Language::Zig, settings.clone(), root.to_path_buf());
+        session.set_input(input.to_string()).await.unwrap();
+        let uri = format!("file://{}/src/main.zig", root.display());
+        let files = vec![crate::protocol::ProjectFile { path: "main.zig".into(), uri: uri.clone(), source: main.into() }];
+        let snapshot = Snapshot { version: 1, uri, source: main.into(), files, updated_at: 0 };
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = super::run(&session, &snapshot, &settings, CancellationToken::new(), events).await;
+        let mut all = Vec::new();
+        while let Some(event) = received.recv().await {
+            all.push(event);
+        }
+        (outcome.terminal_state, all)
+    }
+
+    fn value(events: &[RunnerEvent], name: &str) -> Option<String> {
+        events.iter().find_map(|event| match event {
+            RunnerEvent::Probe { raw, .. } if raw.name == name => Some(raw.preview.clone()),
+            _ => None,
+        })
+    }
+
+    /// `zig build` compiles the program of `build.zig` in each new session:
+    /// three seconds that only a session with packages needs.
+    #[tokio::test]
+    async fn only_a_session_with_packages_needs_zig_build() {
+        let root = std::env::temp_dir().join(format!("atomis-zig-direct-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+        crate::languages::packs::scaffold(Language::Zig, &root).await.unwrap();
+        // Kept over the runs: `zig build` is seen by the folder it installs in.
+        let built = || root.join("zig-out").exists();
+
+        // The input is another one and the text the same.
+        let reads = "extern fn getchar() c_int;\npub fn main() void {\n    const read = getchar();\n    _ = read;\n}\ntest \"t\" {}\n";
+        for (input, want) in [("A", "65"), ("B", "66"), ("", "-1")] {
+            let (state, events) = run_in(&root, reads, input).await;
+            assert_eq!((state, value(&events, "read").as_deref()), (TerminalState::Succeeded, Some(want)), "{input:?}");
+            assert!(events.iter().any(|event| matches!(event, RunnerEvent::TestSummary { passed: 1, failed: 0, .. })));
+        }
+        // What the compiler refuses, in the program and in a test only.
+        for (source, line) in [("pub fn main() void {\n    const a: u8 = 300;\n    _ = a;\n}\n", 2), ("pub fn main() void {}\ntest \"t\" {\n    const a: u8 = 300;\n    _ = a;\n}\n", 3)] {
+            let (state, events) = run_in(&root, source, "").await;
+            assert_eq!(state, TerminalState::CompileError);
+            let found: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    RunnerEvent::Diagnostic { owner, diagnostics } if owner == "compiler" => Some(diagnostics),
+                    _ => None,
+                })
+                .flatten()
+                .map(|d| (d.path.as_deref(), d.line, d.column))
+                .collect();
+            assert_eq!(found, [(Some("src/main.zig"), line, 19)]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!built(), "zig build was used");
+
+        let pack = root.join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("pack.zig"), "pub fn seven() u32 {\n    return 7;\n}\n").unwrap();
+        std::fs::write(pack.join("build.zig"), "pub fn build(b: *@import(\"std\").Build) void {\n    _ = b.addModule(\"pack\", .{ .root_source_file = b.path(\"pack.zig\") });\n}\n").unwrap();
+        let manifest = std::fs::read_to_string(root.join("build.zig.zon")).unwrap();
+        std::fs::write(root.join("build.zig.zon"), manifest.replacen(".paths", ".dependencies = .{ .pack = .{ .path = \"pack\" } },\n    .paths", 1)).unwrap();
+        let (state, events) = run_in(&root, "const pack = @import(\"pack\");\npub fn main() void {\n    const got = pack.seven();\n    _ = got;\n}\n", "").await;
+        assert_eq!((state, value(&events, "got").as_deref()), (TerminalState::Succeeded, Some("7")));
+        assert!(built());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

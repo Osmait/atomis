@@ -22,6 +22,9 @@
 //!   not: they get a second server (`zig test` with the session's test
 //!   runner), built in parallel with the program.
 //!
+//! On a Mac, where no server can be kept, a session without packages calls
+//! the compiler once for each build (`build_once`).
+//!
 //! Anything unexpected — a crash, a protocol error, a timeout — kills the
 //! server and the run falls back to `zig build`, so the worst case is the
 //! old speed. A server costs ~120 MB while it lives; one unused for
@@ -55,9 +58,20 @@ impl Kind {
         }
     }
 
-    /// The compiler invocation, the same build `build.zig` describes.
+    /// The compiler invocation of a server, the same build `build.zig`
+    /// describes.
     fn args(self, root: &Path) -> Vec<String> {
-        let path = |file: &str| root.join(file).to_string_lossy().into_owned();
+        self.invocation(&|file| root.join(file).to_string_lossy().into_owned(), "-fincremental")
+    }
+
+    /// The one of [`build_once`]: word by word what `zig build` calls the
+    /// compiler with, relative paths too, so that errors and traces name the
+    /// files as they do there.
+    fn args_once(self) -> Vec<String> {
+        self.invocation(&str::to_string, "-lc")
+    }
+
+    fn invocation(self, path: &dyn Fn(&str) -> String, mode: &str) -> Vec<String> {
         let mut args: Vec<String> = match self {
             Kind::Program => vec!["build-exe".into(), format!("-Mroot={}", path("generated/main.zig"))],
             Kind::Tests => vec![
@@ -67,10 +81,7 @@ impl Kind {
                 path("runzig_test_runner.zig"),
             ],
         };
-        args.extend(
-            ["-Odebug", "-fincremental", "--listen=-", "--cache-dir", ".zig-cache", "--name", self.name()]
-                .map(String::from),
-        );
+        args.extend(["-Odebug", mode, "--listen=-", "--cache-dir", ".zig-cache", "--name", self.name()].map(String::from));
         args
     }
 }
@@ -122,6 +133,8 @@ pub enum Update {
     Built(PathBuf),
     /// It did not; the errors, in the compiler's own text format.
     Failed(String),
+    /// It was still compiling after `UPDATE_TIMEOUT`.
+    TimedOut,
 }
 
 /// Whether this session's run can use the server at all.
@@ -143,6 +156,66 @@ pub async fn eligible(session_id: &str, root: &Path) -> bool {
         .await
         .unwrap_or_default();
     !declares_dependencies(&manifest)
+}
+
+/// Whether the session can be built with [`build_once`]: where no server
+/// can be kept (see `eligible`), and nothing has to be wired by `build.zig`.
+/// On Linux, a session that comes here needs libc or has a server that
+/// failed, and stays on `zig build`.
+pub async fn direct(root: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return false;
+    }
+    let manifest = tokio::fs::read_to_string(root.join("build.zig.zon")).await.unwrap_or_default();
+    !declares_dependencies(&manifest)
+}
+
+/// Builds once with a compiler that ends after it: what `zig build` does,
+/// without the program of `build.zig`, which took 2.8 s to compile in each
+/// new session and 0.2 s to run each time. It listens like a server because
+/// only then the compiler takes a build that did not change from its cache.
+/// (It cannot be kept: without `-fincremental`, the second update of one
+/// process fails.) `None` as in [`update`].
+pub async fn build_once(
+    kind: Kind,
+    root: &Path,
+    sandbox: Option<&Arc<SandboxPolicy>>,
+    cancel: &CancellationToken,
+) -> Option<Update> {
+    use tracing::Instrument;
+    let build = async {
+        let mut server = match spawn(kind.args_once(), root, sandbox, None).await {
+            Ok(server) => server,
+            Err(error) => {
+                tracing::warn!(%error, "the zig compiler failed to start");
+                return None;
+            }
+        };
+        let answer = tokio::select! {
+            answer = tokio::time::timeout(UPDATE_TIMEOUT, request_update(&mut server)) => Some(answer),
+            () = cancel.cancelled() => None,
+        };
+        if matches!(answer, Some(Ok(Ok(_)))) {
+            shut_down(server).await;
+        } else {
+            // Gone before the next run writes the same folders.
+            let _ = server.child.kill().await;
+        }
+        match answer? {
+            Ok(Ok(BuildAnswer::Built(digest))) => Some(Update::Built(executable(root, &digest, kind))),
+            Ok(Ok(BuildAnswer::Failed(errors))) => Some(Update::Failed(errors)),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the zig compiler failed; falling back to zig build");
+                None
+            }
+            Err(_) => Some(Update::TimedOut),
+        }
+    };
+    build.instrument(tracing::info_span!("zig compile", label = ?kind)).await
+}
+
+fn executable(root: &Path, digest: &str, kind: Kind) -> PathBuf {
+    root.join(".zig-cache/o").join(digest).join(kind.name())
 }
 
 /// A manifest whose `.dependencies` names any package: those are wired
@@ -200,7 +273,7 @@ async fn update_inner(
     if slot.is_none() {
         let started = {
             use tracing::Instrument;
-            spawn(kind, root, sandbox, key).instrument(tracing::info_span!("start compile server")).await
+            spawn(kind.args(root), root, sandbox, key).instrument(tracing::info_span!("start compile server")).await
         };
         match started {
             Ok(server) => *slot = Some(server),
@@ -223,9 +296,7 @@ async fn update_inner(
         return None;
     }
     match answer {
-        Ok(Ok(BuildAnswer::Built(digest))) => Some(Update::Built(
-            root.join(".zig-cache/o").join(digest).join(kind.name()),
-        )),
+        Ok(Ok(BuildAnswer::Built(digest))) => Some(Update::Built(executable(root, &digest, kind))),
         Ok(Ok(BuildAnswer::Failed(errors))) => {
             if wants_libc(&errors) {
                 needs_libc().insert(session_id.to_string());
@@ -299,7 +370,7 @@ pub async fn count() -> usize {
 }
 
 async fn spawn(
-    kind: Kind,
+    args: Vec<String>,
     root: &Path,
     sandbox: Option<&Arc<SandboxPolicy>>,
     key: Option<Arc<SandboxPolicy>>,
@@ -307,7 +378,7 @@ async fn spawn(
     let mut command = tokio::process::Command::new("zig");
     crate::exec::supervisor::scrub_child_env(&mut command);
     command
-        .args(kind.args(root))
+        .args(args)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -665,6 +736,11 @@ mod tests {
         assert!(tests.windows(2).any(|w| w == ["--test-runner", "/s/runzig_test_runner.zig"]));
         // Neither links libc: Zig 0.17 cannot link it incrementally.
         assert!(!program.contains(&"-lc".to_string()) && !tests.contains(&"-lc".to_string()));
+        // Built once, both do, and nothing is incremental.
+        for (once, kept) in [(Kind::Program.args_once(), program), (Kind::Tests.args_once(), tests)] {
+            let same: Vec<String> = kept.iter().map(|arg| arg.replace("/s/", "").replace("-fincremental", "-lc")).collect();
+            assert_eq!(once, same);
+        }
     }
 
     #[test]
