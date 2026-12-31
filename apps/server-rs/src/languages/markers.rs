@@ -44,6 +44,11 @@ const MARKER_PREFIX: &str = "\u{1e}ATOMIS_LOG:";
 /// holdback keeps the rest — but it must not be smaller than a marker.)
 const MAX_PENDING_MARKER: usize = 8192;
 
+/// Plain lines that come together are sent one by one up to this many, for
+/// each is a row of the output. More are a flood, and go as one: a client
+/// keeps 500 rows, and 512 KiB of short lines were 87,000 messages.
+const MAX_LINES_APART: usize = 100;
+
 /// Whether stderr is in the middle of an error report, whose every line is
 /// shown as an error and none as the output of a source line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +190,10 @@ impl<'a> MarkerParser<'a> {
     }
 
     fn emit_text(&mut self, text: &str, location: Option<&LogSourceLocation>) {
+        // A line with a place says what that place wrote, and an error is
+        // told from what is around it: only the others can go together.
+        let flood = location.is_none() && text.bytes().filter(|byte| *byte == b'\n').count() > MAX_LINES_APART;
+        let mut plain = String::new();
         // Split into lines keeping trailing newlines: /[^\n]*\n|[^\n]+/g
         let mut rest = text;
         while !rest.is_empty() {
@@ -202,6 +211,11 @@ impl<'a> MarkerParser<'a> {
             };
             let in_block = self.detect_errors && self.advance_error_block(line);
             let line_is_error = self.detect_errors && (in_block || line_has_error(line));
+            if flood && !line_is_error {
+                plain.push_str(line);
+                continue;
+            }
+            self.emit_plain(&mut plain);
             let source = if in_block { None } else { location.cloned() };
             (self.emit)(
                 self.stream,
@@ -213,6 +227,14 @@ impl<'a> MarkerParser<'a> {
                 },
                 source,
             );
+        }
+        self.emit_plain(&mut plain);
+    }
+
+    fn emit_plain(&mut self, plain: &mut String) {
+        if !plain.is_empty() {
+            (self.emit)(self.stream, plain, OutputCategory::Program, None);
+            plain.clear();
         }
     }
 
@@ -388,6 +410,29 @@ mod tests {
         parser.flush();
         drop(parser);
         Arc::try_unwrap(sink).expect("sink").into_inner().expect("sink")
+    }
+
+    #[test]
+    fn a_flood_of_plain_lines_goes_together_and_nothing_else_does() {
+        let lines = |count: usize| (0..count).map(|n| format!("{n}\n")).collect::<String>();
+        // A few are a row each, as ever.
+        assert_eq!(collect(&[&lines(50)], true).len(), 50);
+
+        let text = format!("{}main.c:1:1: error: bad\n{}", lines(3000), lines(2000));
+        let found = collect(&[&text], true);
+        assert_eq!(found.iter().map(|(chunk, ..)| chunk.as_str()).collect::<String>(), text);
+        let errors: Vec<_> = found.iter().filter(|(_, category, _)| *category == OutputCategory::Error).collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "main.c:1:1: error: bad\n");
+        assert!(found.len() <= 5, "{}", found.len());
+
+        // What a place wrote stays apart, however much it is.
+        let marked = format!("{}\u{1e}ATOMIS_LOG:1:4:9\u{1f}", lines(300));
+        let found = collect(&[&marked], false);
+        assert_eq!(found.iter().filter(|(_, _, place)| place.is_some()).count(), 300);
+        // And so do the lines of a crash.
+        let crash = format!("thread 'main' panicked at src/main.rs:2:5:\n{}", lines(300));
+        assert_eq!(collect(&[&crash], true).len(), 301);
     }
 
     #[test]
