@@ -12,7 +12,10 @@ pub const Range = struct {
 
 pub const Probe = struct {
     probe_id: [32]u8,
+    /// As it is read: `type` for `@"type"`.
     name: []const u8,
+    /// As it is written, a piece of the source.
+    expression: []const u8,
     supported: bool,
     reason: ?[]const u8,
     range: Range,
@@ -33,6 +36,48 @@ pub const Result = struct {
 };
 
 const Position = struct { line: usize, column: usize };
+
+/// What an identifier says: `@"a \"b\""` is `a "b"`.
+fn readName(allocator: std.mem.Allocator, written: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, written, "@\"")) {
+        return std.zig.string_literal.parseAlloc(allocator, written[1..]) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidLiteral => allocator.dupe(u8, written),
+        };
+    }
+    return allocator.dupe(u8, written);
+}
+
+/// Whether the compiler refuses the file for what it says alone: a constant
+/// that nobody uses, a variable that never changes, a discard too many. In
+/// the copy a probe is a use, and `_ = &x` might change `x`: with them it
+/// would compile, and run a program that is not valid.
+///
+/// The compiler asks with a function that calls itself for each expression
+/// inside another, in a thread with a stack of 60 MiB. The frames here have
+/// the checks of a safe build, so the stack is bigger; what is not touched
+/// takes no memory. Without a thread the file is taken as good, as it was
+/// before anybody asked.
+const Refusal = struct {
+    allocator: std.mem.Allocator,
+    tree: Ast,
+    refused: bool = false,
+
+    const stack_size = 512 * 1024 * 1024;
+
+    fn ask(allocator: std.mem.Allocator, tree: Ast) bool {
+        var refusal: Refusal = .{ .allocator = allocator, .tree = tree };
+        const thread = std.Thread.spawn(.{ .stack_size = stack_size }, run, .{&refusal}) catch return false;
+        thread.join();
+        return refusal.refused;
+    }
+
+    fn run(refusal: *Refusal) void {
+        var zir = std.zig.AstGen.generate(refusal.allocator, refusal.tree) catch return;
+        defer zir.deinit(refusal.allocator);
+        refusal.refused = zir.hasCompileErrors();
+    }
+};
 
 /// Byte offset of every line's start, so a position is a binary search and
 /// a walk along one line rather than along the whole file.
@@ -748,7 +793,8 @@ pub fn instrumentWith(
         const active = supported and (auto_inspect or is_manual);
         try probes.append(allocator, .{
             .probe_id = id,
-            .name = try allocator.dupe(u8, name),
+            .name = try readName(allocator, name),
+            .expression = name,
             .supported = supported,
             .reason = reason,
             .range = .{
@@ -795,7 +841,8 @@ pub fn instrumentWith(
         const is_manual = selected(&id, manual_ids);
         try probes.append(allocator, .{
             .probe_id = id,
-            .name = try allocator.dupe(u8, name),
+            .name = try readName(allocator, name),
+            .expression = name,
             .supported = true,
             .reason = null,
             .range = .{
@@ -809,6 +856,16 @@ pub fn instrumentWith(
             .insertion_byte = if (auto_inspect or is_manual) end_byte else null,
             .mode = if (is_manual) .manual else .auto,
         });
+    }
+
+    // The copy is then the file as it is, and the compiler says why.
+    if (Refusal.ask(allocator, tree)) {
+        for (probes.items) |*probe| probe.insertion_byte = null;
+        return .{
+            .generated = try allocator.dupe(u8, source[0..source.len]),
+            .probes = try probes.toOwnedSlice(allocator),
+            .parse_diagnostics = &.{},
+        };
     }
 
     const Insertion = struct {
@@ -881,7 +938,7 @@ pub fn instrumentWith(
     const Observed = struct { name: []const u8, start_byte: usize };
     var observed_names: std.ArrayList(Observed) = .empty;
     for (probes.items) |probe| {
-        if (probe.insertion_byte != null) try observed_names.append(scratch, .{ .name = probe.name, .start_byte = probe.range.start_byte });
+        if (probe.insertion_byte != null) try observed_names.append(scratch, .{ .name = probe.expression, .start_byte = probe.range.start_byte });
     }
     for (insertions.items) |insertion| {
         const loop = insertion.loop orelse continue;
@@ -944,13 +1001,13 @@ pub fn instrumentWith(
             .log_marker => {
                 const suffix: []const u8 = if (insertion.closes_loop_block) " }" else "";
                 if (insertion.loop) |loop|
-                    try generated.print(allocator, " @import(\"{s}\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{s}\" }}, {s});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, loop.line, loop.column, loop.variable, loop.variable, suffix })
+                    try generated.print(allocator, " @import(\"{s}\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{f}\" }}, {s});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, loop.line, loop.column, std.zig.fmtString(try readName(scratch, loop.variable)), loop.variable, suffix })
                 else
                     try generated.print(allocator, " @import(\"{s}\").logSource(.{{ .file_id = {d}, .line = {d}, .column = {d} }});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, suffix });
             },
             .probe => {
                 const probe = probes.items[insertion.probe_index];
-                try generated.print(allocator, " @import(\"{s}\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{s}\" }});", .{ runtime_import, &probe.probe_id, probe.name, probe.range.start_line, probe.range.start_column, probe.name });
+                try generated.print(allocator, " @import(\"{s}\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{f}\" }});", .{ runtime_import, &probe.probe_id, probe.expression, probe.range.start_line, probe.range.start_column, std.zig.fmtString(probe.name) });
             },
         }
     }
@@ -1293,7 +1350,7 @@ test "freshly allocated memory is catalogued but never rendered" {
 }
 
 test "generated code is not reinstrumented" {
-    const source: [:0]const u8 = "pub fn main() void { const x = 1; }";
+    const source: [:0]const u8 = "pub fn main() void { const x = 1; _ = x; }";
     const first = try instrument(std.testing.allocator, source, "file:///once.zig", true, &.{}, 0);
     defer {
         for (first.probes) |probe| std.testing.allocator.free(probe.name);
@@ -1441,9 +1498,10 @@ test "positions and scopes hold across a large file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena.allocator(), "const std = @import(\"std\");");
     for (0..300) |k| try source.print(arena.allocator(),
-        \\fn f{d}(y: u32) u32 {{
-        \\    var total: u32 = y;
+        \\fn fun{d}(y: u32) u32 {{
+        \\    var total: u32 = 0;
         \\    for (0..2) |j| {{
         \\        total += 1;
         \\        std.debug.print("{{d}}", .{{j}});
@@ -1603,4 +1661,38 @@ test "slots of a managed list and a realloc through any receiver are not probed 
         if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
     }
     try std.testing.expect(!lines[4] and !lines[6]);
+}
+
+test "a file that the compiler refuses is copied as it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{
+        "pub fn main() void {\n    const unused = 1;\n}\n",
+        "pub fn main() void {\n    var never: u8 = 1;\n    _ = never;\n}\n",
+        "pub fn main() void {\n    const used: u8 = 1;\n    _ = used;\n    f(used);\n}\nfn f(_: u8) void {}\n",
+        "pub fn main() void {\n    for (0..2) |i| {\n        std.debug.print(\"\", .{});\n    }\n}\nconst std = @import(\"std\");\n",
+    }) |source| {
+        const result = try instrument(arena.allocator(), source, "file:///bad.zig", true, &.{}, 0);
+        try std.testing.expectEqualStrings(source, result.generated.?);
+        for (result.probes) |probe| try std.testing.expectEqual(null, probe.insertion_byte);
+    }
+}
+
+test "a name in quotes is written as it is and read without them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const letters: [300]u8 = @splat('n');
+    const long: []const u8 = &letters;
+    const source = try std.fmt.allocPrintSentinel(
+        arena.allocator(),
+        "pub fn main() void {{\n    var @\"a \\\"b\\\"\": u8 = 1;\n    @\"a \\\"b\\\"\" = 2;\n    const {s}: u8 = 3;\n    _ = {s};\n}}\n",
+        .{ long, long },
+        0,
+    );
+    const result = try instrument(arena.allocator(), source, "file:///names.zig", true, &.{}, 0);
+    try std.testing.expectEqualStrings("a \"b\"", result.probes[0].name);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.generated.?, ", @\"a \\\"b\\\"\", .{"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.generated.?, ".name = \"a \\\"b\\\"\" }"));
+    const named = try std.fmt.allocPrint(arena.allocator(), ".name = \"{s}\"", .{long});
+    try std.testing.expect(std.mem.indexOf(u8, result.generated.?, named) != null);
 }

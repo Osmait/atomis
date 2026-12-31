@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::common::{compile_failure_reason, truncate_chars, INSTRUMENTER_STDOUT};
+use crate::languages::common::{compile_failure_reason, crash_location, editor_columns, truncate_chars, ColumnUnit, INSTRUMENTER_STDOUT};
 use crate::languages::markers::MarkerParser;
 use crate::languages::packs;
 use crate::languages::test_run::{self, TestRun};
@@ -259,7 +259,7 @@ pub async fn run(
         &test_catalog,
         cancel,
         events,
-        generated_path_str,
+        &snapshot.files,
         metrics,
     )
     .await
@@ -449,7 +449,7 @@ async fn run_executable(
     test_catalog: &[TestCase],
     cancel: CancellationToken,
     events: Events,
-    generated_path_str: String,
+    files: &[crate::protocol::ProjectFile],
     mut metrics: RunResult,
 ) -> RunnerOutcome {
     let emit = |event: RunnerEvent| {
@@ -558,21 +558,20 @@ async fn run_executable(
         };
     }
     if execution.exit_code != Some(0) || execution.signal.is_some() {
-        let location = find_runtime_location(&execution.stderr, &generated_path_str);
-        emit(RunnerEvent::Diagnostic {
-            owner: "runtime".to_string(),
-            diagnostics: vec![AppDiagnostic {
-                message: "Program panicked or exited abnormally".to_string(),
-                path: None,
-                severity: Severity::Error,
-                line: location.map(|l| l.0).unwrap_or(1),
-                column: location.map(|l| l.1).unwrap_or(1),
-                end_line: None,
-                end_column: None,
-                code: None,
-                source: Some("runtime".to_string()),
-            }],
-        });
+        let location = crash_location(&execution.stderr, &session.root, files, "zig");
+        let mut diagnostics = vec![AppDiagnostic {
+            message: "Program panicked or exited abnormally".to_string(),
+            path: location.as_ref().map(|(path, _, _)| path.clone()),
+            severity: Severity::Error,
+            line: location.as_ref().map_or(1, |(_, line, _)| *line),
+            column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("runtime".to_string()),
+        }];
+        editor_columns(&mut diagnostics, &session.root, files, ColumnUnit::Bytes, true);
+        emit(RunnerEvent::Diagnostic { owner: "runtime".to_string(), diagnostics });
         run_tests(session, settings, test_catalog, &executables.tests, &cancel, &events).await;
         metrics.reason = Some("abnormal exit".to_string());
         return RunnerOutcome {
@@ -589,16 +588,6 @@ async fn run_executable(
         result: metrics,
         terminal_state: TerminalState::Succeeded,
     }
-}
-
-fn find_runtime_location(stderr: &str, generated_path: &str) -> Option<(u32, u32)> {
-    let needle = format!("{generated_path}:");
-    let index = stderr.find(&needle)?;
-    let rest = &stderr[index + needle.len()..];
-    let line: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let rest = rest.strip_prefix(&line)?.strip_prefix(':')?;
-    let column: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    Some((line.parse().ok()?, column.parse().ok()?))
 }
 
 async fn run_tests(
@@ -630,8 +619,8 @@ async fn run_tests(
 #[cfg(test)]
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
-    use crate::languages::whole_run::whole_run;
-    use crate::protocol::{Language, TestStatus};
+    use crate::languages::whole_run::{column, whole_run};
+    use crate::protocol::{Language, Severity, TestStatus};
 
     #[tokio::test]
     async fn files_in_folders_find_the_runtime() {
@@ -697,5 +686,53 @@ test "h is quiet" {
         assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
         assert_eq!(run.test("g passes and prints").0, TestStatus::Passed);
         assert_eq!(run.test("h is quiet"), (TestStatus::Failed, "Last".into()));
+    }
+
+    /// A probe is a use, and `_ = &x` hides more: the copy compiled and ran
+    /// what the compiler refuses.
+    #[tokio::test]
+    async fn what_the_compiler_refuses_does_not_run() {
+        let source = "const std = @import(\"std\");\npub fn main() void {\n    const unused = 1;\n    const used = 3;\n    _ = used;\n    std.debug.print(\"{d}\\n\", .{used});\n    for (0..2) |i| {\n        std.debug.print(\"x\\n\", .{});\n    }\n}\n";
+        let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
+        assert_eq!(run.state, TerminalState::CompileError, "{}", run.output);
+        let mut said: Vec<_> = run.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| (d.path.as_deref(), d.line, d.column, d.message.as_str())).collect();
+        said.sort();
+        let path = Some("src/main.zig");
+        assert_eq!(
+            said,
+            [
+                (path, 3, 11, "unused local constant"),
+                (path, 5, 9, "pointless discard of local constant"),
+                (path, 7, 17, "unused capture"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_in_quotes_is_shown() {
+        let source = "const std = @import(\"std\");\npub fn main() void {\n    const @\"type\": u32 = 4;\n    const @\"a \\\"b\\\"\": u32 = 5;\n    for (0..2) |@\"for\"| std.debug.print(\"{d} {d}\\n\", .{ @\"type\" + @\"for\", @\"a \\\"b\\\"\" });\n}\n";
+        let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        assert_eq!(run.values["type"], [("4".to_string(), 1)]);
+        assert_eq!(run.values["a \"b\""], [("5".to_string(), 1)]);
+    }
+
+    /// It said 1:1 and no file when another file, or a long line, was the place.
+    #[tokio::test]
+    async fn a_panic_is_where_the_user_wrote_it() {
+        let math = "pub fn half(n: u32) u32 {\n    const zero = n - n; if (zero == 0) @panic(\"half\"); return zero;\n}\n";
+        let main = "const math = @import(\"utils/math.zig\");\npub fn main() void {\n    const n = math.half(3); _ = n;\n}\n";
+        let run = whole_run(Language::Zig, &[("main.zig", main), ("utils/math.zig", math)]).await;
+        let places: Vec<_> = run.diagnostics.iter().filter(|d| d.source.as_deref() == Some("runtime")).map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        assert_eq!(places, [(Some("src/utils/math.zig"), 2, column(math, 2, "@panic"))], "{}", run.output);
+    }
+
+    #[tokio::test]
+    async fn what_compile_log_writes_is_said() {
+        let source = "pub fn main() void {\n    @compileLog(\"size\", @sizeOf(u64));\n}\n";
+        let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
+        assert_eq!(run.state, TerminalState::CompileError);
+        let all = format!("{} {:?}", run.output, run.diagnostics);
+        assert!(all.contains("@as(comptime_int, 8)"), "{all}");
     }
 }

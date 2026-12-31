@@ -461,6 +461,12 @@ fn render_error_bundle(body: &[u8]) -> Result<String, String> {
     for i in 0..count {
         bundle.render(bundle.at(start + i)?, "error", &mut out, 0)?;
     }
+    // What `@compileLog` was given, under its error.
+    let log = bundle.text(bundle.at(2)?);
+    if !log.is_empty() {
+        out.push_str("\nCompile Log Output:\n");
+        out.push_str(&log);
+    }
     Ok(out)
 }
 
@@ -681,6 +687,21 @@ mod tests {
             "generated/main.zig:27:38: error: expected type 'u8', found '*const [2:0]u8'\n\
              generated/main.zig:4:5: note: parameter type declared here\n\
              error: no location\n"
+        );
+    }
+
+    #[test]
+    fn what_compile_log_was_given_follows_the_errors() {
+        let mut body = bundle(&[("found compile log statement", Some(("generated/main.zig", 1, 4)), &[])]);
+        // The last string of the table, and its place in the header.
+        let strings = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        let text = b"@as(comptime_int, 8)\n\0";
+        body.extend(text);
+        body[4..8].copy_from_slice(&(strings + text.len() as u32).to_le_bytes());
+        body[16..20].copy_from_slice(&strings.to_le_bytes());
+        assert_eq!(
+            render_error_bundle(&body).unwrap(),
+            "generated/main.zig:2:5: error: found compile log statement\n\nCompile Log Output:\n@as(comptime_int, 8)\n"
         );
     }
 
