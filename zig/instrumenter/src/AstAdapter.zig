@@ -274,9 +274,19 @@ const Index = struct {
 
     fn enclosingLoop(index: Index, node: Ast.Node.Index) ?LoopContext {
         const at = index.loops.around(index.tree, node) orelse return null;
+        // A function of a container declared in the loop cannot use the
+        // variable of the loop: "'i' not accessible from inner function".
+        if (index.functions.around(index.tree, node)) |function| {
+            if (index.functions.first[function] > index.loops.first[at]) return null;
+        }
         const loop = index.loops.payload[at];
         const loop_pos = index.position(index.tree.tokenStart(index.tree.nodeMainToken(loop)));
-        return .{ .line = loop_pos.line, .column = loop_pos.column, .variable = index.tree.tokenSlice(index.loops.extra[at]) };
+        return .{
+            .line = loop_pos.line,
+            .column = loop_pos.column,
+            .variable = index.tree.tokenSlice(index.loops.extra[at]),
+            .variable_byte = index.tree.tokenStart(index.loops.extra[at]),
+        };
     }
 };
 
@@ -284,6 +294,8 @@ const LoopContext = struct {
     line: usize,
     column: usize,
     variable: []const u8,
+    /// Where the loop names it.
+    variable_byte: usize,
 };
 
 fn plainIdentifier(value: []const u8) bool {
@@ -801,7 +813,7 @@ pub fn instrumentWith(
 
     const Insertion = struct {
         offset: usize,
-        kind: enum { probe, comment_open, log_block_open, log_marker, flush },
+        kind: enum { probe, discard_address, log_block_open, log_marker, flush },
         probe_index: usize = 0,
         line: usize = 0,
         column: usize = 0,
@@ -858,14 +870,22 @@ pub fn instrumentWith(
         });
     }
 
-    // Zig 0.17 diagnoses `_ = value;` as a pointless discard once a probe also
-    // observes value. Comment only those exact AST assignments in the generated
-    // copy; all original bytes remain present and line counts stay unchanged.
-    // Active probes by name, then position: one binary search per discard.
+    // Zig 0.17 refuses `_ = value;` as a pointless discard once a probe or a
+    // marker also uses value. In the generated copy those become
+    // `_ = &value;`, which is a use like any other: right whether the value
+    // is used somewhere else or not, so a name taken for another variable of
+    // the same name costs nothing. (They were commented, which left the
+    // other variable unused, and could not be done before more text of the
+    // line.)
+    // What is observed by name, then position: one binary search per discard.
     const Observed = struct { name: []const u8, start_byte: usize };
     var observed_names: std.ArrayList(Observed) = .empty;
     for (probes.items) |probe| {
         if (probe.insertion_byte != null) try observed_names.append(scratch, .{ .name = probe.name, .start_byte = probe.range.start_byte });
+    }
+    for (insertions.items) |insertion| {
+        const loop = insertion.loop orelse continue;
+        try observed_names.append(scratch, .{ .name = loop.variable, .start_byte = loop.variable_byte });
     }
     const ObservedOrder = struct {
         fn lessThan(_: void, left: Observed, right: Observed) bool {
@@ -900,18 +920,11 @@ pub fn instrumentWith(
         if (at == observed_names.items.len) continue;
         const candidate = observed_names.items[at];
         if (!std.mem.eql(u8, candidate.name, rhs_name) or candidate.start_byte > scope.last) continue;
-        const first = tree.tokenStart(tree.firstToken(node));
-        var last_token = tree.lastToken(node);
-        if (tree.tokenTag(last_token + 1) == .semicolon) last_token += 1;
-        const last = tree.tokenStart(last_token) + tree.tokenSlice(last_token).len;
-        const line_end = std.mem.indexOfScalarPos(u8, source, last, '\n') orelse source.len;
-        if (std.mem.trim(u8, source[last..line_end], " \t\r").len != 0) continue;
-        try insertions.append(allocator, .{ .offset = first, .kind = .comment_open });
+        try insertions.append(allocator, .{ .offset = tree.tokenStart(tree.firstToken(rhs)), .kind = .discard_address });
     }
     // Built front to back: inserting into the copy moved the whole tail once
     // per insertion. The sort is stable, so insertions at one offset keep
-    // the order they were found in (a probe before the commented discard
-    // right after it, not inside the comment).
+    // the order they were found in.
     std.mem.sort(Insertion, insertions.items, {}, struct {
         fn lessThan(_: void, left: Insertion, right: Insertion) bool {
             return left.offset < right.offset;
@@ -925,7 +938,7 @@ pub fn instrumentWith(
         try generated.appendSlice(allocator, source[copied..insertion.offset]);
         copied = insertion.offset;
         switch (insertion.kind) {
-            .comment_open => try generated.appendSlice(allocator, "// atomis: observed discard "),
+            .discard_address => try generated.append(allocator, '&'),
             .flush => try generated.print(allocator, " defer @import(\"{s}\").flush();", .{runtime_import}),
             .log_block_open => try generated.appendSlice(allocator, "{ "),
             .log_marker => {
@@ -1227,10 +1240,9 @@ test "a discard in another function keeps its name" {
     defer arena.deinit();
     const result = try instrument(arena.allocator(), source, "file:///discard.zig", true, &.{}, 0);
     const generated = result.generated.?;
-    // a's discard is now pointless (the probe observes y) and is commented;
-    // b's discards a PARAMETER a whole function away — commenting it was an
-    // "unused function parameter" build error on valid code.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "// atomis: observed discard"));
+    // a's discard is now pointless (the probe observes y) and takes the
+    // address; b's discards a PARAMETER a whole function away.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "_ = &y;"));
     try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn b(y: i32) void {\n    _ = y;\n}") != null);
 }
 
@@ -1395,17 +1407,32 @@ test "a while condition passes only a plain variable" {
     try std.testing.expect(std.mem.indexOf(u8, generated, ".loop_line = 14, .loop_column = 5, .loop_name = \"outer\" }, outer);") != null);
 }
 
+test "a marker in a function of the loop's body does not name the loop's variable" {
+    const source: [:0]const u8 =
+        "const std = @import(\"std\");\npub fn main() void {\n" ++
+        "    for (0..3) |i| {\n" ++
+        "        const S = struct {\n            fn f() void {\n                std.debug.print(\"x\\n\", .{});\n            }\n        };\n" ++
+        "        S.f();\n        _ = i; std.debug.print(\"y\\n\", .{});\n    }\n}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///nested.zig", true, &.{}, 0);
+    const generated = result.generated.?;
+    try std.testing.expect(std.mem.indexOf(u8, generated, "print(\"x\\n\", .{}); @import(\"runzig_runtime.zig\").logSource(") != null);
+    // The body itself still shows it, and its discard gives way.
+    try std.testing.expect(std.mem.indexOf(u8, generated, "_ = &i; std.debug.print(\"y\\n\", .{}); @import(\"runzig_runtime.zig\").logSourceLoop(") != null);
+}
+
 test "a probe and the discard right after it keep their order" {
     // Both insert at the same byte. Built front to back, the probe goes
-    // first, so commenting the discard cannot comment the probe out too.
+    // first, and the discard after it is still whole.
     const source: [:0]const u8 = "pub fn main() void {\n    const y = 1;_ = y;\n}\n";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = try instrument(arena.allocator(), source, "file:///tie.zig", true, &.{}, 0);
     const generated = result.generated.?;
     const probe_at = std.mem.indexOf(u8, generated, "probe(").?;
-    const comment_at = std.mem.indexOf(u8, generated, "// atomis: observed discard").?;
-    try std.testing.expect(probe_at < comment_at);
+    const discard_at = std.mem.indexOf(u8, generated, "_ = &y;\n}").?;
+    try std.testing.expect(probe_at < discard_at);
 }
 
 test "positions and scopes hold across a large file" {
@@ -1436,8 +1463,8 @@ test "positions and scopes hold across a large file" {
     try std.testing.expect(std.mem.indexOf(u8, generated, ".line = 3294, .column = 9, .loop_line = 3292, .loop_column = 5, .loop_name = \"j\" }, j);") != null);
     // Every `_ = z;` is commented (z is probed); no `_ = y;` is (a
     // parameter, never probed, even though `y` is a name in scope).
-    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, generated, "// atomis: observed discard _ = z;"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "// atomis: observed discard _ = y;"));
+    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, generated, "_ = &z;"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "_ = &y;"));
 }
 
 test "a left-deep operator chain is indexed in linear time" {

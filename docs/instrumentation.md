@@ -6,7 +6,7 @@ Eligible local `const`/`var` declarations receive a same-line call immediately a
 
 Probe IDs are SHA-256-derived from algorithm version, URI, original byte range and identifier. The catalog reports both supported and safely omitted declarations. Top-level, comptime, discard identifiers, no-init declarations and type/function/namespace initializers are omitted.
 
-Zig 0.17 reports a later `_ = value;` as pointless once the active probe is a real use. When such a discard is the final statement on its source line, the generated copy prefixes that exact AST assignment with `//`; no newline or original byte is removed. Unsupported same-line cases are left untouched and may produce the ordinary compiler diagnostic.
+Zig 0.17 reports `_ = value;` as pointless once a probe or a loop marker is a real use of it. In the generated copy such a discard becomes `_ = &value;`, which is always right; no newline or original byte is removed. A print in a function that is declared inside a loop has a marker without the loop, because Zig does not let that function use the loop's variable.
 
 The runtime reflects the value without replacing it. Scalars and aggregates use bounded formatting; slices cap elements, strings are escaped, non-slice pointers show only addresses, and unavailable categories produce an explicit placeholder. Event writes are mutex-protected and write failures on fd 3 are ignored.
 
