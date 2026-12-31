@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::packs;
+use crate::languages::{packs, toml};
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, RunResult, RunState, Severity, Stream, TestCase,
     TestStatus,
@@ -171,15 +171,11 @@ fn cargo_build_args(manifest_path: String) -> Vec<String> {
 }
 
 fn direct_args(root: &std::path::Path, manifest: &str, build: DirectBuild) -> Option<Vec<String>> {
-    if root.join("build.rs").exists() || root.join("src/lib.rs").exists() || declares_dependencies(manifest) {
+    if root.join("build.rs").exists() || root.join("src/lib.rs").exists() {
         return None;
     }
+    let edition = edition_for_rustc(manifest)?;
     let (crate_name, source, target_dir, output) = build.layout();
-    let edition = manifest
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("edition"))
-        .and_then(|rest| rest.split('"').nth(1))
-        .unwrap_or("2021");
     let target = root.join(target_dir);
     let mut args: Vec<String> = vec![
         "--crate-name".into(),
@@ -209,23 +205,24 @@ fn direct_args(root: &std::path::Path, manifest: &str, build: DirectBuild) -> Op
     Some(args)
 }
 
-/// Any dependency table with an entry in it.
-fn declares_dependencies(manifest: &str) -> bool {
-    let mut in_dependencies = false;
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_dependencies = line.contains("dependencies");
-            // `[dependencies.serde]`: a table that is itself a dependency.
-            if in_dependencies && line.trim_matches(['[', ']']).contains("dependencies.") {
-                return true;
-            }
-            continue;
+/// The edition of a manifest that asks for nothing but rustc. None when it
+/// has a dependency of any kind, or when what it says is not clear: cargo
+/// knows what to do with it, or what is wrong.
+fn edition_for_rustc(manifest: &str) -> Option<String> {
+    let mut edition = "2021".to_string();
+    let mut plain = true;
+    let whole = toml::read(manifest, &mut |path, value| match (path, value) {
+        ([package, key], toml::Value::Text(text)) if package == "package" && key == "edition" => {
+            edition.clone_from(text);
         }
-        if in_dependencies && !line.is_empty() && !line.starts_with('#') {
-            return true;
-        }
-    }
-    false
+        // `edition.workspace = true`
+        ([package, key, ..], _) if package == "package" && key == "edition" => plain = false,
+        // Whatever is in a table of them: `[dependencies]`, one for tests,
+        // for a build script or for one system.
+        ([tables @ .., _], _) if tables.iter().any(|table| table.ends_with("dependencies")) => plain = false,
+        _ => {}
+    });
+    (whole && plain).then_some(edition)
 }
 
 /// rustc's JSON diagnostics in the envelope cargo puts them in, so the
@@ -1315,6 +1312,45 @@ mod tests {
         }
         let newer = direct_rustc_args(root, &TEMPLATE.replace("2021", "2024")).expect("direct");
         assert!(newer.contains(&"--edition=2024".to_string()));
+    }
+
+    #[test]
+    fn a_manifest_is_read_as_toml() {
+        let root = std::path::Path::new("/nonexistent/session");
+        let mut wrong = Vec::new();
+        // rustc alone knows of no crate.
+        for (what, manifest) in [
+            ("a comment after the header", format!("{TEMPLATE}[dependencies] # mine\nrand = \"0.8\"\n")),
+            ("a table with a comment", format!("{TEMPLATE}[dependencies.rand] # mine\nversion = \"0.8\"\n")),
+            ("spaces in the header", format!("{TEMPLATE}[ dependencies . rand ]\nversion = \"0.8\"\n")),
+            ("a header in quotes", format!("{TEMPLATE}[\"dependencies\"]\nrand = \"0.8\"\n")),
+            ("an inline table", format!("dependencies = {{ rand = \"0.8\" }}\n{TEMPLATE}")),
+            ("a dotted key", format!("dependencies.rand = \"0.8\"\n{TEMPLATE}")),
+            ("for one system", format!("{TEMPLATE}[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n")),
+            ("inline, for one system", format!("{TEMPLATE}[target.'cfg(unix)']\ndependencies = {{ libc = \"0.2\" }}\n")),
+            ("not TOML", format!("{TEMPLATE}oops\n[dependencies]\nrand = \"0.8\"\n")),
+        ] {
+            if direct_rustc_args(root, &manifest).is_some() {
+                wrong.push(what);
+            }
+        }
+        // And without one, cargo has nothing to do.
+        for (what, manifest) in [
+            ("an empty table with a comment", format!("{TEMPLATE}[dependencies] # none\n[profile.release]\nopt-level = 3\n")),
+            ("a comment that says dependencies", format!("{TEMPLATE}[profile.release] # no dependencies\nopt-level = 3\n")),
+            ("a list over several lines", format!("{TEMPLATE}[features]\ndefault = [\n  \"a\", # dependencies\n]\na = []\n")),
+        ] {
+            if direct_rustc_args(root, &manifest).is_none() {
+                wrong.push(what);
+            }
+        }
+        for (what, edition) in [("a comment", "\"2018\" # was \"2021\""), ("other quotes", "'2018'")] {
+            let args = direct_rustc_args(root, &TEMPLATE.replace("\"2021\"", edition)).expect(what);
+            if !args.contains(&"--edition=2018".to_string()) {
+                wrong.push(what);
+            }
+        }
+        assert_eq!(wrong, Vec::<&str>::new());
     }
 
     /// A program can leave one there, and it is read on each run.

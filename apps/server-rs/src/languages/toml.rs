@@ -23,10 +23,10 @@ pub enum Value {
 
 /// Calls `visit` with the full path and the value of each key, in order.
 /// After a mistake in the text nothing more is visited: what comes next
-/// could be read as something that it is not.
-pub fn read(text: &str, visit: &mut dyn FnMut(&[String], &Value)) {
+/// could be read as something that it is not. Says whether it read it all.
+pub fn read(text: &str, visit: &mut dyn FnMut(&[String], &Value)) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let _ = Reader { text, at: 0, path: Vec::new(), visit }.document();
+    Reader { text, at: 0, path: Vec::new(), visit }.document().is_some()
 }
 
 struct Reader<'a> {
