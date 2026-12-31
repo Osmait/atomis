@@ -67,6 +67,7 @@ pub const What = enum(u8) {
     load_demo,
     clear_workspace,
     keep_mine,
+    take_theirs,
     fold_tree,
     tree_row,
     add_in_folder,
@@ -681,6 +682,7 @@ pub const Page = struct {
             .load_demo => page.ask_question(context, .load_demo),
             .clear_workspace => page.ask_question(context, .clear_workspace),
             .keep_mine => client.session.?.keep_mine() catch {},
+            .take_theirs => page.take_theirs(context),
             .fold_tree => {
                 page.data.shown.is_tree_closed = !page.data.shown.is_tree_closed;
             },
@@ -1472,6 +1474,18 @@ pub const Page = struct {
         files.client.news += 1;
         files.follow() catch {};
         if (is_active) files.open(files.entry()) catch {};
+        page.take_back(context, number, before);
+    }
+
+    /// It is one step of undo, as any text of another device.
+    fn take_theirs(page: *Page, context: *Context) void {
+        const files = page.data.files;
+        const before = page.model_of().selected()[0];
+        const number = page.let_go(context);
+        files.client.session.?.take_theirs() catch |failure| page.say("Cannot take it: {t}", .{failure});
+        files.client.run.is_stale = true;
+        files.client.news += 1;
+        files.follow() catch {};
         page.take_back(context, number, before);
     }
 

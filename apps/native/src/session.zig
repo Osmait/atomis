@@ -23,12 +23,26 @@ pub const File = struct {
     base: ?u64 = null,
     /// The version of the session when `base` was set. The ones after it say it.
     base_version: u64 = 0,
+    /// The text that the server has, when the file has work of here that it does not take.
+    theirs: ?[]u8 = null,
 
     fn deinit(file: *File, gpa: Allocator) void {
+        file.forget_theirs(gpa);
         gpa.free(file.path);
         gpa.free(file.uri);
         gpa.free(file.source);
         file.moves.deinit(gpa);
+    }
+
+    fn forget_theirs(file: *File, gpa: Allocator) void {
+        if (file.theirs) |text| gpa.free(text);
+        file.theirs = null;
+    }
+
+    fn keep_theirs(file: *File, gpa: Allocator, text: []const u8) !void {
+        const own = try gpa.dupe(u8, text);
+        file.forget_theirs(gpa);
+        file.theirs = own;
     }
 };
 
@@ -388,7 +402,9 @@ pub const Session = struct {
             if (!old.is_dirty(file.path)) continue;
             if (session.find(file.path)) |own| {
                 const source = try gpa.dupe(u8, file.source);
-                gpa.free(own.source);
+                // What came with this session is the text of the server.
+                own.forget_theirs(gpa);
+                own.theirs = own.source;
                 own.source = source;
             } else try session.add_file(file.path, "", file.source);
             const own = session.find(file.path).?;
@@ -441,7 +457,9 @@ pub const Session = struct {
                 session.revision = event.value.revision;
                 if (event.value.path.len == 0) return true;
                 if (session.find(event.value.path)) |file| {
-                    if (session.is_dirty(file.path)) session.keep_base(file, before);
+                    // Somebody took the other text while the last edit was on its way.
+                    if (!session.is_dirty(file.path)) return true;
+                    session.keep_base(file, before);
                 }
                 try session.set_conflict(event.value.path);
             },
@@ -474,6 +492,7 @@ pub const Session = struct {
         // The server took a text that comes from there, so nothing newer was under it.
         if (session.find(accepted.path)) |file| if (version > file.base_version) {
             file.base = null;
+            file.forget_theirs(session.gpa);
         };
         var index = at;
         while (index > 0) {
@@ -542,7 +561,7 @@ pub const Session = struct {
                     gpa.free(own.uri);
                     own.uri = uri;
                 }
-                if (!session.is_dirty(file.path)) try session.replace(own, file.source);
+                if (session.is_dirty(file.path)) try own.keep_theirs(gpa, file.source) else try session.replace(own, file.source);
                 continue;
             }
             // One that goes away here is still there until the server hears of it.
@@ -560,6 +579,7 @@ pub const Session = struct {
     fn replace(session: *Session, file: *File, source: []const u8) !void {
         file.base = null;
         file.is_kept_back = false;
+        file.forget_theirs(session.gpa);
         if (std.mem.eql(u8, file.source, source)) return;
         const own = try session.gpa.dupe(u8, source);
         errdefer session.gpa.free(own);
@@ -578,6 +598,7 @@ pub const Session = struct {
         const file = session.find(event.path) orelse return;
         if (!session.is_dirty(event.path)) return session.replace(file, event.source);
         session.keep_base(file, before);
+        try file.keep_theirs(session.gpa, event.source);
         try session.set_conflict(event.path);
     }
 
@@ -604,8 +625,29 @@ pub const Session = struct {
         const path = session.conflict orelse return;
         if (session.find(path)) |file| {
             file.base = null;
+            file.forget_theirs(session.gpa);
             try session.send_text(file);
         }
+        session.forget_conflict();
+    }
+
+    /// Whether the text of the other device came already.
+    pub fn has_theirs(session: *const Session) bool {
+        const file = session.find(session.conflict orelse return false) orelse return false;
+        return file.theirs != null;
+    }
+
+    /// The other way: the text of the other device takes the place of the one of here.
+    pub fn take_theirs(session: *Session) !void {
+        const file = session.find(session.conflict orelse return) orelse return;
+        const text = file.theirs orelse return;
+        file.theirs = null;
+        defer session.gpa.free(text);
+        _ = session.drop_edits(file.path);
+        file.is_ahead = false;
+        try session.replace(file, text);
+        // The window may have a text that never came here.
+        file.outside +%= 1;
         session.forget_conflict();
     }
 };
@@ -749,6 +791,36 @@ test "another device: its text comes, but for a file with work of here" {
     try testing.expectEqual(null, session.conflict);
 }
 
+test "another device: its text takes the place of the one of here" {
+    var session = try session_of(two_files);
+    defer session.deinit();
+    session.revision = 3;
+    try session.connected();
+    _ = try session.edit("main.py", "mine\n");
+    // The refusal may come before the text.
+    try say(&session, "{\"type\":\"document.conflict\",\"path\":\"main.py\",\"revision\":5}");
+    try testing.expect(!session.has_theirs());
+    try session.take_theirs();
+    try testing.expectEqualStrings("mine\n", session.find("main.py").?.source);
+    try say(&session, "{\"type\":\"document.changed\",\"path\":\"main.py\",\"source\":\"theirs\\n\",\"revision\":5}");
+    try testing.expect(session.has_theirs());
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":2}");
+    // One more edit is on its way when somebody chooses.
+    _ = try session.edit("main.py", "mine too\n");
+    const outside = session.find("main.py").?.outside;
+    try session.take_theirs();
+    const file = session.find("main.py").?;
+    try testing.expectEqualStrings("theirs\n", file.source);
+    try testing.expect(file.outside != outside and !session.has_work());
+    try testing.expectEqual(null, session.conflict);
+    try say(&session, "{\"type\":\"document.conflict\",\"path\":\"main.py\",\"revision\":5}");
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":3}");
+    try testing.expectEqual(null, session.conflict);
+    // What is written then comes from that text.
+    _ = try session.edit("main.py", "after\n");
+    try testing.expect(std.mem.indexOf(u8, session.out.items[session.out.items.len - 1], "\"baseRevision\":5") != null);
+}
+
 test "a new session takes the work of the one that is gone" {
     var old = try session_of(two_files);
     defer old.deinit();
@@ -799,6 +871,7 @@ test "a new session: what others changed is seen, and what they changed under wo
     try third.take_work_of(&session);
     try testing.expectEqualStrings("main.py", third.conflict.?);
     try testing.expectEqual(5, third.find("main.py").?.base);
+    try testing.expectEqualStrings("theirs\n", third.find("main.py").?.theirs.?);
     third.is_online = true;
     try third.keep_mine();
     try testing.expect(std.mem.indexOf(u8, third.out.items[0], "\"baseRevision\":6") != null);

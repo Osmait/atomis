@@ -346,6 +346,40 @@ test "another device: how many, its text, and work of here that it does not take
     try expect_text(stage.model(), "xone = 2\n");
 }
 
+test "another device: its text is taken, and one undo gives back the one of here" {
+    // One that goes at once to the session, and one that waits.
+    for ([_]usize{ 8, 100_000 }) |size| {
+        const text = try testing.allocator.alloc(u8, size);
+        defer testing.allocator.free(text);
+        @memset(text, 'a');
+        var stage: Stage = undefined;
+        try stage.offline("py", &.{ .{ "main.py", text }, .{ "b.py", "b = 1\n" } });
+        defer stage.deinit();
+        try stage.client.session.?.connected();
+        try stage.write("x");
+        try says(&stage, &.{
+            \\{"type":"document.conflict","path":"main.py","revision":4}
+            ,
+        });
+        // Its text did not come yet.
+        try stage.expect_seen("keep mine");
+        try testing.expect(!stage.sees("take theirs"));
+        try says(&stage, &.{
+            \\{"type":"document.changed","path":"main.py","source":"theirs\n","revision":4}
+            ,
+        });
+        try stage.clicks("take theirs");
+        try expect_text(stage.model(), "theirs\n");
+        try testing.expectEqualStrings("theirs\n", stage.client.session.?.find("main.py").?.source);
+        try testing.expect(!stage.sees("take theirs") and !stage.sees("keep mine"));
+        try stage.press("ctrl+z");
+        const mine = try stage.model().whole_text(testing.allocator);
+        defer testing.allocator.free(mine);
+        try testing.expectEqual(size + 1, mine.len);
+        try testing.expect(std.mem.startsWith(u8, mine, "xaa"));
+    }
+}
+
 test "another device: a large text that is on its way is not written over" {
     const text = try testing.allocator.alloc(u8, 100_000);
     defer testing.allocator.free(text);

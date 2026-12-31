@@ -182,6 +182,14 @@ pub fn add_state(page: *const Page, context: *const Context, builder: *gpuzi.Bui
             .paint = &.{ .hovered_color = p.text },
             .text = .{ .bytes = "keep mine", .style = look.words(12, p.mauve) },
         });
+        if (session.has_theirs()) try builder.leaf(.{
+            .key = bar_key + 19,
+            .pointer = .pointer,
+            .on_click = context.on_with(.press, page_zig.Press{ .what = .take_theirs }),
+            .style = .{ .padding = ui.edges(5, 6), .shrink = 0 },
+            .paint = &.{ .hovered_color = p.text },
+            .text = .{ .bytes = "take theirs", .style = look.words(12, p.mauve) },
+        });
     }
     const color = switch (run.state) {
         .compile_error, .runtime_error, .timed_out => p.red,

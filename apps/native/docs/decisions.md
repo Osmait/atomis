@@ -32,7 +32,8 @@ Each one says what was chosen and why. The newest is at the end.
 11. **The caret does not blink**, so a window that nobody touches draws nothing.
 12. **What the state line says goes away after 6 seconds.**
 13. **When another device changed a file that has work of here, one button keeps the work of here.** Until then nothing
-    is lost: the text on the screen is the one of here.
+    is lost: the text on the screen is the one of here. Another button takes the text of the other device, which is one
+    step of undo (27), so who wants to see it first can go back.
 14. **A demo and a clean workspace are asked about first**, as in Atomis. The dialogs close when the session changes.
 15. **The bar of touch keys of a phone is not here.** This is a program for a computer, which has a keyboard. The
     layout for a thin window is.
