@@ -194,6 +194,11 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
     })
 }
 
+/// Whether a command is there, without running it.
+pub fn is_installed(program: &str) -> bool {
+    resolve_program(program).is_some()
+}
+
 /// The same policy, plus read+execute on the directory the program lives
 /// in.
 ///

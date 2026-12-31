@@ -101,6 +101,8 @@ impl Default for SessionSettings {
 pub struct LanguageSupport {
     pub present: bool,
     pub run: bool,
+    /// Also when its version was not known yet: see
+    /// `SessionManager::can_start_language_server`.
     pub lsp: bool,
 }
 
@@ -833,7 +835,11 @@ pub struct SessionManager {
     /// deletion has no reason to wait for it.
     deletions: std::sync::Mutex<HashMap<String, DeletionGate>>,
     pub root: PathBuf,
+    /// The versions of the tools that run programs.
     toolchain: tokio::sync::OnceCell<HashMap<String, ProbeResult>>,
+    /// The one of each language server, by its command. No session waits
+    /// for them: only the socket of a server waits for its own.
+    lsp_versions: HashMap<&'static str, Arc<tokio::sync::OnceCell<ProbeResult>>>,
 }
 
 /// How long deleting a workspace waits for a runtime connection of one of
@@ -1025,6 +1031,7 @@ impl SessionManager {
             deletions: std::sync::Mutex::new(HashMap::new()),
             root: std::env::temp_dir().join(format!("atomis-{uid}")),
             toolchain: tokio::sync::OnceCell::new(),
+            lsp_versions: PACKS.iter().filter_map(|pack| pack.lsp.as_ref()).map(|lsp| (lsp.command, Arc::default())).collect(),
         }
     }
 
@@ -1071,28 +1078,43 @@ impl SessionManager {
     async fn detect_toolchain(&self) -> &HashMap<String, ProbeResult> {
         self.toolchain
             .get_or_init(|| async {
-                let mut checks: Vec<(&str, &[&str])> = Vec::new();
-                for pack in PACKS.iter() {
-                    checks.push((pack.run.command, pack.run.args));
-                    if let Some(lsp) = &pack.lsp {
-                        checks.push((lsp.command, lsp.args));
-                    }
-                }
+                let mut checks: Vec<(&str, &[&str])> = PACKS.iter().map(|pack| (pack.run.command, pack.run.args)).collect();
                 checks.sort();
                 checks.dedup();
-                let mut versions = HashMap::new();
-                let futures = checks
+                let probes = checks
                     .into_iter()
-                    .map(|(command, args)| async move {
-                        (command.to_string(), command_version(command, args).await)
-                    })
-                    .collect::<Vec<_>>();
-                for (command, version) in futures::join_all(futures).await {
-                    versions.insert(command, version);
-                }
-                versions
+                    .map(|(command, args)| async move { (command.to_string(), command_version(command, args).await) })
+                    .collect();
+                futures::join_all(probes).await.into_iter().collect()
             })
             .await
+    }
+
+    /// Asks the language servers for their versions, in the background.
+    fn ask_language_servers(&self) {
+        for lsp in PACKS.iter().filter_map(|pack| pack.lsp.as_ref()) {
+            let cell = Arc::clone(&self.lsp_versions[lsp.command]);
+            if !cell.initialized() {
+                tokio::spawn(async move {
+                    cell.get_or_init(|| command_version(lsp.command, lsp.args)).await;
+                });
+            }
+        }
+    }
+
+    /// What is known of a language server now, with no wait: its version,
+    /// or why it cannot be used, or `None` while it was not told.
+    fn lsp_version_now(&self, command: &str) -> Option<ProbeResult> {
+        let told = self.lsp_versions.get(command).and_then(|cell| cell.get().cloned());
+        told.or_else(|| (!crate::exec::sandbox::is_installed(command)).then(|| Err("not installed".to_owned())))
+    }
+
+    /// Whether the language server can be started. A session that began
+    /// before its version was known says it can, and its socket asks here.
+    pub async fn can_start_language_server(&self, language: Language) -> bool {
+        let Some(lsp) = &packs::pack(language).lsp else { return false };
+        let version = self.lsp_versions[lsp.command].get_or_init(|| command_version(lsp.command, lsp.args)).await;
+        version.as_ref().is_ok_and(|version| (lsp.compatible)(version))
     }
 
     pub async fn create(
@@ -1162,20 +1184,25 @@ impl SessionManager {
         }
 
         let versions = self.detect_toolchain().await;
+        self.ask_language_servers();
         let mut support = HashMap::new();
         let mut toolchains = Map::new();
         let mut degraded = Map::new();
         for pack in PACKS.iter() {
             let run_probe = versions.get(pack.run.command);
-            let lsp_probe = pack.lsp.as_ref().and_then(|l| versions.get(l.command));
+            let lsp_probe = pack.lsp.as_ref().and_then(|l| self.lsp_version_now(l.command));
             let run_version = run_probe.and_then(|p| p.as_deref().ok()).unwrap_or("unavailable");
-            let lsp_version = lsp_probe.and_then(|p| p.as_deref().ok()).unwrap_or("unavailable");
+            let lsp_version = match &lsp_probe {
+                Some(probe) => probe.as_deref().unwrap_or("unavailable"),
+                None if pack.lsp.is_some() => "checking",
+                None => "unavailable",
+            };
             let run = (pack.run.compatible)(run_version);
             let lsp = run
                 && pack
                     .lsp
                     .as_ref()
-                    .is_some_and(|l| (l.compatible)(lsp_version));
+                    .is_some_and(|l| lsp_probe.is_none() || (l.compatible)(lsp_version));
             support.insert(
                 pack.id,
                 LanguageSupport {
@@ -1198,7 +1225,7 @@ impl SessionManager {
                 );
             } else if let Some(lsp_check) = &pack.lsp {
                 if !lsp {
-                    let message = match lsp_probe {
+                    let message = match &lsp_probe {
                         Some(Err(reason)) => format!("{} {reason} · editor completion disabled (optional)", lsp_check.expected),
                         _ => format!("{} incompatible ({lsp_version})", lsp_check.expected),
                     };
@@ -1626,6 +1653,73 @@ mod create_tests {
         assert!(root.join("src").is_dir());
         manager.destroy(&created.session_id).await;
         assert!(!root.exists());
+        let _ = std::fs::remove_dir_all(&manager.root);
+    }
+
+    /// The first session of the server waited for the slowest of all the
+    /// language servers to say its version, whatever its language.
+    #[tokio::test]
+    async fn a_session_does_not_wait_for_the_language_servers() {
+        use crate::languages::packs::PACKS;
+        use crate::protocol::{Language, WorkspaceScaffold};
+        let mut manager = super::SessionManager::new();
+        manager.root = std::env::temp_dir().join(format!("atomis-create-test-{}", crate::util::random_hex(8)));
+        manager.initialize().await.expect("sessions root");
+        // Servers that answer when they are told to, and what they are not.
+        let (tell, told) = tokio::sync::watch::channel(false);
+        for cell in manager.lsp_versions.values() {
+            let (cell, mut told) = (std::sync::Arc::clone(cell), told.clone());
+            tokio::spawn(async move {
+                cell.get_or_init(|| async {
+                    let _ = told.wait_for(|told| *told).await;
+                    Err("it is broken".to_owned())
+                })
+                .await;
+            });
+        }
+        tokio::task::yield_now().await;
+        let create = || manager.create(Language::Py, WorkspaceScaffold::Minimal, None);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(30), create()).await.expect("it waits").expect("a session");
+        let session = manager.authenticate(&first.session_id, &first.auth_token).await.expect("registered");
+        let state_of = |made: &crate::protocol::CreateSessionResponse, language: Language| {
+            let said = made.degraded.get(&format!("{}-lsp", language.as_str())).and_then(|why| why.as_str());
+            (made.toolchains[language.as_str()]["lsp"].as_str().unwrap().to_string(), said.map(str::to_string))
+        };
+        let with_server = || PACKS.iter().filter(|pack| pack.lsp.is_some() && session.support[&pack.id].run);
+        for pack in with_server() {
+            let (version, why) = state_of(&first, pack.id);
+            let here = crate::exec::sandbox::is_installed(pack.lsp.as_ref().unwrap().command);
+            assert_eq!(session.support[&pack.id].lsp, here, "{:?}", pack.id);
+            if here {
+                assert_eq!((version.as_str(), why), ("checking", None));
+            } else {
+                assert_eq!(version, "unavailable");
+                assert!(why.is_some_and(|why| why.contains("not installed")));
+            }
+        }
+        // The socket of a server is who waits, and hears that it is broken.
+        let asks = manager.can_start_language_server(Language::Py);
+        tokio::pin!(asks);
+        tokio::select! {
+            biased;
+            _ = &mut asks => panic!("it does not wait"),
+            () = tokio::task::yield_now() => {}
+        }
+        tell.send(true).unwrap();
+        assert!(!asks.await);
+        // From then on a session says it too.
+        for pack in with_server() {
+            assert!(!manager.can_start_language_server(pack.id).await);
+        }
+        let second = create().await.expect("a session");
+        for pack in with_server() {
+            let (version, why) = state_of(&second, pack.id);
+            assert_eq!(version, "unavailable");
+            assert!(why.is_some_and(|why| why.contains("it is broken")));
+        }
+        for made in [&first, &second] {
+            manager.destroy(&made.session_id).await;
+        }
         let _ = std::fs::remove_dir_all(&manager.root);
     }
 }

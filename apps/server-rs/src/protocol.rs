@@ -227,6 +227,8 @@ pub struct CreateSessionResponse {
     pub cargo_version: String,
     pub rust_analyzer_version: String,
     // Deliberately untyped on this side: the doctor fills it per language.
+    // `lsp` is "checking" in a session that began before the language
+    // server said its version; its socket is refused if it is of no use.
     #[cfg_attr(test, ts(type = "Partial<Record<string, { run: string, lsp: string }>>"))]
     pub toolchains: serde_json::Map<String, serde_json::Value>,
     pub initial_source: String,
