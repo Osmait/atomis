@@ -170,6 +170,22 @@ pub struct Session {
     pub closed: AtomicBool,
 }
 
+/// Renames `tree` to `src/`, which is not there. A program that runs in the
+/// workspace can make it again at any moment, and a folder with something in
+/// it cannot be replaced: that one is kept as a copy like the others.
+async fn put_in_place(root: &std::path::Path, tree: &std::path::Path, source_root: &std::path::Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let Err(error) = tokio::fs::rename(tree, source_root).await else {
+            return Ok(());
+        };
+        tries += 1;
+        if tries > 3 || tokio::fs::rename(source_root, crate::domain::backups::new_path(root)).await.is_err() {
+            return Err(error);
+        }
+    }
+}
+
 impl Session {
     /// The policy for this session's children, or `None` when the user
     /// turned the sandbox off.
@@ -316,7 +332,7 @@ impl Session {
         let mut snapshot = self.snapshot.lock().await;
         if version < snapshot.version { return Err("Regressive reset version".into()); }
         let staging = self.root.join(format!(".src-stage-{}", random_hex(8)));
-        let backup = self.root.join(format!(".src-backup-{}", random_hex(8)));
+        let backup = crate::domain::backups::new_path(&self.root);
         let at = |what: String| move |error: std::io::Error| format!("{what}: {error}");
         let swapped = async {
             tokio::fs::create_dir_all(&staging).await.map_err(at(format!("create {}", staging.display())))?;
@@ -330,9 +346,13 @@ impl Session {
             tokio::fs::rename(&self.source_root, &backup)
                 .await
                 .map_err(at(format!("rename {} -> {}", self.source_root.display(), backup.display())))?;
-            if let Err(error) = tokio::fs::rename(&staging, &self.source_root).await {
-                let _ = tokio::fs::rename(&backup, &self.source_root).await;
-                return Err(format!("rename {} -> {}: {error}", staging.display(), self.source_root.display()));
+            if let Err(error) = put_in_place(&self.root, &staging, &self.source_root).await {
+                let failed = format!("rename {} -> {}: {error}", staging.display(), self.source_root.display());
+                // The text is still there, and the log says where.
+                return Err(match put_in_place(&self.root, &backup, &self.source_root).await {
+                    Ok(()) => failed,
+                    Err(error) => format!("{failed}; and the files from before are in {}: {error}", backup.display()),
+                });
             }
             Ok(())
         }
@@ -348,8 +368,11 @@ impl Session {
         }
         let files = sources.iter().map(|file| self.project_file(&file.path, file.source.clone())).collect();
         self.commit(&mut snapshot, version, files)?;
-        // The previous source tree remains recoverable on disk. In a scratch
-        // session it is removed with the session, like the compiler caches.
+        // The previous source tree remains recoverable on disk, unless it
+        // says nothing of its own. In a scratch session it is removed with
+        // the session, like the compiler caches.
+        let root = self.root.clone();
+        tokio::spawn(async move { crate::domain::backups::prune(&root).await });
         Ok(snapshot.clone())
     }
 
@@ -2099,6 +2122,53 @@ mod http_port_tests {
 #[cfg(test)]
 mod store_error_tests {
     use super::*;
+
+    /// Names in the workspace that start with `.src-`.
+    fn hidden(root: &std::path::Path) -> Vec<String> {
+        let names = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
+        names.filter(|name| name.starts_with(".src-")).collect()
+    }
+
+    /// Each reset left one more copy, the one of an untouched template too.
+    #[tokio::test]
+    async fn resets_keep_what_the_user_wrote_and_no_more() {
+        let root = std::env::temp_dir().join(format!("atomis-store-resets-{}", random_hex(8)));
+        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
+        tokio::fs::write(root.join("src/main.zig"), "mine").await.unwrap();
+        let session = crate::domain::scheduler::tests::test_session_in(SessionSettings::default(), root.clone());
+        let template = [crate::protocol::SourceFile { path: "main.zig".into(), source: crate::protocol::DEFAULT_ZIG_SOURCE.into() }];
+        for version in 2..6 {
+            session.replace_files(version, &template).await.unwrap();
+        }
+        // It is done after the answer.
+        for _ in 0..100 {
+            if hidden(&root).len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let left = hidden(&root);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(std::fs::read_to_string(root.join(&left[0]).join("main.zig")).unwrap(), "mine");
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+    }
+
+    /// A program that runs there can make a new `src/` between the two
+    /// renames: then neither the new tree nor the old one could go in.
+    #[tokio::test]
+    async fn a_src_that_comes_back_in_the_middle_of_a_reset_is_moved_away_too() {
+        let root = std::env::temp_dir().join(format!("atomis-store-back-{}", random_hex(8)));
+        for (path, text) in [("src/data.txt", "of the program"), (".src-stage-x/main.zig", "new")] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        put_in_place(&root, &root.join(".src-stage-x"), &root.join("src")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("src/main.zig")).unwrap(), "new");
+        let left = hidden(&root);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(std::fs::read_to_string(root.join(&left[0]).join("data.txt")).unwrap(), "of the program");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Pre-fix every failed reset left its `.src-stage-*` behind for good.
     #[tokio::test]

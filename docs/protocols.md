@@ -79,7 +79,9 @@ including an empty buffer, and sends it when the session reconnects.
 `workspace.reset { sessionId, version, scaffold, baseRevision? }` replaces
 the current source tree with the session language's minimal or demo scaffold.
 It keeps the workspace identity and retains the previous tree in a hidden
-`.src-backup-*` directory. The operation participates in collaboration just
+`.src-backup-*` directory. A directory whose files are all untouched
+templates, or are all in another such directory with the same names and bytes,
+is deleted after a reset; one with a text of its own never is. The operation participates in collaboration just
 like file changes. It does not change the language preference for new workspaces.
 
 `GET /api/sessions/:id?token=...` reports whether credentials still name a
