@@ -186,3 +186,12 @@ test("a catalog resolves a conflict only when it replaces the local buffer", () 
   expect(runtime.editBase(local.path)).toBe(3);
   expect(result.current.conflict).toBeUndefined();
 });
+
+test("a program that waits for input closes the drawer that lies over its line", () => {
+  const {result}=mountRuntime();
+  // The run before this one failed, and the drawer opened by itself.
+  act(()=>result.current.setDrawer(true));
+  act(()=>result.current.handleRuntimeEvent({type:"stdin.open",documentVersion:1,runId:"r"} as never));
+  expect(result.current.drawer).toBe(false);
+  expect(result.current.stdinRunId).toBe("r");
+});
