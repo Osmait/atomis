@@ -272,6 +272,12 @@ impl<'a> Collector<'a> {
 }
 
 impl<'a, 'ast> Visit<'ast> for Collector<'a> {
+    /// No item in a loop's body can name the loop's variable: a function, a
+    /// method, or one that a trait gives.
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        self.with_loop_barrier(|c| syn::visit::visit_item(c, item));
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         let test = is_test_attr(&item.attrs);
         let konst = item.sig.constness.is_some();
@@ -378,8 +384,10 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
             _ => None,
         };
         let body_start = node.body.brace_token.span.open().byte_range().end;
+        // Before the body, which is where the loop's value is taken.
+        self.visit_expr(&node.expr);
         self.push_loop(start.line, start.column + 1, variable, body_start);
-        syn::visit::visit_expr_for_loop(self, node);
+        self.visit_block(&node.body);
         self.pop_loop();
     }
 
@@ -387,8 +395,9 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         let start = node.while_token.span.start();
         let variable = loop_condition_variable(&node.cond);
         let body_start = node.body.brace_token.span.open().byte_range().end;
+        self.visit_expr(&node.cond);
         self.push_loop(start.line, start.column + 1, variable, body_start);
-        syn::visit::visit_expr_while(self, node);
+        self.visit_block(&node.body);
         self.pop_loop();
     }
 
@@ -443,12 +452,19 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         let name = ident.ident.to_string();
         let range = span_range(ident.ident.span());
         let id = probe_id(self.uri, &range, &name);
-        if local.init.is_none() {
+        let unsupported = match &local.init {
+            None => Some("declaration without initializer"),
+            // `let None = f() else { … }`: with an `else` the name is a
+            // variant or a constant, and `&None` alone has no type.
+            Some(init) if init.diverge.is_some() => Some("pattern"),
+            Some(_) => None,
+        };
+        if unsupported.is_some() {
             self.probes.push(Probe {
                 probe_id: id,
                 name,
                 supported: false,
-                reason: Some("declaration without initializer"),
+                reason: unsupported,
                 range,
                 insertion_byte: None,
                 mode: Mode::Auto,

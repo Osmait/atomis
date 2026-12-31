@@ -1488,4 +1488,21 @@ fn h_waits() {}
             }
         }
     }
+
+    /// Each of these is a good program that did not compile with its probes.
+    #[tokio::test]
+    async fn rarer_good_programs_compile() {
+        let programs = [
+            "fn get() -> Option<i32> { None }\nfn main() {\n    let None = get() else { return };\n    println!(\"none\");\n}\n",
+            "fn get() -> Result<i32, String> { Ok(1) }\nfn main() {\n    let Ok(_) = get() else { return };\n    let Ok(1) = get() else { return };\n    println!(\"none\");\n}\n",
+            "fn main() {\n    for i in 0..1 {\n        trait Say { fn say(&self) { println!(\"none\"); } }\n        impl Say for i32 {}\n        i.say();\n    }\n}\n",
+            "fn main() {\n    let mut n = 0;\n    while { println!(\"none\"); n += 1; n < 1 } {}\n    for _ in { println!(\"more\"); 0..1 } {}\n}\n",
+            "fn main() {\n    for i in 0..1 {\n        struct S;\n        impl S { fn say() { println!(\"none\"); } }\n        const F: fn() = || println!(\"more\");\n        S::say(); F(); let _ = i;\n    }\n}\n",
+        ];
+        for source in programs {
+            let run = whole_run(Language::Rust, &[("main.rs", source)]).await;
+            assert_eq!(run.state, TerminalState::Succeeded, "{source}{}{:?}", run.output, run.diagnostics);
+            assert!(run.output.contains("none"), "{source}{}", run.output);
+        }
+    }
 }
