@@ -709,8 +709,8 @@ test "h is quiet" {
         let built = || root.join("zig-out").exists();
 
         // The input is another one and the text the same.
-        let reads = "extern fn getchar() c_int;\npub fn main() void {\n    const read = getchar();\n    _ = read;\n}\ntest \"t\" {}\n";
-        for (input, want) in [("A", "65"), ("B", "66"), ("", "-1")] {
+        let reads = "const std = @import(\"std\");\npub fn main() void {\n    var byte: [1]u8 = .{0};\n    const count = std.posix.read(0, &byte) catch 9;\n    const read = byte[0] + count * 100;\n    _ = read;\n}\ntest \"t\" {}\n";
+        for (input, want) in [("A", "165"), ("B", "166"), ("", "0")] {
             let (state, events) = run_in(&root, reads, input).await;
             assert_eq!((state, value(&events, "read").as_deref()), (TerminalState::Succeeded, Some(want)), "{input:?}");
             assert!(events.iter().any(|event| matches!(event, RunnerEvent::TestSummary { passed: 1, failed: 0, .. })));
