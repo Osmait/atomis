@@ -36,16 +36,19 @@ const down: How = .{ .flags = c.BLK_HOW_DOWN };
 
 pub const list = [_]Command{
     order("Run", .run, "ctrl+enter"),
-    order("New file", .new_file, ""),
+    order("New file", .new_file, "ctrl+n"),
     order("Open settings", .settings, "ctrl+,"),
     order("Open a demo", .demos, ""),
-    order("Switch workspace", .workspaces, ""),
+    order("Switch workspace", .workspaces, "ctrl+o"),
     order("Show or hide the files", .tree, "ctrl+b"),
     order("Show or hide the terminal", .terminal, "ctrl+j"),
     order("Show or hide the tests", .tests, "ctrl+t"),
     order("Copy output", .copy_output, ""),
     order("Copy problems", .copy_problems, ""),
     order("Zen mode", .zen, "ctrl+."),
+    order("Larger letters", .larger, "ctrl+="),
+    order("Smaller letters", .smaller, "ctrl+-"),
+    order("Letters of the usual size", .usual_size, "ctrl+0"),
     order("Values in decimal", .format_dec, "ctrl+1"),
     order("Values in hexadecimal", .format_hex, "ctrl+2"),
     order("Values in binary", .format_bin, "ctrl+3"),
@@ -113,13 +116,14 @@ test "each command says the keys that it has" {
     inline for (list) |one| {
         if (one.keys.len == 0) continue;
         const stroke = comptime gpuzi.testing.stroke(one.keys);
-        const found = for (action_zig.shortcuts) |shortcut| {
-            if (std.meta.eql(shortcut.stroke, stroke)) break shortcut.action;
+        // On Linux some of them are of Vim too, while the text has its keys.
+        for (action_zig.shortcuts) |shortcut| {
+            if (!std.meta.eql(shortcut.stroke, stroke)) continue;
+            switch (one.run) {
+                .order => |what| if (shortcut.action.as(Order) == what) break,
+                .action => |what| if (shortcut.action.as(Action) == what) break,
+                else => return error.NoShortcut,
+            }
         } else return error.NoShortcut;
-        switch (one.run) {
-            .order => |what| try std.testing.expectEqual(what, found.as(Order).?),
-            .action => |what| try std.testing.expectEqual(what, found.as(Action).?),
-            else => return error.NoShortcut,
-        }
     }
 }

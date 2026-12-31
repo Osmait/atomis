@@ -824,6 +824,8 @@ pub const Code = struct {
         // gpuzi runs out of steps while compiling if all of them are in its list.
         var answers = context.answers(Action, &.{.left}, .act);
         answers.actions = (1 << @typeInfo(Action).@"enum".field_names.len) - 1;
+        // On Linux the window has these keys too, for when nobody uses Vim.
+        if (code.data.vim == null) answers.actions &= ~context.answers(Action, &.{ .vim_n, .vim_o }, .act).actions;
         const range = try builder.open_rows(.{
             .key = code.list_key(),
             .style = .{

@@ -94,3 +94,7 @@ What Atomis does not have, and somebody missed here.
 34. **The panel gives what it has.** Its texts are selected with the mouse, one at a time, and its menu copies all of the
     output or all of the problems. A press that does not move still goes to the line. The output keeps its last 500
     entries, as in Atomis, and then a row says how many there were.
+35. **`Ctrl+N` makes a file, `Ctrl+O` has the workspaces, and `Ctrl` with plus, minus and 0 is for the size of the
+    letters**, with `⌘` on a Mac. On Linux the first two are of Vim while the text has its keys. A sign that needs shift
+    comes from gpuzi without it, so `Ctrl+Shift+[` is `ctrl+{` for the keyboard of the United States, and both are in
+    the list.

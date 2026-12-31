@@ -113,6 +113,9 @@ pub const Order = enum {
     workspaces,
     copy_output,
     copy_problems,
+    larger,
+    smaller,
+    usual_size,
 };
 
 const of_text = gpuzi.shortcuts(Action, .{
@@ -133,9 +136,12 @@ const of_text = gpuzi.shortcuts(Action, .{
     .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                  .{ "ctrl+r", .vim_r },
     .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },        .{ "shift+page_up", .page_up },
     .{ "shift+page_down", .page_down },       .{ "ctrl+shift+home", .top },      .{ "ctrl+shift+end", .bottom },         .{ "shift+backspace", .delete_left },
-    .{ "shift+escape", .escape },             .{ "shift+enter", .enter },        .{ "ctrl+delete", .delete_word_right },
+    .{ "shift+escape", .escape },             .{ "shift+enter", .enter },        .{ "ctrl+delete", .delete_word_right }, .{ "ctrl+{", .fold },
+    .{ "ctrl+}", .unfold },
 });
 
+/// A sign that needs shift comes without it, as `{` and `+`. The ones of Vim go first, and the text
+/// answers them only while it has its keys.
 const of_window = gpuzi.shortcuts(Order, .{
     .{ "ctrl+s", .format },             .{ "ctrl+f", .find },                .{ "ctrl+h", .replace },               .{ "f3", .find_next },
     .{ "shift+f3", .find_previous },    .{ "ctrl+alt+enter", .replace_all }, .{ "alt+c", .find_case },              .{ "alt+w", .find_word },
@@ -146,7 +152,8 @@ const of_window = gpuzi.shortcuts(Order, .{
     .{ "f2", .rename },                 .{ "alt+shift+f", .format },         .{ "ctrl+enter", .run },               .{ "ctrl+.", .zen },
     .{ "ctrl+b", .tree },               .{ "ctrl+j", .terminal },            .{ "ctrl+k", .palette },               .{ "ctrl+t", .tests },
     .{ "ctrl+,", .settings },           .{ "ctrl+1", .format_dec },          .{ "ctrl+2", .format_hex },            .{ "ctrl+3", .format_bin },
-    .{ "ctrl+4", .format_oct },         .{ "ctrl+5", .format_chr },
+    .{ "ctrl+4", .format_oct },         .{ "ctrl+5", .format_chr },          .{ "ctrl+n", .new_file },              .{ "ctrl+o", .workspaces },
+    .{ "ctrl+=", .larger },             .{ "ctrl++", .larger },              .{ "ctrl+-", .smaller },               .{ "ctrl+0", .usual_size },
 });
 
 /// On a Mac the usual key is command, and control is of Vim and of a few keys that are the same
@@ -161,6 +168,7 @@ const of_mac_text = gpuzi.shortcuts(Action, .{
 const of_mac_window = gpuzi.shortcuts(Order, .{
     .{ "super+alt+f", .replace },    .{ "super+alt+c", .find_case }, .{ "super+alt+w", .find_word },       .{ "super+alt+r", .find_regex },
     .{ "super+alt+l", .find_scope }, .{ "ctrl+-", .go_back },        .{ "super+shift+[", .previous_file }, .{ "super+shift+]", .next_file },
+    .{ "super+{", .previous_file },  .{ "super+}", .next_file },
 });
 
 pub const is_mac = @import("builtin").os.tag.isDarwin();
@@ -306,6 +314,32 @@ pub fn command_of(action: Action) ?struct { u32, Model.How } {
         .cursor_undo => .{ c.BLK_DO_CURSOR_UNDO, .{} },
         else => null,
     };
+}
+
+/// The ones of the window for some keys, after the ones of the text.
+fn order_of(list: []const gpuzi.Shortcut, comptime keys: []const u8) ?Order {
+    for (list) |one| if (std.meta.eql(one.stroke, gpuzi.testing.stroke(keys))) if (one.action.as(Order)) |order| return order;
+    return null;
+}
+
+test "on Linux the keys of Vim go before the same ones of the window, and a Mac has both" {
+    const linux = comptime of_text ++ of_window;
+    const mac = comptime list_of_mac(of_text ++ of_window, of_mac_text ++ of_mac_window);
+    inline for (.{ .{ "n", .vim_n, .new_file }, .{ "o", .vim_o, .workspaces } }) |one| {
+        const first = for (linux) |own| {
+            if (std.meta.eql(own.stroke, gpuzi.testing.stroke("ctrl+" ++ one[0]))) break own.action;
+        } else unreachable;
+        try std.testing.expectEqual(one[1], first.as(Action).?);
+        try std.testing.expectEqual(one[2], order_of(linux, "ctrl+" ++ one[0]).?);
+        try std.testing.expectEqual(null, order_of(mac, "ctrl+" ++ one[0]));
+        try std.testing.expectEqual(one[2], order_of(mac, "super+" ++ one[0]).?);
+    }
+    inline for (.{ .{ "=", .larger }, .{ "+", .larger }, .{ "-", .smaller }, .{ "0", .usual_size } }) |one| {
+        try std.testing.expectEqual(one[1], order_of(linux, "ctrl+" ++ one[0]).?);
+        try std.testing.expectEqual(one[1], order_of(mac, "super+" ++ one[0]).?);
+    }
+    try std.testing.expectEqual(.go_back, order_of(mac, "ctrl+-").?);
+    try std.testing.expectEqual(.previous_file, order_of(mac, "super+{").?);
 }
 
 test "on a Mac no letter with option is lost, and what it did has other keys" {

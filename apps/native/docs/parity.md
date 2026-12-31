@@ -123,7 +123,7 @@ From the source of the web client.
 | W31 | Status bar: mode, command line, workspace, run state, path, times, cursor | done | `window_test` and `editor_test` |
 | W32 | Formats of the values: dec, hex, bin, oct, chr (Ctrl+1 to 5) | done | `values.zig`, and `around_test` with Ctrl+2 |
 | W33 | Copy menu over values, errors and logs | done | `window_test`: the right button |
-| W34 | Shortcuts of the window: Ctrl+K, comma, period, B, J, S, T | done | `around_test`, `window_test` and `window_server_test` |
+| W34 | Shortcuts of the window: Ctrl+K, comma, period, B, J, S, T. Also N, O, plus, minus and 0, which Atomis does not have | done | `around_test`, `window_test` and `window_server_test` |
 | W35 | Zones by keyboard: tree and terminal, `<leader>e t h l o` | done | `window_test`: the leader |
 | W36 | Layout of a phone, touch keys | different | A thin window has the layout of a phone (pictures). The touch keys are not here. Decision 15 |
 | W37 | Session in several languages: run the language of the active file | done | `window_server_test`: a session with two languages |

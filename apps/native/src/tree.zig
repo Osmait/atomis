@@ -220,7 +220,12 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         try ui.menu_item(builder, page_zig.menu_key + index, .{
             .icon = one[0],
             .label = one[1],
-            .note = if (one[2] == .toggle_tree) action_zig.shown("Ctrl+B") else "",
+            .note = switch (one[2]) {
+                .toggle_tree => action_zig.shown("Ctrl+B"),
+                .new_file => action_zig.shown("Ctrl+N"),
+                .workspaces => action_zig.shown("Ctrl+O"),
+                else => "",
+            },
             .on_click = if (one[3]) null else context.on_with(.press, page_zig.Press{ .what = one[2] }),
         });
     }

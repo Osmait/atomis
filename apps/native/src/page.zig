@@ -17,6 +17,7 @@ const panel = @import("panel.zig");
 const paths = @import("paths.zig");
 const quick_zig = @import("quick.zig");
 const peek_zig = @import("peek.zig");
+const preferences = @import("preferences.zig");
 const settings = @import("settings.zig");
 const top_zig = @import("top.zig");
 const tree = @import("tree.zig");
@@ -557,8 +558,14 @@ pub const Page = struct {
             .tests => page.show_tests(!page.state.has_tests),
             .settings => if (page.state.dialog == .settings) page.close_dialog(context) else page.open_dialog(context, .settings),
             .demos => page.open_dialog(context, .demos),
-            .workspaces => page.open_dialog(context, .workspaces),
-            .new_file => page.start_draft(context, .file, ""),
+            .workspaces => if (page.state.dialog == .workspaces) page.close_dialog(context) else page.open_dialog(context, .workspaces),
+            .new_file => page.start_file(context),
+            .larger, .smaller => {
+                const sizes = &preferences.font_sizes;
+                const at = std.mem.findScalar(u8, sizes, page.data.files.client.preferences.now.appearance.size) orelse return;
+                page.set_size(sizes[if (order == .larger) @min(at + 1, sizes.len - 1) else at -| 1]);
+            },
+            .usual_size => page.set_size((preferences.Appearance{}).size),
             .format_dec, .format_hex, .format_bin, .format_oct, .format_chr => {
                 page.data.files.client.preferences.now.format = switch (order) {
                     .format_dec => .dec,
@@ -1076,10 +1083,7 @@ pub const Page = struct {
                 now.appearance.font = .of(page.data.fonts.list[what.at].id);
                 client.choose(.appearance);
             },
-            .size => {
-                now.appearance.size = @intCast(what.at);
-                client.choose(.appearance);
-            },
+            .size => page.set_size(@intCast(what.at)),
             .leader => page.set_leader(settings.leaders[what.at][0]),
             .capture => {
                 page.state.is_capturing = !page.state.is_capturing;
@@ -1088,6 +1092,12 @@ pub const Page = struct {
             },
             else => {},
         }
+    }
+
+    fn set_size(page: *Page, size: u8) void {
+        const client = page.data.files.client;
+        client.preferences.now.appearance.size = size;
+        client.choose(.appearance);
     }
 
     fn flip_setting(page: *Page, context: *Context, toggle: settings.Toggle) void {
@@ -1343,6 +1353,14 @@ pub const Page = struct {
         page.state.pinned_entry = null;
         page.show_file(context);
         page.mark_entry(context, null);
+    }
+
+    /// From anywhere. A thin window has no tree, and its box makes files too.
+    fn start_file(page: *Page, context: *Context) void {
+        if (page.state.dialog != .none) page.close_dialog(context);
+        if (page.is_tight(context)) return page.open_quick(context, .files);
+        if (page.data.quick.is_open) page.close_quick(context);
+        page.start_draft(context, .file, "");
     }
 
     fn start_draft(page: *Page, context: *Context, kind: @FieldType(Draft, "kind"), base: []const u8) void {

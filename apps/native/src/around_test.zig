@@ -607,6 +607,43 @@ test "a run is followed through an edit, and a choice of another device is seen"
     try stage.expect_seen("0x2A : int ×2");
 }
 
+test "a new file, the workspaces and the size of the letters have their keys" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one = 1\n" }});
+    defer stage.deinit();
+    // Whatever is open goes away first.
+    try stage.press("ctrl+k");
+    try stage.press("primary+n");
+    try stage.write("new.py");
+    try stage.press("enter");
+    try stage.expect_seen("tab new.py");
+    const dialog = "New workspace name";
+    try stage.press("primary+o");
+    try stage.expect_seen(dialog);
+    try stage.press("primary+o");
+    try testing.expect(!stage.sees(dialog));
+    const size = look.now.size;
+    try stage.press("primary+=");
+    try stage.press("primary++");
+    try testing.expectEqual(size + 2, look.now.size);
+    try stage.press("primary+-");
+    try testing.expectEqual(size + 1, look.now.size);
+    try stage.press("primary+0");
+    try testing.expectEqual(size, look.now.size);
+    for (0..8) |_| try stage.press("primary+-");
+    try testing.expectEqual(10, look.now.size);
+}
+
+test "a new file in a thin window is made in the box with the list" {
+    var stage: Stage = undefined;
+    try stage.offline_in("py", &.{.{ "main.py", "one = 1\n" }}, .{ .width = 430, .height = 932 });
+    defer stage.deinit();
+    try stage.press("primary+n");
+    try stage.write("new.py");
+    try stage.press("enter");
+    try testing.expectEqualStrings("new.py", stage.files.current().path);
+}
+
 test "another size of the letters" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{.{ "main.py", "one = 1\n" }});

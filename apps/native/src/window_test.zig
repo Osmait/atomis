@@ -378,6 +378,19 @@ test "nothing is written while another workspace is on its way" {
     try expect_text(stage.model(), "xone\n");
 }
 
+test "with the keys of Vim, control with n and o are still of it" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "one\ntwo\nthree\n" }});
+    defer stage.deinit();
+    try stage.press("ctrl+n");
+    try testing.expectEqual(1, stage.model().cursor_position().line);
+    try stage.write("G");
+    try stage.press("ctrl+o");
+    try testing.expectEqual(1, stage.model().cursor_position().line);
+    const page = stage.ui.read(stage.page).?;
+    try testing.expect(page.data.draft.kind == .none and page.state.dialog == .none);
+}
+
 test "the leader goes to the tree and to the terminal, and hides them" {
     var stage: Stage = undefined;
     try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 2\n" } });
