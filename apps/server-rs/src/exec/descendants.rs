@@ -332,9 +332,9 @@ mod tests {
         let trace = Trace::of("program", &[]).expect("a program");
         let mut times: Vec<f64> = (0..20)
             .map(|_| {
-                let started = std::time::Instant::now();
+                let started = crate::util::thread_time();
                 trace.kill();
-                started.elapsed().as_secs_f64() * 1000.0
+                (crate::util::thread_time() - started).as_secs_f64() * 1000.0
             })
             .collect();
         times.sort_by(f64::total_cmp);

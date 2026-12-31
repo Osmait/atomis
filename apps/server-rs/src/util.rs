@@ -242,6 +242,16 @@ impl TextCount {
     }
 }
 
+/// The time that this thread had the processor, for a test that looks how its
+/// work grows: the clock also counts the programs that other tests compile.
+#[cfg(test)]
+pub fn thread_time() -> std::time::Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `time` is a whole timespec, and the call only writes in it.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 #[cfg(test)]
 mod text_count_tests {
     use super::*;

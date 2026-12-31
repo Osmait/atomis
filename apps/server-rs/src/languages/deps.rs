@@ -1144,12 +1144,12 @@ require (
     fn a_huge_one_line_manifest_is_read_in_linear_time() {
         let entries: String = (0..80_000).map(|index| format!(".d{index} = .{{ .path = \"p{index}\" }}, ")).collect();
         let zon = format!(".{{ .dependencies = .{{ {entries}}}, .paths = .{{\"src\"}} }}");
-        let started = std::time::Instant::now();
+        let started = crate::util::thread_time();
         assert_eq!(parse_manifest(Language::Zig, &zon).len(), 80_000);
         let without = manifest_without(Language::Zig, &zon, "d79999").expect("removed");
         assert_eq!(parse_manifest(Language::Zig, &without).len(), 79_999);
         // Pre-fix each entry searched its line both ways: quadratic, ~200 GB.
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(crate::util::thread_time() - started < std::time::Duration::from_secs(2), "{:?}", crate::util::thread_time() - started);
     }
 
     #[test]
@@ -1212,9 +1212,9 @@ require (
             manifest.push_str("        .@\"\\u{\" = \"\",\n");
         }
         manifest.push_str("        .real = .{ .path = \"real\" },\n    },\n}\n");
-        let started = std::time::Instant::now();
+        let started = crate::util::thread_time();
         let names: Vec<String> = parse_build_zon(&manifest).into_iter().map(|d| d.name).collect();
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(crate::util::thread_time() - started < std::time::Duration::from_secs(2), "took {:?}", crate::util::thread_time() - started);
         assert!(names.contains(&"real".to_string()), "{names:?}");
         assert_eq!(zon_decode_string(br#""\u{71}ux""#, 0).map(|(name, _)| name.into_owned()), Some("qux".into()));
         assert!(zon_decode_string(br#""\u{zz}""#, 0).is_none());

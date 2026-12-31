@@ -401,10 +401,10 @@ mod tests {
             format!("a = \"\"\"{}", "\"".repeat(1_000_000)),
             format!("a = \"\"\"{}", "\\\n".repeat(500_000)),
         ] {
-            let started = std::time::Instant::now();
+            let started = crate::util::thread_time();
             let mut count = 0;
             read(&text, &mut |_, _| count += 1);
-            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{} keys of {:.20}", count, text);
+            assert!(crate::util::thread_time() - started < std::time::Duration::from_secs(5), "{} keys of {:.20}", count, text);
         }
     }
 }
