@@ -14,6 +14,8 @@ All runtime messages are JSON and versioned at protocol version 1. Shared TypeSc
 
 `ATOMIS_TOKEN`, when set, is required by every `/api/*` route and both WebSocket upgrades, on top of the Origin guard: `Authorization: Bearer <token>` for HTTP, `?t=<token>` for the sockets, which cannot carry custom headers. Unset — the default, and how a loopback install runs — nothing changes.
 
+A GET of the same page has no `Origin`, and neither has an `<img>` of another page: the API refuses a read without one when the browser says `Sec-Fetch-Site: cross-site` or `same-site`. `/api/doctor` never runs two times at once, and its answer is good for 10 s.
+
 The Origin guard alone is not authentication. It proves a request came from a browser on the expected page; it cannot tell a browser from a `curl` that sets the same header, and the expected Origin is the machine's own name rather than a secret. That is only a distinction worth drawing once something other than your own browser can reach the port.
 
 ## Preferences HTTP

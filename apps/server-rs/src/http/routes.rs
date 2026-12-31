@@ -39,7 +39,7 @@ pub(crate) async fn doctor_route(
     if !allowed_read(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    Json(json!({ "checks": crate::languages::doctor::run_doctor().await })).into_response()
+    Json(json!({ "checks": crate::languages::doctor::shared_doctor().await })).into_response()
 }
 
 /// Prometheus text format. Guarded like every other read: it says how busy
