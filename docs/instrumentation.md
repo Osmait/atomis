@@ -12,6 +12,8 @@ The runtime reflects the value without replacing it. Scalars and aggregates use 
 
 ZLS unused diagnostics are filtered only for an active supported probe, an exact probe range, and either a known diagnostic code or an explicit known message. All other diagnostics remain.
 
+A name that nobody uses is no error in Atomis: `const x = 7;` is written to see the 7, and the probe is its use. What the copy would hide besides that, such as a `var` that never changes, is asked of the compiler's own `AstGen` about the file as it is written. If it refuses the file, the copy has no probes and the compiler says why.
+
 ## Tests
 
 The test binary compiles the **visible** sources under `src/`, never the instrumented mirror, so probes cannot alter test semantics and the probe channel stays free for the runner. A generated `test_root.zig` imports every project `.zig` file; `runzig_test_runner.zig` runs each collected test sequentially, resets `std.testing.allocator_instance` around it to detect leaks, times it with the monotonic clock, and reports `test_start`/`test_result`/`test_summary` NDJSON on fd 3. Failure details are the stderr that the test wrote, between two marks that the runner writes in stderr itself (`\x1eATOMIS_TEST:start:N\x1f` and `…:end:N…`): stderr and fd 3 are read in any order, so a record on fd 3 cannot say where in stderr a test begins. Without text, it is the Zig error name. A test that panics takes the process with it; the server then starts the binary again with `--start N`, after that test. The runner of Python does the same (`languages/test_run.rs`).

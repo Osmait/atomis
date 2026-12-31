@@ -623,11 +623,11 @@ test "h is quiet" {
         assert_eq!(run.test("h is quiet"), (TestStatus::Failed, "Last".into()));
     }
 
-    /// A probe is a use, and `_ = &x` hides more: the copy compiled and ran
-    /// what the compiler refuses.
+    /// A probe is a use, and `_ = &x` might change `x`: the copy compiled and
+    /// ran what the compiler refuses.
     #[tokio::test]
     async fn what_the_compiler_refuses_does_not_run() {
-        let source = "const std = @import(\"std\");\npub fn main() void {\n    const unused = 1;\n    const used = 3;\n    _ = used;\n    std.debug.print(\"{d}\\n\", .{used});\n    for (0..2) |i| {\n        std.debug.print(\"x\\n\", .{});\n    }\n}\n";
+        let source = "const std = @import(\"std\");\npub fn main() void {\n    var never: u8 = 1;\n    const used = 3;\n    _ = used;\n    std.debug.print(\"{d}\\n\", .{used + never});\n}\n";
         let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
         assert_eq!(run.state, TerminalState::CompileError, "{}", run.output);
         let mut said: Vec<_> = run.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| (d.path.as_deref(), d.line, d.column, d.message.as_str())).collect();
@@ -636,9 +636,8 @@ test "h is quiet" {
         assert_eq!(
             said,
             [
-                (path, 3, 11, "unused local constant"),
+                (path, 3, 9, "local variable is never mutated"),
                 (path, 5, 9, "pointless discard of local constant"),
-                (path, 7, 17, "unused capture"),
             ]
         );
     }
@@ -669,6 +668,16 @@ test "h is quiet" {
         assert_eq!(run.state, TerminalState::CompileError);
         let all = format!("{} {:?}", run.output, run.diagnostics);
         assert!(all.contains("@as(comptime_int, 8)"), "{all}");
+    }
+
+    /// Nobody uses the name, but it is written to see its value.
+    #[tokio::test]
+    async fn a_name_that_nobody_uses_has_its_value() {
+        for (source, name, value) in [("pub fn main() void { const x: i32 = 7; }\n", "x", "7"), ("pub fn main() void { const answer = 9; }\n", "answer", "9")] {
+            let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
+            assert_eq!(run.state, TerminalState::Succeeded, "{} {:?}", run.output, run.diagnostics);
+            assert_eq!(run.values[name], [(value.to_string(), 1)]);
+        }
     }
 
     /// Runs `main.zig` in the session of `root` with this input.

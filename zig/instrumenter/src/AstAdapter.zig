@@ -1,5 +1,6 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
+const Zir = std.zig.Zir;
 
 pub const Range = struct {
     start_line: usize,
@@ -48,10 +49,14 @@ fn readName(allocator: std.mem.Allocator, written: []const u8) ![]u8 {
     return allocator.dupe(u8, written);
 }
 
-/// Whether the compiler refuses the file for what it says alone: a constant
-/// that nobody uses, a variable that never changes, a discard too many. In
-/// the copy a probe is a use, and `_ = &x` might change `x`: with them it
-/// would compile, and run a program that is not valid.
+/// Whether the compiler refuses the file for what it says alone: a variable
+/// that never changes, a discard too many. In the copy `_ = &x` might change
+/// `x`, and a probe is a use: with them it would compile, and run a program
+/// that is not valid.
+///
+/// A name that nobody uses is no reason: `const x = 7;` is written here to see
+/// the 7, and its probe is the use. Where nothing looks at the name, the
+/// compiler still says it, about the copy.
 ///
 /// The compiler asks with a function that calls itself for each expression
 /// inside another, in a thread with a stack of 60 MiB. The frames here have
@@ -75,7 +80,21 @@ const Refusal = struct {
     fn run(refusal: *Refusal) void {
         var zir = std.zig.AstGen.generate(refusal.allocator, refusal.tree) catch return;
         defer zir.deinit(refusal.allocator);
-        refusal.refused = zir.hasCompileErrors();
+        if (!zir.hasCompileErrors()) return;
+        const errors = zir.extraData(Zir.Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
+        var at = errors.end;
+        for (0..errors.data.items_len) |_| {
+            const item = zir.extraData(Zir.Inst.CompileErrors.Item, at);
+            at = item.end;
+            if (!isUnusedName(zir.nullTerminatedString(item.data.msg))) refusal.refused = true;
+        }
+    }
+
+    fn isUnusedName(message: []const u8) bool {
+        for ([_][]const u8{ "unused local constant", "unused local variable", "unused capture" }) |known| {
+            if (std.mem.eql(u8, message, known)) return true;
+        }
+        return false;
     }
 };
 
@@ -1667,14 +1686,25 @@ test "a file that the compiler refuses is copied as it is" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][:0]const u8{
-        "pub fn main() void {\n    const unused = 1;\n}\n",
+        "pub fn main() void {\n    const unused = 1;\n    var never: u8 = 1;\n    _ = never;\n}\n",
         "pub fn main() void {\n    var never: u8 = 1;\n    _ = never;\n}\n",
         "pub fn main() void {\n    const used: u8 = 1;\n    _ = used;\n    f(used);\n}\nfn f(_: u8) void {}\n",
-        "pub fn main() void {\n    for (0..2) |i| {\n        std.debug.print(\"\", .{});\n    }\n}\nconst std = @import(\"std\");\n",
     }) |source| {
         const result = try instrument(arena.allocator(), source, "file:///bad.zig", true, &.{}, 0);
         try std.testing.expectEqualStrings(source, result.generated.?);
         for (result.probes) |probe| try std.testing.expectEqual(null, probe.insertion_byte);
+    }
+}
+
+test "a name that nobody uses has its probe, which is the use" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][:0]const u8{
+        .{ "pub fn main() void { const x: i32 = 7; }\n", ".probe(" },
+        .{ "pub fn main() void {\n    for (0..2) |i| {\n        std.debug.print(\"\", .{});\n    }\n}\nconst std = @import(\"std\");\n", ".logSourceLoop(" },
+    }) |row| {
+        const result = try instrument(arena.allocator(), row[0], "file:///unused.zig", true, &.{}, 0);
+        try std.testing.expect(std.mem.indexOf(u8, result.generated.?, row[1]) != null);
     }
 }
 
