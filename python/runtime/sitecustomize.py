@@ -64,7 +64,7 @@ _FLUSH_SECONDS = 0.1
 _hits = {}
 _records = 0
 # probe id -> (hit, line, column, name, held, preview, truncated), the
-# latest hit not yet sent: `held` is the value itself while `preview` is
+# latest hit not yet sent: `held` is a copy of the value while `preview` is
 # None, else its type name. A hit's value and number travel together.
 _pending = {}
 # probe id -> the highest hit written to fd 3, moved only under
@@ -78,18 +78,74 @@ _sent = {}
 # (a __repr__) runs.
 _send_lock = _thread.RLock()
 _next_flush = 0.0
-# Kept as values and formatted when sent: immutable, and no __del__ or
-# weakref can tell they lived a little longer. Anything else is formatted
-# at the hit, because holding it would change when the program's own
-# objects are freed (a __del__ that prints would print later, or never).
+# What a hit past the first ones keeps, to be formatted when it is sent (most
+# never are): numbers, texts that are not long, and the lists, tuples, dicts
+# and sets of them, copied. Nothing can change a copy, and no __del__ or
+# weakref can tell that what is in it lived a little longer. Anything else is
+# formatted at the hit, because holding it would change when the program's
+# own objects are freed (a __del__ that prints would print later, or never).
 # By identity, never `in` a set: that hashes the value's class, and a
 # metaclass with `__hash__ = None` raised in the middle of the program.
 _NONE_TYPE = type(None)
+_NOT_KEPT = object()
+_MAX_KEPT_TEXT = 4096
+_MAX_ITEMS = 64
+_MAX_LEVEL = 4
 
 
-def _kept_as_is(value):
+def _keep(value, level=_MAX_LEVEL):
+    """A copy whose preview is the one of the value, or _NOT_KEPT."""
     kind = type(value)
-    return kind is int or kind is float or kind is bool or kind is _NONE_TYPE
+    if kind is int or kind is float or kind is bool or kind is _NONE_TYPE:
+        return value
+    if kind is str:
+        return value if len(value) <= _MAX_KEPT_TEXT else _NOT_KEPT
+    if level == 0:
+        return _NOT_KEPT
+    if kind is list or kind is tuple:
+        # One more than is shown, which shows that there are more.
+        kept = value[: _MAX_ITEMS + 1]
+        changed = None
+        for index, item in enumerate(kept):
+            of = type(item)
+            if of is int or of is float:
+                continue
+            copy = _keep(item, level - 1)
+            if copy is _NOT_KEPT:
+                return _NOT_KEPT
+            if copy is not item:
+                if changed is None:
+                    changed = list(kept)
+                changed[index] = copy
+        return kept if changed is None else kind(changed)
+    if kind is dict and len(value) <= _MAX_ITEMS:
+        kept = value.copy()
+        for key, item in kept.items():
+            # A key is shared: a tuple is kept as it is, or not at all.
+            of = type(key)
+            if of is not int and _keep(key, level - 1) is not key:
+                return _NOT_KEPT
+            copy = _keep(item, level - 1)
+            if copy is _NOT_KEPT:
+                return _NOT_KEPT
+            if copy is not item:
+                # Another value of a key that is there: the dict can be
+                # walked meanwhile.
+                kept[key] = copy
+        return kept
+    if kind is set and len(value) <= _MAX_ITEMS:
+        # Shown in order when they have one, else as the set walks them,
+        # and a copy may walk them in another way.
+        kept = value.copy()
+        first = None
+        for item in kept:
+            of = type(item)
+            if first is None:
+                first = of
+            if of is not first or of is not int and of is not str or _keep(item) is _NOT_KEPT:
+                return _NOT_KEPT
+        return kept
+    return _NOT_KEPT
 
 
 class _BoundedRepr(reprlib.Repr):
@@ -113,9 +169,9 @@ class _BoundedRepr(reprlib.Repr):
 _repr = _BoundedRepr()
 _repr.maxstring = _MAX_PREVIEW
 _repr.maxother = _MAX_PREVIEW
-_repr.maxlist = _repr.maxtuple = _repr.maxset = _repr.maxfrozenset = 64
-_repr.maxdict = 64
-_repr.maxlevel = 4
+_repr.maxlist = _repr.maxtuple = _repr.maxset = _repr.maxfrozenset = _MAX_ITEMS
+_repr.maxdict = _MAX_ITEMS
+_repr.maxlevel = _MAX_LEVEL
 
 
 def _truncate(preview):
@@ -179,8 +235,9 @@ def _probe(probe_id, line, column, name, value):
         preview, truncated = _truncate(_preview_of(value))
         _send(probe_id, line, column, name, _type_name(value), preview, truncated, hits)
         return
-    if _kept_as_is(value):
-        snapshot = (hits, line, column, name, value, None, False)
+    kept = _keep(value)
+    if kept is not _NOT_KEPT:
+        snapshot = (hits, line, column, name, kept, None, False)
     else:
         preview, truncated = _truncate(_preview_of(value))
         snapshot = (hits, line, column, name, _type_name(value), preview, truncated)

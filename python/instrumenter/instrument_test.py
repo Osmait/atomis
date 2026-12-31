@@ -474,6 +474,17 @@ def _loop_values(stdout):
     ]
 
 
+def _repr_of_the_runtime():
+    """How the runtime shortens a value, made as it makes it."""
+    import reprlib
+
+    short = reprlib.Repr()
+    short.maxstring = short.maxother = 512
+    short.maxlist = short.maxtuple = short.maxset = short.maxfrozenset = short.maxdict = 64
+    short.maxlevel = 4
+    return short
+
+
 class UnboundLoopVariableTests(unittest.TestCase):
     """Python takes a name away: at the end of `except … as name`, and with
     `del`. A marker that then read it ended a good program."""
@@ -598,6 +609,50 @@ class RuntimeTests(unittest.TestCase):
         # The first hundred, then the latest every 100 ms, then the last.
         self.assertGreater(len(ticks), 102)
         self.assertEqual((ticks[-1]["preview"], ticks[-1]["hits"]), ("249", 250))
+
+    def test_a_value_kept_is_the_one_of_its_hit(self):
+        # Changed after its last hit, and shown as it was at it: with the
+        # text that the first hits, which are never kept, have.
+        values = {
+            "number": ("i", 299),
+            "text": ("'a' * 3000", "a" * 3000),
+            "row": ("row", [299, 1.5, True, None, "x"]),
+            "long": ("long", [299] + [0] * 199),
+            "grid": ("grid", [[299], [], [[2], {"k": [299]}]]),
+            "pair": ("(i, grid[0])", (299, [299])),
+            "one": ("(i,)", (299,)),
+            "table": ("table", {"b": 299, "a": [1], (1, 2): 3}),
+            "names": ("names", {"c", "a", "b"}),
+            "deep": ("[[[[[i]]]]]", [[[[[299]]]]]),
+            "raw": ("bytes(3)", bytes(3)),
+            "empty": ("[[], {}, (), set()]", [[], {}, (), set()]),
+        }
+        stdout, records = _run_instrumented(
+            "row = [0, 1.5, True, None, 'x']\n"
+            "long = [0] * 200\n"
+            "grid = [[0], [], [[2], {'k': [0]}]]\n"
+            "table = {'b': 0, 'a': [1], (1, 2): 3}\n"
+            "names = {'c', 'a', 'b'}\n"
+            "me = []\n"
+            "me.append(me)\n"
+            "for i in range(300):\n"
+            "    row[0] = long[0] = grid[0][0] = grid[2][1]['k'][0] = table['b'] = i\n"
+            + "".join(f"    v_{name} = {text}\n" for name, (text, _) in values.items())
+            + "    v_me = me\n"
+            "row[0] = long[0] = grid[0][0] = grid[2][1]['k'][0] = table['b'] = -1\n"
+            "names.clear()\n"
+            "print('done')\n"
+        )
+        self.assertIn("done", stdout)
+        last = {r["name"]: r for r in records}
+        direct = _repr_of_the_runtime()
+        for name, (_, value) in values.items():
+            record = last[f"v_{name}"]
+            preview = direct.repr(value)
+            shown = preview if len(preview) <= 512 else preview[:512] + "…"
+            self.assertEqual((record["preview"], record["hits"]), (shown, 300), name)
+            self.assertEqual(record["typeName"], type(value).__name__)
+        self.assertEqual(last["v_me"]["preview"], "[[[[[...]]]]]")
 
     def test_a_held_value_is_freed_when_the_program_frees_it(self):
         stdout, _ = _run_instrumented(
