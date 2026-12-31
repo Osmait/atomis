@@ -43,6 +43,8 @@ pub const list = [_]Command{
     order("Show or hide the files", .tree, "ctrl+b"),
     order("Show or hide the terminal", .terminal, "ctrl+j"),
     order("Show or hide the tests", .tests, "ctrl+t"),
+    order("Copy output", .copy_output, ""),
+    order("Copy problems", .copy_problems, ""),
     order("Zen mode", .zen, "ctrl+."),
     order("Values in decimal", .format_dec, "ctrl+1"),
     order("Values in hexadecimal", .format_hex, "ctrl+2"),

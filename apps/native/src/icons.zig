@@ -15,6 +15,7 @@ pub const Icon = enum {
     circle_dashed,
     circle_x,
     code,
+    copy,
     ellipsis_vertical,
     eraser,
     file_plus,

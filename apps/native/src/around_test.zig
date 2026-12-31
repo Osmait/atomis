@@ -399,6 +399,88 @@ test "a language server edits all the files or none" {
     }
 }
 
+/// The keys that copy in a box, which on a Mac are not the ones of Vim.
+const copy_keys = if (@import("action.zig").is_mac) "super+c" else "ctrl+c";
+
+/// The button goes down after the end of a text of the panel, and up before its start.
+fn drags_over(stage: *Stage, name: []const u8) !void {
+    const place = stage.find(name) orelse return error.NotSeen;
+    // The first line of a problem is what it says.
+    const y = place.y + 12;
+    try stage.run(&.{
+        .{ .pointer_entered = .{ .x = place.x + place.width / 2, .y = y } },
+        .{ .button_pressed = .left },
+        .{ .pointer_moved = .{ .x = place.x + 1, .y = y } },
+        .{ .button_released = .left },
+    });
+}
+
+test "what the program wrote and what is wrong are selected and copied" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", program }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    // Nothing to copy yet.
+    try stage.clicks("Terminal options");
+    try stage.clicks("Copy output");
+    try testing.expectEqualStrings("", stage.app.copied());
+    try stage.press("escape");
+    try says(&stage, &a_run);
+    try says(&stage, &.{
+        \\{"type":"output","documentVersion":1,"runId":"r","stream":"stdout","category":"program","chunk":"two words\n"}
+        ,
+    });
+    try stage.press("ctrl+t");
+    try stage.clicks("b.py");
+    // Going over a text is no press on its row, which goes to a line of the other file.
+    try drags_over(&stage, "hello");
+    try testing.expectEqualStrings("b.py", stage.files.current().path);
+    try testing.expect(boxes_in(&stage, look.now.p.surface1) >= 1);
+    try stage.press(copy_keys);
+    try testing.expectEqualStrings("hello", stage.app.copied());
+    // It is of the same text when others come and the first one goes away.
+    try drags_over(&stage, "two words");
+    for (0..@import("output.zig").entries_max - 1) |_| try stage.client.run.output.add(.program, "more\n", 0, null);
+    try says(&stage, &.{});
+    try stage.press("ctrl+c");
+    try testing.expectEqualStrings("two words", stage.app.copied());
+    try stage.client.run.output.add(.program, "last\n", 0, null);
+    try says(&stage, &.{});
+    try stage.clicks("Terminal options");
+    try stage.clicks("Copy output");
+    try testing.expectStringStartsWith(stage.app.copied(), "more\nmore\n");
+    try testing.expectStringEndsWith(stage.app.copied(), "more\nlast\n");
+    // The problems, one by one and all of them.
+    try stage.clicks("Terminal options");
+    try stage.clicks("Problems 1");
+    const row = "× bad letter src/main.py · atomis-instrumenter · Ln 7, Col 10";
+    try drags_over(&stage, row);
+    try testing.expectEqualStrings("b.py", stage.files.current().path);
+    try stage.press("ctrl+c");
+    try testing.expectEqualStrings("bad letter", stage.app.copied());
+    try stage.clicks("Terminal options");
+    try stage.clicks("Copy problems");
+    try testing.expectEqualStrings("src/main.py:7:10: error: bad letter\n", stage.app.copied());
+    // A press that stays where it is goes to its line, as before.
+    try stage.clicks(row);
+    try testing.expectEqualStrings("main.py", stage.files.current().path);
+}
+
+test "a box of the panel copies its own text" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", program }});
+    defer stage.deinit();
+    try says(&stage, &a_run);
+    try stage.press("ctrl+t");
+    try drags_over(&stage, "hello");
+    try stage.clicks("Terminal options");
+    try stage.clicks("Input");
+    try stage.clicks("Program input");
+    try stage.write("7");
+    try stage.press("ctrl+a");
+    try stage.press(copy_keys);
+    try testing.expectEqualStrings("7", stage.app.copied());
+}
+
 test "a traceback goes to its line" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", "def f():\n    raise ValueError(1)\n\nf()\n" }, .{ "b.py", "b = 1\n" } });

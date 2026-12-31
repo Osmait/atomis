@@ -7,6 +7,7 @@ const drawer = @import("drawer.zig");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
 const output_zig = @import("output.zig");
+const run_zig = @import("run.zig");
 const top = @import("top.zig");
 const ui = @import("ui.zig");
 const views = @import("views.zig");
@@ -50,6 +51,7 @@ pub const View = enum(u8) {
 const row_key: u64 = 8 << 32;
 const problem_key: u64 = 9 << 32;
 const bar_key: u64 = 10 << 32;
+const text_key: u64 = 12 << 32;
 pub const list_key: u64 = 11 << 32;
 
 pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Builder, is_below: bool) !void {
@@ -69,6 +71,8 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         style.max_width = .{ .percent = 40 };
         style.shrink = 0;
     }
+    // Its boxes copy what is theirs.
+    const answers: ?gpuzi.Answers = if (has_focus) context.answers(action_zig.Action, &.{.copy}, .copy_selected) else null;
     try builder.open(.{
         .key = page_zig.panel_key,
         .fill = p.mantle,
@@ -76,7 +80,7 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .border_width = if (has_focus) 1 else 0,
         .border_color = look.now.mauve_border,
         .style = style,
-        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_panel) },
+        .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_panel), .answers = answers },
     });
     try add_header(page, context, builder, is_below);
     switch (page.state.view) {
@@ -211,9 +215,60 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         key += 1;
     }
     try ui.line_across(builder);
-    try ui.menu_item(builder, key, .{ .icon = .eraser, .label = "Clear output", .on_click = context.on_with(.press, page_zig.Press{ .what = .clear_output }) });
-    try ui.menu_item(builder, key + 1, .{ .icon = .x, .label = "Close terminal", .note = action_zig.shown("Ctrl+J"), .on_click = context.on_with(.press, page_zig.Press{ .what = .toggle_panel }) });
+    const has_problems = page.state.view == .problems;
+    const is_empty = if (has_problems) page.data.shown.problems.len == 0 else page.data.files.client.run.output.entries.items.len == 0;
+    try ui.menu_item(builder, key, .{
+        .icon = .copy,
+        .label = if (has_problems) "Copy problems" else "Copy output",
+        .on_click = if (is_empty) null else context.on_with(.act, @as(action_zig.Order, if (has_problems) .copy_problems else .copy_output)),
+    });
+    try ui.menu_item(builder, key + 1, .{ .icon = .eraser, .label = "Clear output", .on_click = context.on_with(.press, page_zig.Press{ .what = .clear_output }) });
+    try ui.menu_item(builder, key + 2, .{ .icon = .x, .label = "Close terminal", .note = action_zig.shown("Ctrl+J"), .on_click = context.on_with(.press, page_zig.Press{ .what = .toggle_panel }) });
     builder.close();
+}
+
+// What is selected --------------------------------------------------------------------------------
+
+/// Which text of the panel it is. An entry has the same number while the first ones go away, and a
+/// problem is known by what it says.
+pub fn tag_of_entry(entry: *const output_zig.Entry) u28 {
+    return @as(u27, @truncate(entry.number));
+}
+
+pub fn tag_of_problem(problem: *const run_zig.Problem) u28 {
+    var hash: std.hash.Wyhash = .init(0);
+    for ([_][]const u8{ problem.owner, problem.own.path orelse "", problem.own.message }) |part| {
+        hash.update(part);
+        hash.update("\x00");
+    }
+    hash.update(std.mem.asBytes(&[_]u32{ problem.own.line, problem.own.column }));
+    return @as(u28, 1 << 27) | @as(u27, @truncate(hash.final()));
+}
+
+/// A text that the mouse selects. A press that does not move is still one of its row.
+fn add_text(page: *const Page, context: *const Context, builder: *gpuzi.Builder, key: u64, tag: u28, style: gpuzi.Style, is_pressed: bool, text: gpuzi.Text) !void {
+    const marks = page.state.selection.marks(tag, text.bytes, look.now.p.surface1);
+    var own = text;
+    own.marks = &marks;
+    try builder.leaf(.{
+        .key = text_key + key,
+        .pointer = if (is_pressed) .pointer else .text,
+        .style = style,
+        .text = own,
+        .keys = &.{ .on_point = context.on_point(.point, tag) },
+    });
+}
+
+/// A line for each one, as compilers write them.
+pub fn text_of_problems(page: *const Page, gpa: std.mem.Allocator) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    const entry = page.data.files.entry();
+    for (page.data.shown.problems) |*problem| {
+        const own = problem.own;
+        try text.print(gpa, "src/{s}:{d}:{d}: {t}: {s}\n", .{ wire.path_of(own.path, entry), own.line, own.column, own.severity, own.message });
+    }
+    return text.toOwnedSlice(gpa);
 }
 
 // Output ------------------------------------------------------------------------------------------
@@ -315,11 +370,12 @@ fn add_entry(page: *const Page, context: *const Context, builder: *gpuzi.Builder
     try ui.text(builder, if (entry.kind == .typed) "‹" else "›", look.words(12.5, p.dim));
     var fills = ui.fills;
     fills.min_height = .auto;
-    try builder.leaf(.{ .style = fills, .text = .{ .bytes = entry.text, .style = look.wrapped(look.words(12.5, switch (entry.kind) {
+    const tag = tag_of_entry(entry);
+    try add_text(page, context, builder, tag, tag, fills, has_place, .{ .bytes = entry.text, .style = look.wrapped(look.words(12.5, switch (entry.kind) {
         .program => p.text,
         .wrong => p.red,
         .typed => p.mauve,
-    })) } });
+    })) });
     var room: [32]u8 = undefined;
     const first = page.data.files.client.run.output.entries.items[0].time_ms;
     const seconds = @as(f64, @floatFromInt(entry.time_ms -| first)) / 1000;
@@ -421,7 +477,8 @@ fn add_problems(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         column.min_height = .auto;
         column.gap = 2;
         try builder.open(.{ .style = column });
-        try builder.leaf(.{ .text = .{ .bytes = own.message, .style = look.wrapped(look.words(13, p.text)) } });
+        const key = (1 << 30) + @as(u64, at);
+        try add_text(page, context, builder, key, tag_of_problem(problem), .{}, true, .{ .bytes = own.message, .style = look.wrapped(look.words(13, p.text)) });
         var room: [400]u8 = undefined;
         const where = std.fmt.bufPrint(&room, "src/{s} · {s} · Ln {d}, Col {d}", .{ wire.path_of(own.path, entry), problem.owner, own.line, own.column });
         try builder.leaf(.{ .text = .{ .bytes = where catch "", .style = look.wrapped(look.words(11, p.dim)) } });

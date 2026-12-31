@@ -113,6 +113,8 @@ pub const Entry = struct {
     kind: Kind,
     /// Clean, and without its last line break.
     text: []const u8,
+    /// It had one, so what comes next is of another line.
+    ends_line: bool,
     /// Since the run started.
     time_ms: u64,
     /// It is not used again, so a fold is the same one while the first entries go away.
@@ -177,6 +179,7 @@ pub const Output = struct {
             .arena = undefined,
             .kind = kind,
             .text = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text,
+            .ends_line = std.mem.endsWith(u8, chunk, "\n") or std.mem.endsWith(u8, chunk, "\r"),
             .time_ms = time_ms,
             .number = number,
             .first = if (goes_on) output.entries.items[last - 1].first else number,
@@ -190,6 +193,18 @@ pub const Output = struct {
         output.entries.appendAssumeCapacity(entry);
         output.entries.items[output.entries.items.len - 1].arena = arena;
         output.next += 1;
+    }
+
+    /// All of it as a terminal would have it: what was written without a line break goes on in the same
+    /// line.
+    pub fn whole(output: *const Output, gpa: Allocator) ![]u8 {
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(gpa);
+        for (output.entries.items) |*entry| {
+            try text.appendSlice(gpa, entry.text);
+            if (entry.ends_line) try text.append(gpa, '\n');
+        }
+        return text.toOwnedSlice(gpa);
     }
 
     fn is_same(left: *const ?wire.Place, right: *const ?wire.Place) bool {
@@ -304,6 +319,18 @@ test "what a terminal would do is not seen" {
         defer testing.allocator.free(text);
         try testing.expectEqualStrings(case[1], text);
     }
+}
+
+test "all that a program wrote, as a terminal has it" {
+    var output: Output = .{ .gpa = testing.allocator };
+    defer output.deinit();
+    for ([_]struct { Kind, []const u8 }{
+        .{ .program, "\x1b[32mName:\x1b[0m " }, .{ .typed, "Ada\n" },        .{ .program, "10%\r" }, .{ .program, "100%\n" },
+        .{ .program, "two\nlines\n\n" },        .{ .wrong, "File \"a\"\n" }, .{ .program, "." },     .{ .program, "." },
+    }) |one| try output.add(one[0], one[1], 0, null);
+    const text = try output.whole(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("Name: Ada\n10%\n100%\ntwo\nlines\n\nFile \"a\"\n..", text);
 }
 
 fn expect_rows(output: *const Output, folds_loops: bool, expected: []const u8) !void {

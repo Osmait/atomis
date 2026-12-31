@@ -111,6 +111,8 @@ pub const Order = enum {
     new_file,
     demos,
     workspaces,
+    copy_output,
+    copy_problems,
 };
 
 const of_text = gpuzi.shortcuts(Action, .{

@@ -325,6 +325,10 @@ pub const Page = struct {
         over_entry: ?u32 = null,
         /// The entry whose place stays marked in the text.
         pinned_entry: ?u32 = null,
+        /// What the mouse selected in the panel. Only one of its texts has something.
+        selection: gpuzi.TextSelection = .{},
+        /// The button went down there and moved, so letting it go is no press on the row.
+        is_selecting: bool = false,
         has_leader: bool = false,
         leader_timer: gpuzi.Timer = .none,
         /// What the pointer rests over.
@@ -496,6 +500,7 @@ pub const Page = struct {
         if (files.sessions != sessions) {
             page.data.shown.forget();
             page.state.pinned_entry = null;
+            page.state.selection.clear();
             // The text gets the keys of another session, so nothing may stay over it.
             page.state.dialog = .none;
             page.state.preview = null;
@@ -601,6 +606,8 @@ pub const Page = struct {
             .close_others => page.close_others(context),
             .go_back => if (page.data.files.go_back()) page.show_file(context),
             .vim => page.flip_vim(context),
+            .copy_output => page.copy_whole(context, page.data.files.client.run.output.whole(page.data.gpa) catch return),
+            .copy_problems => page.copy_whole(context, panel.text_of_problems(page, page.data.gpa) catch return),
         }
     }
 
@@ -720,17 +727,17 @@ pub const Page = struct {
                 client.news += 1;
                 page.state.pinned_entry = null;
             },
-            .entry => page.press_entry(context, what.at),
+            .entry, .problem => {
+                const is_selecting = page.state.is_selecting;
+                page.state.is_selecting = false;
+                if (is_selecting and !page.state.selection.is_empty()) return;
+                page.state.selection.clear();
+                if (what.what == .entry) page.press_entry(context, what.at) else page.press_problem(context, what.at);
+            },
             .fold => {
                 if (what.at >= page.data.shown.rows.len) return;
                 const row = page.data.shown.rows[what.at];
                 if (row == .fold) page.data.shown.toggle_fold(row.fold.number);
-            },
-            .problem => {
-                if (what.at >= page.data.shown.problems.len) return;
-                const place = files.place_of(&page.data.shown.problems[what.at]);
-                const path = page.keep_text(place.path) orelse return;
-                page.go_to_line(context, path, place.line, place.column, place.encoding);
             },
             .confirm => page.answer_question(context),
             .refuse => page.refuse(context),
@@ -1255,6 +1262,36 @@ pub const Page = struct {
         const path = page.keep_text(wire.path_of(place.path, files.entry())) orelse return;
         page.go_to_line(context, path, page.line_now(path, place.line) orelse place.line, place.column, files.encoding_of(path, .probe));
         page.mark_entry(context, at);
+    }
+
+    fn press_problem(page: *Page, context: *Context, at: u32) void {
+        if (at >= page.data.shown.problems.len) return;
+        const place = page.data.files.place_of(&page.data.shown.problems[at]);
+        const path = page.keep_text(place.path) orelse return;
+        page.go_to_line(context, path, place.line, place.column, place.encoding);
+    }
+
+    /// The text of the panel that has this tag, if it is still there.
+    fn text_with(page: *const Page, tag: u28) ?[]const u8 {
+        for (page.data.files.client.run.output.entries.items) |*entry| if (panel.tag_of_entry(entry) == tag) return entry.text;
+        for (page.data.shown.problems) |*problem| if (panel.tag_of_problem(problem) == tag) return problem.own.message;
+        return null;
+    }
+
+    pub fn point(page: *Page, context: *Context, pointed: gpuzi.Pointed) void {
+        page.state.selection.point(pointed, page.text_with(pointed.tag) orelse return);
+        page.state.is_selecting = pointed.what != .press or pointed.extends;
+        context.notify();
+    }
+
+    pub fn copy_selected(page: *Page, context: *Context, _: Action) void {
+        const selection = &page.state.selection;
+        context.copy(selection.selected(selection.tag, page.text_with(selection.tag) orelse return));
+    }
+
+    fn copy_whole(page: *Page, context: *Context, text: []u8) void {
+        defer page.data.gpa.free(text);
+        if (text.len > 0 and !context.try_copy(text)) page.say("Too long for the clipboard", .{});
     }
 
     /// The line and the column go from 1, as the server says them.
@@ -2210,7 +2247,7 @@ pub const Page = struct {
             .panel => {
                 const size = context.size_of(page_key) orelse .{ 1000, 700 };
                 const own = context.size_of(panel_key) orelse .{ 340, 260 };
-                const high = 340;
+                const high = 368;
                 const top: f32 = if (is_below) @max(size[1] - own[1] - 28 - high, 8) else if (top_zig.is_ours(context)) top_zig.line_height else 38;
                 try panel.add_menu(page, context, builder, page.is_narrow(context), .{ .right = .{ .points = 10 }, .top = .{ .points = top } });
             },

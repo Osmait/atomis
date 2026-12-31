@@ -40,6 +40,7 @@ pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
             .blocks = 12_288,
             .glyphs = 1_048_576,
             .hit_areas = 32_768,
+            .keys = 1_024,
         },
         .shortcuts = @import("action.zig").shortcuts,
     };
