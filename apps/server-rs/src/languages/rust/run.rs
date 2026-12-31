@@ -495,6 +495,7 @@ fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
 }
 
 /// The panic's own report, from the last `thread '…' panicked at` header
+/// (`thread 'main' (4242) panicked at` since the Rust that numbers threads)
 /// on: a path the program printed to stderr before it panicked is not where
 /// it panicked, and a header is a line of its own, so a payload that merely
 /// says "panicked at" does not move it. Empty when nothing panicked (an
@@ -503,12 +504,28 @@ fn panic_report(stderr: &str) -> &str {
     let mut at = None;
     let mut offset = 0;
     for line in stderr.split_inclusive('\n') {
-        if line.starts_with("thread '") && line.contains("' panicked at ") {
+        if is_panic_header(line) {
             at = Some(offset);
         }
         offset += line.len();
     }
     at.map_or("", |at| &stderr[at..])
+}
+
+fn is_panic_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("thread '") else {
+        return false;
+    };
+    // The name may have a quote too, so the one that ends it is the last
+    // before the words.
+    let Some((name, _)) = rest.split_once(" panicked at ") else {
+        return false;
+    };
+    name.ends_with('\'')
+        || name.strip_suffix(')').is_some_and(|head| {
+            let id = head.trim_end_matches(|one: char| one.is_ascii_digit());
+            id.len() < head.len() && id.ends_with("' (")
+        })
 }
 
 /// Whether any file of the project may bring a print macro of its own: a
@@ -1214,6 +1231,10 @@ mod panic_report_tests {
     fn a_path_printed_before_the_panic_is_not_its_location() {
         let stderr = "see src/main.rs:1:1\n\nthread 'main' panicked at src/main.rs:7:5:\nboom\n";
         assert!(super::panic_report(stderr).starts_with("thread 'main' panicked at src/main.rs:7:5"));
+        let numbered = "noise\nthread 'main' (68479997) panicked at generated/util.rs:4:54:\nindex out of bounds\n";
+        assert!(super::panic_report(numbered).starts_with("thread 'main' (68479997) panicked at generated/util.rs:4:54"));
+        assert_eq!(super::panic_report("thread 'main' (soon) panicked at src/main.rs:1:1\n"), "");
+
         // A payload quoting the words keeps the real header.
         let quoting = "thread 'main' panicked at src/main.rs:3:5:\nit panicked at src/main.rs:9:1 earlier\n";
         assert!(super::panic_report(quoting).starts_with("thread 'main' panicked at src/main.rs:3:5"));
