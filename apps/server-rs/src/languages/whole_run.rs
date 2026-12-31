@@ -48,6 +48,12 @@ pub(crate) async fn whole_run_with(language: Language, files: &[(&str, &str)], s
     // The names compilers and node report are real paths.
     std::fs::create_dir_all(&root).expect("root");
     let root = root.canonicalize().expect("real root");
+    // As a session has them: the toolchains write in these, and on Linux
+    // they may not write anywhere else, nor read the home but for some of it.
+    for folder in [".tmp", ".cache"] {
+        std::fs::create_dir_all(root.join(folder)).expect("folder");
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     for (path, source) in files {
         let path = root.join("src").join(path);
         std::fs::create_dir_all(path.parent().expect("a folder")).expect("folder");
@@ -71,7 +77,7 @@ pub(crate) async fn whole_run_with(language: Language, files: &[(&str, &str)], s
     };
     let mut session = crate::domain::scheduler::tests::test_session_for(language, settings.clone(), root.clone());
     std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
-        std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), home.as_deref()));
     let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
     let outcome = crate::languages::runtime::run_language(language, &session, &snapshot, &settings, CancellationToken::new(), events)
         .await

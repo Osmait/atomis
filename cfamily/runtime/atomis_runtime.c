@@ -39,7 +39,8 @@ static size_t length_of(const char *text) {
 }
 
 typedef ssize_t (*writer)(int, const void *, size_t);
-static writer real_write;
+/* Unused where a test brings its own write. */
+static writer real_write __attribute__((unused));
 
 #ifndef __ATOMIS_WRITE
 #define __ATOMIS_WRITE(fd, bytes, size) (real_write ? real_write : write)(fd, bytes, size)
