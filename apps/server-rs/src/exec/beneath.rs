@@ -249,6 +249,21 @@ pub async fn rename(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
     tokio::fs::rename(from, to).await
 }
 
+/// For the tests of what reads there: puts a named pipe at `path`, which is
+/// what waits for ever when it is read as a file, and gives what `reading`
+/// answers, or None when it waits.
+#[cfg(test)]
+pub async fn with_a_pipe_at<T>(path: &Path, reading: impl std::future::Future<Output = T>) -> Option<T> {
+    let _ = std::fs::remove_file(path);
+    assert!(std::process::Command::new("mkfifo").arg(path).status().expect("mkfifo").success());
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), reading).await.ok();
+    if answer.is_none() {
+        // A writer that comes and goes, or the reader holds up the runtime.
+        let _ = tokio::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path).await;
+    }
+    answer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -249,6 +249,11 @@ impl Drop for TestBuild {
     }
 }
 
+/// The `Cargo.toml` of the session, or nothing when it cannot be read.
+async fn read_manifest(root: &std::path::Path) -> String {
+    crate::exec::beneath::read_text(root, &root.join("Cargo.toml")).await.unwrap_or_default()
+}
+
 /// Starts `cargo test --no-run` for the visible source right away. It only
 /// reads `src/` — the uninstrumented `atomis-check` binary — so it can
 /// build while the program is instrumented, compiled and run, instead of
@@ -264,7 +269,7 @@ fn start_test_build(
     TestBuild(tokio::spawn(async move {
         // rustc --test directly when cargo has nothing else to do, like the
         // program's build; its result dressed as cargo's for run_tests.
-        let manifest = tokio::fs::read_to_string(root.join("Cargo.toml")).await.unwrap_or_default();
+        let manifest = read_manifest(&root).await;
         if let Some(args) = direct_args(&root, &manifest, DirectBuild::Tests) {
             let _ = tokio::fs::create_dir_all(root.join("target-tests/debug")).await;
             let mut build = supervisor::run(
@@ -905,9 +910,7 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
-    let manifest = tokio::fs::read_to_string(session.root.join("Cargo.toml"))
-        .await
-        .unwrap_or_default();
+    let manifest = read_manifest(&session.root).await;
     let manifest_path = match program_manifest(&session.root, &manifest).await {
         Ok(path) => path,
         Err(error) => {
@@ -1312,6 +1315,16 @@ mod tests {
         }
         let newer = direct_rustc_args(root, &TEMPLATE.replace("2021", "2024")).expect("direct");
         assert!(newer.contains(&"--edition=2024".to_string()));
+    }
+
+    /// A program can leave one there, and it is read on each run.
+    #[tokio::test]
+    async fn a_pipe_in_place_of_the_manifest_does_not_hold_the_run() {
+        let root = std::env::temp_dir().join(format!("atomis-rust-pipe-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let read = crate::exec::beneath::with_a_pipe_at(&root.join("Cargo.toml"), read_manifest(&root)).await;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.as_deref(), Some(""));
     }
 
     #[test]

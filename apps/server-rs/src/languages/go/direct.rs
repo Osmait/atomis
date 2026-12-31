@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::exec::beneath;
 use crate::exec::sandbox::SandboxPolicy;
 use crate::exec::supervisor::{self, ProcessLimits, ProcessResult, RunOptions, StreamCallbacks};
 
@@ -167,7 +168,7 @@ async fn run(build: &Build<'_>, program: &str, args: &[String]) -> ProcessResult
 }
 
 pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
-    let go_mod = tokio::fs::read_to_string(build.root.join("go.mod")).await.ok()?;
+    let go_mod = beneath::read_text(build.root, &build.root.join("go.mod")).await.ok()?;
     let lang = language_version(&go_mod)?;
     let toolchain = toolchain().await?;
     let tools = toolchain.dir.clone();
@@ -184,7 +185,7 @@ pub async fn build(build: &Build<'_>) -> Option<ProcessResult> {
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.ends_with(".go") && !name.ends_with("_test.go") {
-            let source = tokio::fs::read_to_string(entry.path()).await.ok()?;
+            let source = beneath::read_text(build.root, &entry.path()).await.ok()?;
             // Build constraints choose files; that is the go command's job.
             // Embedded files need the configuration only the go command
             // writes.
@@ -376,6 +377,37 @@ mod build_tests {
         if let Some(result) = result {
             assert_eq!(result.exit_code, Some(0), "a bogus compile error: {}", result.stderr);
         }
+    }
+
+    /// A program can leave a pipe there, and both are read on each run.
+    #[tokio::test]
+    async fn a_pipe_in_place_of_a_file_does_not_hold_the_run() {
+        if toolchain().await.is_none() {
+            return; // No Go on this machine: nothing to build with.
+        }
+        let root = std::env::temp_dir().join(format!("atomis-go-direct-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(root.join("generated")).unwrap();
+        std::fs::write(root.join("generated/main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        let executable = root.join("target/main");
+        let cancel = CancellationToken::new();
+        let session = Build {
+            root: &root,
+            executable: &executable,
+            env: Vec::new(),
+            sandbox: None,
+            cancel: &cancel,
+            timeout_ms: 120_000,
+            ldflags: &[],
+        };
+        let module = crate::exec::beneath::with_a_pipe_at(&root.join("go.mod"), build(&session)).await;
+        std::fs::remove_file(root.join("go.mod")).unwrap();
+        std::fs::write(root.join("go.mod"), "module atomis\n\ngo 1.22\n").unwrap();
+        let source = crate::exec::beneath::with_a_pipe_at(&root.join("generated/other.go"), build(&session)).await;
+        forget(&root).await;
+        let _ = std::fs::remove_dir_all(&root);
+        // The go command is asked, which has its own limit of time.
+        assert!(matches!(module, Some(None)), "go.mod");
+        assert!(matches!(source, Some(None)), "a source");
     }
 
     /// A `go` directive raised past the toolchain at the patch level keeps

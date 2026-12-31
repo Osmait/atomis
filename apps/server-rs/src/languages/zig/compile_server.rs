@@ -152,10 +152,12 @@ pub async fn eligible(session_id: &str, root: &Path) -> bool {
     if needs_libc().contains(session_id) {
         return false;
     }
-    let manifest = tokio::fs::read_to_string(root.join("build.zig.zon"))
-        .await
-        .unwrap_or_default();
-    !declares_dependencies(&manifest)
+    !declares_dependencies(&read_manifest(root).await)
+}
+
+/// The `build.zig.zon` of the session, or nothing when it cannot be read.
+async fn read_manifest(root: &Path) -> String {
+    crate::exec::beneath::read_text(root, &root.join("build.zig.zon")).await.unwrap_or_default()
 }
 
 /// Whether the session can be built with [`build_once`]: where no server
@@ -809,6 +811,16 @@ mod tests {
         let body = bundle(&[("boom", Some(("generated/main.zig", 0, 0)), &[])]);
         assert!(render_error_bundle(&body[..body.len() - 6]).is_err());
         assert!(render_error_bundle(&body[..20]).is_err());
+    }
+
+    /// A program can leave one there, and it is read on each run.
+    #[tokio::test]
+    async fn a_pipe_in_place_of_the_manifest_does_not_hold_the_run() {
+        let root = std::env::temp_dir().join(format!("atomis-zig-pipe-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let read = crate::exec::beneath::with_a_pipe_at(&root.join("build.zig.zon"), read_manifest(&root)).await;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.as_deref(), Some(""));
     }
 
     #[test]
