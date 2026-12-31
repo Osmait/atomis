@@ -14,7 +14,7 @@ pub const Run = union(enum) {
     fold: u32,
 };
 
-pub const Command = struct { name: []const u8, run: Run, keys: []const u8 = "" };
+pub const Command = struct { name: []const u8, run: Run, keys: []const u8 = "", shown: []const u8 = "" };
 
 fn edit(name: []const u8, kind: u32, how: How) Command {
     return .{ .name = name, .run = .{ .edit = .{ kind, how } } };
@@ -24,12 +24,12 @@ fn fold(name: []const u8, kind: u32) Command {
     return .{ .name = name, .run = .{ .fold = kind } };
 }
 
-fn order(name: []const u8, what: Order, keys: []const u8) Command {
-    return .{ .name = name, .run = .{ .order = what }, .keys = keys };
+fn order(name: []const u8, what: Order, comptime keys: []const u8) Command {
+    return .{ .name = name, .run = .{ .order = what }, .keys = action_zig.keys_here(keys), .shown = action_zig.signs(action_zig.keys_here(keys)) };
 }
 
-fn action(name: []const u8, what: Action, keys: []const u8) Command {
-    return .{ .name = name, .run = .{ .action = what }, .keys = keys };
+fn action(name: []const u8, what: Action, comptime keys: []const u8) Command {
+    return .{ .name = name, .run = .{ .action = what }, .keys = action_zig.keys_here(keys), .shown = action_zig.signs(action_zig.keys_here(keys)) };
 }
 
 const down: How = .{ .flags = c.BLK_HOW_DOWN };

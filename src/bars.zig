@@ -1,6 +1,7 @@
 //! What is around the text: the tabs with the buttons of the run above it, the line of the state below
 //! everything, and the pill of the zen mode.
 const std = @import("std");
+const action_zig = @import("action.zig");
 const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const icons = @import("icons.zig");
@@ -23,7 +24,7 @@ pub fn add_tabs(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     const is_off = page.cannot_run() != null;
     try builder.open(.{ .style = ui.row(10, ui.edges(7, 10)) });
     if (!page.is_tree_seen(context) and !page.is_tight(context)) {
-        try ui.icon_button(page, context, builder, .{ .key = bar_key, .icon = .panel_left, .tip = "Show tree (Ctrl+B)" }, context.on_with(.press, page_zig.Press{ .what = .toggle_tree }));
+        try ui.icon_button(page, context, builder, .{ .key = bar_key, .icon = .panel_left, .tip = action_zig.shown("Show tree (Ctrl+B)") }, context.on_with(.press, page_zig.Press{ .what = .toggle_tree }));
     }
     var pill = ui.fills;
     pill.min_height = .auto;
@@ -94,7 +95,7 @@ pub fn add_tabs(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     } });
     try ui.tip(page, builder, bar_key + 3, if (is_auto) "Auto Run on" else "Auto Run paused");
     builder.close();
-    try ui.icon_button(page, context, builder, .{ .key = bar_key + 4, .icon = .settings, .tip = "Settings (Ctrl+,)" }, context.on_with(.press, page_zig.Press{ .what = .settings }));
+    try ui.icon_button(page, context, builder, .{ .key = bar_key + 4, .icon = .settings, .tip = action_zig.shown("Settings (Ctrl+,)") }, context.on_with(.press, page_zig.Press{ .what = .settings }));
     try add_run(page, context, builder, bar_key + 5);
     builder.close();
     try builder.leaf(.{ .fill = p.surface0, .style = .{ .height = .{ .points = 1 }, .shrink = 0 } });
@@ -341,7 +342,7 @@ pub fn add_pill(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .pointer = .pointer,
         .on_click = context.on_with(.press, page_zig.Press{ .what = .zen }),
         .style = .{ .padding = ui.edges(4, 10) },
-        .text = .{ .bytes = "exit Ctrl+.", .style = look.words(12, p.subtext) },
+        .text = .{ .bytes = action_zig.shown("exit Ctrl+."), .style = look.words(12, p.subtext) },
     });
     builder.close();
     builder.close();

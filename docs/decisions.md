@@ -26,7 +26,7 @@ Each one says what was chosen and why. The newest is at the end.
 
 8. **The inside of a value floats under its line**, or over it if there is no room. Atomis makes room between two
    lines. The rows of a list of gpuzi have one height, and this way the text does not move either.
-9. **The shortcuts say `Ctrl`** and not `⌘`, as this is for Linux.
+9. **The shortcuts say `Ctrl`** on Linux and `⌘` on a Mac.
 10. **The rows of the tree and of the workspaces always show their buttons.** Atomis shows them under the mouse, and
     then somebody with the keyboard does not find them.
 11. **The caret does not blink**, so a window that nobody touches draws nothing.

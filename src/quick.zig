@@ -66,7 +66,7 @@ pub const Kind = enum {
 
     fn footer(kind: Kind) []const u8 {
         return switch (kind) {
-            .files => "↵ open · Ctrl+↵ open and run · : line · @ symbol · esc close",
+            .files => action_zig.shown("↵ open · Ctrl+↵ open and run · : line · @ symbol · esc close"),
             .line, .symbols, .project_symbols, .problems, .references => "↵ go · esc close",
             .commands => "↵ run · esc close",
             .fixes => "↵ apply · esc close",
@@ -158,7 +158,7 @@ pub const Quick = struct {
                 });
             },
             .commands => for (commands.list) |one| {
-                const row: Row = .{ .label = one.name, .detail = one.keys, .goes = .{ .run = one.run } };
+                const row: Row = .{ .label = one.name, .detail = one.shown, .goes = .{ .run = one.run } };
                 try quick.rows.append(memory, row);
             },
             else => {},

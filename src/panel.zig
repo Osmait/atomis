@@ -1,5 +1,6 @@
 //! The panel of the terminal: what the program wrote, what is wrong, and how the run went.
 const std = @import("std");
+const action_zig = @import("action.zig");
 const gpuzi = @import("gpuzi");
 const bars = @import("bars.zig");
 const drawer = @import("drawer.zig");
@@ -172,7 +173,7 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     try ui.menu_item(builder, key + 1, .{
         .icon = .flask_conical,
         .label = if (page.state.has_tests) "Hide tests" else "Show tests",
-        .note = "Ctrl+T",
+        .note = action_zig.shown("Ctrl+T"),
         .is_on = page.state.has_tests,
         .on_click = context.on_with(.press, page_zig.Press{ .what = .tests }),
     });
@@ -203,7 +204,7 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     }
     try ui.line_across(builder);
     try ui.menu_item(builder, key, .{ .icon = .eraser, .label = "Clear output", .on_click = context.on_with(.press, page_zig.Press{ .what = .clear_output }) });
-    try ui.menu_item(builder, key + 1, .{ .icon = .x, .label = "Close terminal", .note = "Ctrl+J", .on_click = context.on_with(.press, page_zig.Press{ .what = .toggle_panel }) });
+    try ui.menu_item(builder, key + 1, .{ .icon = .x, .label = "Close terminal", .note = action_zig.shown("Ctrl+J"), .on_click = context.on_with(.press, page_zig.Press{ .what = .toggle_panel }) });
     builder.close();
 }
 
@@ -527,6 +528,6 @@ fn add_tests_bar(page: *const Page, context: *const Context, builder: *gpuzi.Bui
     const tests = page.data.files.client.run.all_tests();
     var room: [32]u8 = undefined;
     try ui.text(builder, score(page, &room), look.words_in(.bold, 11.5, if (tests.len == 0) p.dim else color));
-    try ui.text(builder, "Ctrl+T", look.words(11, p.dim));
+    try ui.text(builder, action_zig.shown("Ctrl+T"), look.words(11, p.dim));
     builder.close();
 }

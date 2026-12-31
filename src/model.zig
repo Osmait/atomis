@@ -473,6 +473,13 @@ pub const Model = struct {
         return c.blk_document_reserve(model.document, bytes) == c.BLK_OK;
     }
 
+    /// Twice what a command lacked, or only that if a document cannot have so much: then the command
+    /// fits too. False if there is no such room.
+    pub fn make_room(model: *Model, missing: u64) bool {
+        if (missing == 0) return false;
+        return model.reserve(2 * missing) or model.reserve(missing);
+    }
+
     /// For who heard that the document is almost full, before a key has to forget the oldest undo.
     pub fn grow_ahead(model: *Model) void {
         if (model.room >= undo_bytes_max) return;
@@ -553,7 +560,8 @@ pub const Model = struct {
                 has_waited = true;
             } else if (next == c.BLK_NEXT_ROOM and !has_grown) {
                 // It is full, or a snapshot holds what could be used again.
-                if (!model.reserve(@max(answer.missing_bytes, model.room))) return false;
+                const more = @max(answer.missing_bytes, model.room);
+                if (!model.reserve(more) and !model.reserve(answer.missing_bytes)) return false;
                 has_grown = true;
             } else {
                 if (answer.is_almost_full == 1) model.grow_ahead();
@@ -787,13 +795,26 @@ pub const Model = struct {
     }
 
     /// More colours for a screen that is late, for some milliseconds. How long a line takes depends on
-    /// its language, so the clock says when to stop.
-    pub fn step_colours(model: *Model) void {
-        const colours = model.colours orelse return;
+    /// its language, so the clock says when to stop. True if there is nothing more to do.
+    pub fn step_colours(model: *Model) bool {
+        const colours = model.colours orelse return true;
         const end = now_ns() + colour_ns_after_frame;
         while (c.blk_document_colours_run(colours, colour_lines_in_step) == 0) {
-            if (now_ns() >= end) return;
+            if (now_ns() >= end) return false;
         }
+        return true;
+    }
+
+    /// The same after each frame, until every line of the file is right: a bracket on the screen may
+    /// have its pair far below. True if something changed, or there is more to do.
+    pub fn go_on_colours(model: *Model) bool {
+        const colours = model.colours orelse return false;
+        var known = sized(c.blk_document_colours_info);
+        check(c.blk_document_colours_info_get(colours, &known)) catch return false;
+        const before = known.lines_known;
+        if (!model.step_colours()) return true;
+        check(c.blk_document_colours_info_get(colours, &known)) catch return false;
+        return known.lines_known != before;
     }
 
     /// The lines that stay at the top while what they start is on the screen, which starts at some
@@ -803,12 +824,10 @@ pub const Model = struct {
         const sticky = model.sticky orelse return null;
         if (c.blk_view_scroll_set(model.view, top, 0) != c.BLK_OK) return null;
         var made = sized(c.blk_frame);
+        var has_cleared = false;
         while (true) {
             const result = c.blk_sticky_frame(sticky, &made, null);
-            if (result == c.BLK_NEEDS_WIDTHS) {
-                model.give_widths();
-                continue;
-            }
+            if (model.needs_widths(result, &made, &has_cleared)) continue;
             // If the rows above were measured now, the next frame has them.
             if (result != c.BLK_OK or made.scroll_top != top) return null;
             model.sticky_count = made.rows_count;
@@ -819,12 +838,25 @@ pub const Model = struct {
     fn frame_at(model: *Model, top: u64) ?c.blk_frame {
         while (c.blk_view_scroll_set(model.view, top, 0) == c.BLK_NEEDS_WIDTHS) model.give_widths();
         var made = sized(c.blk_frame);
+        var has_cleared = false;
         while (true) {
             const result = c.blk_view_frame(model.view, &made);
-            if (result == c.BLK_OK) return made;
-            if (result != c.BLK_NEEDS_WIDTHS) return null;
-            model.give_widths();
+            if (model.needs_widths(result, &made, &has_cleared)) continue;
+            return if (result == c.BLK_OK) made else null;
         }
+    }
+
+    /// Whether to ask for a frame again, with the widths that it lacked. If there was no room for
+    /// some, once, the letters that are not on the screen any more leave theirs.
+    fn needs_widths(model: *Model, result: c.blk_result, made: *const c.blk_frame, has_cleared: *bool) bool {
+        if (result == c.BLK_NEEDS_WIDTHS) {
+            model.give_widths();
+            return true;
+        }
+        if (result != c.BLK_OK or made.widths_left_out == 0 or has_cleared.*) return false;
+        c.blk_view_widths_clear(model.view);
+        has_cleared.* = true;
+        return true;
     }
 
     /// The marks beside the scroll bar, for as many pixels.
@@ -943,8 +975,6 @@ pub const Model = struct {
     fn give_widths(model: *Model) void {
         var letters: [64]c.blk_letter_width = undefined;
         const count = @min(c.blk_view_widths_missing(model.view, &letters, letters.len), letters.len);
-        // There was no room for more.
-        if (count == 0) c.blk_view_widths_clear(model.view);
         for (letters[0..count]) |*letter| {
             letter.width = cells_of(letter.text[0..letter.text_bytes]) * model.settings.narrow;
         }

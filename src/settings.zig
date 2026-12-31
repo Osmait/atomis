@@ -1,6 +1,7 @@
 //! The settings, in the four parts of Atomis: how things run, the editor, how it looks, and the key
 //! that goes before others.
 const std = @import("std");
+const action_zig = @import("action.zig");
 const gpuzi = @import("gpuzi");
 const dialogs = @import("dialogs.zig");
 const fonts_zig = @import("fonts.zig");
@@ -99,7 +100,7 @@ pub const Toggle = enum(u8) {
             .toolbar => "tabs, auto, settings and Run",
             .status_bar => "mode, workspace and cursor along the bottom",
             .hide_single_tab => "the strip appears once a second file opens",
-            .zen => "Ctrl+.",
+            .zen => action_zig.shown("Ctrl+."),
         };
     }
 

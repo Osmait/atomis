@@ -2,6 +2,7 @@
 //! session is made by hand. `window_server_test.zig` has the ones with the real server.
 const std = @import("std");
 const gpuzi = @import("gpuzi");
+const action_zig = @import("action.zig");
 const c = @import("blinky");
 const main = @import("main.zig");
 const page_zig = @import("page.zig");
@@ -82,11 +83,12 @@ pub const Stage = struct {
     }
 
     pub fn deinit(stage: *Stage) void {
+        // In the order of `main`.
         stage.app.deinit(gpa);
-        stage.ui.deinit(gpa);
         stage.shown.deinit();
         stage.files.deinit();
         stage.client.destroy();
+        stage.ui.deinit(gpa);
         stage.arena.deinit();
         stage.names.deinit();
     }
@@ -168,7 +170,10 @@ pub const Stage = struct {
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = image.pixels });
     }
 
-    pub fn press(stage: *Stage, comptime name: []const u8) !void {
+    pub fn press(stage: *Stage, comptime usual: []const u8) !void {
+        // In a box of a Mac, control goes to the start of the line with that letter.
+        const is_all = action_zig.is_mac and comptime std.mem.eql(u8, usual, "ctrl+a");
+        const name = if (is_all) "super+a" else usual;
         const key: gpuzi.testing.Key = @fromBackingInt(1);
         const stroke = gpuzi.testing.stroke(name);
         try stage.run(&.{

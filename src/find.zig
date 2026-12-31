@@ -96,7 +96,7 @@ pub const Find = struct {
         find.finish();
         const missing = find.state().missing_bytes;
         // It is all or nothing, so it starts again once there is room.
-        if (missing == 0 or !model.reserve(missing * 2)) return true;
+        if (!model.make_room(missing)) return true;
         if (find.start(command)) find.finish();
         return true;
     }

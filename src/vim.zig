@@ -136,6 +136,11 @@ pub fn key_of(action: Action, held: Modifiers) ?u32 {
     };
     var modifiers: u32 = 0;
     if (held.shift) modifiers |= c.BLK_VIM_SHIFT;
+    // Vim has them with control, whatever keys they have in this system.
+    switch (action) {
+        .word_left, .word_right, .top, .bottom, .delete_word_left => return key | modifiers | c.BLK_VIM_CONTROL,
+        else => {},
+    }
     if (held.ctrl) modifiers |= c.BLK_VIM_CONTROL;
     if (held.alt) modifiers |= c.BLK_VIM_ALT;
     return key | modifiers;
@@ -272,6 +277,21 @@ pub const Vim = struct {
         return if (is_unused == 1) .unused else .used;
     }
 
+    /// Letters that come together, when each one is a command or a part of it.
+    pub fn write(vim: *Vim, model: *Model, text: []const u8, now_ms: u64) void {
+        const window = vim.window_of(model) orelse return;
+        vim.is_back = false;
+        vim.has_said = false;
+        if (!std.mem.eql(u8, text, ";") and !std.mem.eql(u8, text, ",")) vim.sought = 0;
+        _ = c.blk_vim_text(vim.engine, window, piece_of(text), now_ms);
+    }
+
+    /// Whether letters go in the text, or in the line of a command.
+    pub fn is_writing(vim: *Vim, model: *const Model) bool {
+        const now = vim.state(model) orelse return false;
+        return now.mode == c.BLK_VIM_INSERT or now.mode == c.BLK_VIM_REPLACE or now.mode == c.BLK_VIM_COMMAND_LINE;
+    }
+
     /// The window changed the text or the cursors by itself.
     pub fn follow(vim: *Vim, model: *Model, is_jump: bool) void {
         const window = vim.window_of(model) orelse return;
@@ -337,7 +357,18 @@ pub const Vim = struct {
     }
 
     pub fn answer(vim: *Vim, request: u32, message: []const u8, is_failed: bool, now_ms: u64) void {
+        vim.answer_in(0, request, message, is_failed, now_ms);
+    }
+
+    /// The same after a command or an action, which may show another file: the keys that wait go on in
+    /// the one that is shown by then.
+    pub fn answer_shown(vim: *Vim, model: *Model, request: u32, is_failed: bool, now_ms: u64) void {
+        vim.answer_in(vim.window_of(model) orelse 0, request, "", is_failed, now_ms);
+    }
+
+    fn answer_in(vim: *Vim, window: u32, request: u32, message: []const u8, is_failed: bool, now_ms: u64) void {
         var reply = sized(c.blk_vim_reply);
+        reply.window_number = window;
         reply.is_failed = @intFromBool(is_failed);
         reply.message = piece_of(message);
         _ = c.blk_vim_answer(vim.engine, request, &reply, now_ms);

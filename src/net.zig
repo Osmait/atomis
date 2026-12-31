@@ -98,9 +98,13 @@ pub const Inbox = struct {
     }
 };
 
+const is_mac = @import("builtin").os.tag.isDarwin();
+
 fn random_bytes(comptime count: usize) [count]u8 {
     var bytes: [count]u8 = undefined;
-    std.debug.assert(system.getrandom(&bytes, count, 0) == count);
+    if (is_mac) {
+        system.arc4random_buf(&bytes, count);
+    } else std.debug.assert(system.getrandom(&bytes, count, 0) == count);
     return bytes;
 }
 
@@ -109,8 +113,16 @@ pub fn random_name() [16]u8 {
     return std.fmt.bytesToHex(random_bytes(8), .lower);
 }
 
+/// macOS takes no flags with the kind of a socket, so it says after it that programs do not get it.
+fn open_socket() system.fd_t {
+    if (!is_mac) return system.socket(system.AF.INET, system.SOCK.STREAM | system.SOCK.CLOEXEC, 0);
+    const socket = system.socket(system.AF.INET, system.SOCK.STREAM, 0);
+    if (socket >= 0) _ = system.fcntl(socket, system.F.SETFD, @as(c_int, system.FD_CLOEXEC));
+    return socket;
+}
+
 fn connect(port: u16) !system.fd_t {
-    const socket = system.socket(system.AF.INET, system.SOCK.STREAM | system.SOCK.CLOEXEC, 0);
+    const socket = open_socket();
     if (socket < 0) return error.NoSocket;
     errdefer _ = system.close(socket);
     var address: system.sockaddr.in = .{
@@ -422,10 +434,13 @@ pub const Socket = struct {
             };
             if (gone < going.items.len) polled[1].events |= system.POLL.OUT;
             if (system.poll(&polled, polled.len, if (is_full) slice_ms else -1) < 0) continue;
+            var is_closed = polled[0].revents & system.POLL.HUP != 0;
             if (polled[0].revents & system.POLL.IN != 0) {
                 var words: [64]u8 = undefined;
-                _ = system.read(socket.asked, &words, words.len);
-            } else if (polled[0].revents & system.POLL.HUP != 0) {
+                // For macOS the end of a pipe is something to read too, of no bytes.
+                is_closed = system.read(socket.asked, &words, words.len) == 0;
+            }
+            if (is_closed) {
                 {
                     // The last edit may still be here.
                     socket.lock.lock();
@@ -507,7 +522,7 @@ const Pretend = struct {
     port: u16,
 
     fn start() !Pretend {
-        const file = system.socket(system.AF.INET, system.SOCK.STREAM | system.SOCK.CLOEXEC, 0);
+        const file = open_socket();
         var address: system.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F00_0001) };
         if (system.bind(file, @ptrCast(&address), @sizeOf(system.sockaddr.in)) != 0) return error.NoPort;
         if (system.listen(file, 4) != 0) return error.NoPort;
@@ -623,6 +638,46 @@ test "a socket: the handshake, a message each way, a ping and the end" {
     try testing.expectEqualSlices(News.Kind, &.{ .opened, .message, .closed }, kinds.items);
     try testing.expectEqual(4409, code);
     try testing.expectEqual(18, heard_bytes);
+}
+
+test "a socket that is open ends when this side closes it, and says what it had" {
+    const gpa = testing.allocator;
+    var inbox: Inbox = .{ .gpa = gpa };
+    defer inbox.deinit();
+    const pretend: Pretend = try .start();
+    defer _ = system.close(pretend.file);
+    var heard_bytes: usize = 0;
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(own: Pretend, count: *usize) void {
+            const file = own.accept();
+            defer _ = system.close(file);
+            var room: [2048]u8 = undefined;
+            const key = header_of(Pretend.read_head(file, &room), "sec-websocket-key") orelse "";
+            var text: [512]u8 = undefined;
+            const answer = std.fmt.bufPrint(&text, "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{frames.accept_of(key)}) catch return;
+            _ = system.write(file, answer.ptr, answer.len);
+            while (true) {
+                const got = system.read(file, &room, room.len);
+                if (got <= 0) return;
+                count.* += @intCast(got);
+            }
+        }
+    }.run, .{ pretend, &heard_bytes });
+    const socket: *Socket = try .open(&inbox, 1, pretend.port, "/ws/x");
+    const end_ms = now_ms() + 5000;
+    var is_open = false;
+    while (!is_open and now_ms() < end_ms) {
+        const all = inbox.take();
+        defer inbox.free_all(all);
+        for (all) |one| is_open = is_open or one.kind == .opened;
+        _ = system.poll(undefined, 0, 1);
+    }
+    try testing.expect(is_open);
+    try socket.say("four");
+    socket.close();
+    thread.join();
+    // The message of 4 letters, and the end with its number, with their masks.
+    try testing.expectEqual(6 + 4 + 6 + 2, heard_bytes);
 }
 
 test "nobody there, and a socket that is closed at once" {

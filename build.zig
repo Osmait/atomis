@@ -32,6 +32,17 @@ pub fn build(b: *std.Build) void {
     const app = b.addExecutable(.{ .name = "atomis", .root_module = root });
     b.installArtifact(app);
 
+    const bundle_step = b.step("bundle", "Make what a person installs. Its server goes in after it");
+    @import("gpuzi").add_bundle(b, gpuzi, bundle_step, .{
+        .program = app,
+        .id = "atomis-gpuzi",
+        .name = "Atomis Native",
+        .version = "0.4.0",
+        .icon = b.path("packing/icon.png"),
+        .comment = "Write programs and see what they do",
+        .category = "Development",
+    });
+
     // The work of Blinky in each frame, without gpuzi.
     const bench_root = b.createModule(.{
         .root_source_file = b.path("src/bench.zig"),

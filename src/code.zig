@@ -144,8 +144,7 @@ pub const Code = struct {
 
     /// Something changed the text, the cursors or the folds.
     pub fn changed(code: *Code, context: *Context) void {
-        // The stop of a snippet is selected to be written over, and Vim would go to Visual with it.
-        if (code.data.vim) |vim| if (!code.is_at_stop(vim)) vim.follow(code.data.model, false);
+        if (code.data.vim) |vim| vim.follow(code.data.model, false);
         code.follow(context);
         code.reveal(context);
         code.redraw(context);
@@ -199,18 +198,6 @@ pub const Code = struct {
     pub fn press_vim(code: *Code, context: *Context, vim: *Vim, key: u32) Vim.Done {
         const model = code.data.model;
         const content = model.document_info().content;
-        if (code.is_at_stop(vim)) {
-            const is_deleting = key == c.BLK_VIM_KEY_BACKSPACE or key == c.BLK_VIM_KEY_DELETE;
-            if (is_deleting or key < c.BLK_VIM_KEY_ESCAPE or key == c.BLK_VIM_KEY_ENTER) {
-                _ = model.run(c.BLK_DO_DELETE_LEFT, .{});
-            } else _ = model.run(c.BLK_DO_MOVE_TO, .{ .place = model.selected()[0].cursor });
-            vim.follow(model, false);
-            if (is_deleting) {
-                code.changed(context);
-                return .used;
-            }
-        }
-        if (key == c.BLK_VIM_KEY_ESCAPE and code.snippet().is_open == 1) _ = model.run(c.BLK_DO_SNIPPET_LEAVE, .{});
         const first = code.row_first(context);
         model.show_from(first);
         const done = vim.key(model, key, now_ms(context));
@@ -218,17 +205,21 @@ pub const Code = struct {
         return done;
     }
 
+    /// Letters that come together, out of Insert mode.
+    fn give_vim(code: *Code, context: *Context, vim: *Vim, text: []const u8) void {
+        const model = code.data.model;
+        const content = model.document_info().content;
+        const first = code.row_first(context);
+        model.show_from(first);
+        vim.write(model, text, now_ms(context));
+        code.after_vim(context, vim, first, content);
+    }
+
     fn snippet(code: *const Code) c.blk_snippet_state {
         var found = std.mem.zeroes(c.blk_snippet_state);
         found.size = @sizeOf(c.blk_snippet_state);
         _ = c.blk_editor_snippet_state(code.data.model.editor, &found);
         return found;
-    }
-
-    /// Whether what is selected is a stop of a snippet, in Insert mode.
-    fn is_at_stop(code: *const Code, vim: *Vim) bool {
-        const selected = code.data.model.selected()[0];
-        return selected.anchor != selected.cursor and vim.is_inserting(code.data.model) and code.snippet().is_open == 1;
     }
 
     fn after_vim(code: *Code, context: *Context, vim: *Vim, first: u32, content: u32) void {
@@ -286,7 +277,13 @@ pub const Code = struct {
     }
 
     fn write_in_vim(code: *Code, context: *Context, vim: *Vim, text: []const u8) void {
-        var letters = (std.unicode.Utf8View.init(text) catch return).iterator();
+        const view = std.unicode.Utf8View.init(text) catch return;
+        var letters = view.iterator();
+        const first = letters.nextCodepoint() orelse return;
+        letters = view.iterator();
+        const leads = if (code.data.leader) |leader| leader.takes(first) and vim.is_at_rest(code.data.model) else false;
+        // A command, as `r`, takes one of several code points whole, as an emoji with its tone of skin.
+        if (!leads and !vim.is_writing(code.data.model)) return code.give_vim(context, vim, text);
         while (letters.nextCodepoint()) |letter| {
             if (code.data.leader) |leader| if (leader.takes(letter) and vim.is_at_rest(code.data.model)) {
                 if (code.state.on_leader) |handler| context.tell(handler.with(@as(u32, letter)));
@@ -301,7 +298,7 @@ pub const Code = struct {
         const leader = code.data.leader orelse return;
         const vim = code.data.vim orelse return;
         if (struck.what != .press or code.state.box != null or leader.name.len < 2) return;
-        if (struck.modifiers.ctrl or struck.modifiers.alt or !vim.is_at_rest(code.data.model)) return;
+        if (action_zig.is_command(struck.modifiers) or !vim.is_at_rest(code.data.model)) return;
         var room: [12]u8 = undefined;
         const name = settings.name_of_key(struck, &room) orelse return;
         if (!std.mem.eql(u8, name, leader.name)) return;
@@ -626,7 +623,7 @@ pub const Code = struct {
             if (x < arrow_left) code.state.presses = 3 else code.count_press(context, hit.place);
         }
         const modifiers = context.modifiers();
-        if (!is_drag and modifiers.ctrl) {
+        if (!is_drag and action_zig.is_primary(modifiers)) {
             code.go_to(context, hit.place);
             _ = code.data.model.help.ask_definition(code.data.model, hit.place);
             return;
@@ -778,14 +775,15 @@ pub const Code = struct {
         code.state.press_place = place;
     }
 
-    /// With alt, only the last cursor changes.
-    fn kind_of_press(presses: u32, is_drag: bool, is_last: bool) u32 {
+    /// With alt, only the last cursor changes. A drag is of that one too, also if alt is up by then.
+    fn kind_of_press(presses: u32, is_drag: bool, is_alt: bool) u32 {
+        const is_last = is_drag or is_alt;
         return switch (presses) {
             2 => if (is_last) c.BLK_DO_LAST_WORD_SELECT else c.BLK_DO_WORD_SELECT,
             3 => if (is_last) c.BLK_DO_LAST_LINE_SELECT else c.BLK_DO_LINE_SELECT,
             else => if (is_drag)
                 c.BLK_DO_LAST_MOVE_TO
-            else if (is_last) c.BLK_DO_CREATE_CURSOR else c.BLK_DO_MOVE_TO,
+            else if (is_alt) c.BLK_DO_CREATE_CURSOR else c.BLK_DO_MOVE_TO,
         };
     }
 
@@ -877,10 +875,7 @@ pub const Code = struct {
             is_late = is_late or frame.is_late != 0;
             if (next == start) break;
         }
-        if (is_late) {
-            model.step_colours();
-            context.next_frame();
-        }
+        if (model.go_on_colours() or is_late) context.next_frame();
         // The rows that are gone since the list was asked.
         while (next < range.end) : (next += 1) {
             try builder.leaf(.{ .key = rows_key + next, .style = .{ .height = .{ .points = row_high() } } });

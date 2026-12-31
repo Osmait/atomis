@@ -79,6 +79,17 @@ fn state_folder(init: std.process.Init) !?[]const u8 {
     return try std.fmt.allocPrint(gpa, "{s}/.local/state/atomis-gpuzi", .{home});
 }
 
+/// What the server reads goes with an app of a Mac: its instrumenters and its templates.
+fn find_root(init: std.process.Init) !?[]const u8 {
+    if (init.environ_map.get("ATOMIS_ROOT")) |path| return path;
+    if (!@import("builtin").os.tag.isDarwin()) return null;
+    const gpa = init.arena.allocator();
+    const folder = std.process.executableDirPathAlloc(init.io, gpa) catch return null;
+    const path = try std.fs.path.join(gpa, &.{ folder, "../Resources/atomis" });
+    std.Io.Dir.cwd().access(init.io, path, .{}) catch return null;
+    return path;
+}
+
 /// Beside this program, or beside the folder of this repository, which is where it is built.
 fn find_server(init: std.process.Init) ![]const u8 {
     const gpa = init.arena.allocator();
@@ -106,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
     defer ui.deinit(init.gpa);
     icons.load(&ui);
     const client: *Client = try .create(init.gpa, init.io, init.environ_map, .{
-        .server = .{ .path = arguments.server orelse try find_server(init), .root = arguments.root orelse init.environ_map.get("ATOMIS_ROOT") },
+        .server = .{ .path = arguments.server orelse try find_server(init), .root = arguments.root orelse try find_root(init) },
         .state = try state_folder(init),
     });
     defer client.destroy();

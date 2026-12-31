@@ -128,6 +128,8 @@ fn places_of_programs(gpa: Allocator, names: *const std.process.Environ.Map) ![]
     if (has_home) try all.print(gpa, "{s}/.local/share/zig-0.16:", .{home});
     try all.appendSlice(gpa, usual);
     if (!has_home) return all.toOwnedSlice(gpa);
+    // Where Homebrew puts them. What Finder starts has only the folders of the system.
+    if (@import("builtin").os.tag.isDarwin()) try all.appendSlice(gpa, ":/opt/homebrew/bin:/usr/local/bin");
     for ([_][]const u8{ "go/bin", ".cargo/bin", ".local/bin", ".local/share/nvim/mason/bin" }) |place| {
         try all.print(gpa, ":{s}/{s}", .{ home, place });
     }
@@ -259,8 +261,9 @@ test "the programs of the person are found after the ones of the path, and the Z
     const gpa = std.testing.allocator;
     var names: std.process.Environ.Map = .init(gpa);
     defer names.deinit();
+    const brew = if (@import("builtin").os.tag.isDarwin()) ":/opt/homebrew/bin:/usr/local/bin" else "";
     for ([_][3][]const u8{
-        .{ "/usr/bin", "/home/one", "/home/one/.local/share/zig-0.16:/usr/bin:/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
+        .{ "/usr/bin", "/home/one", "/home/one/.local/share/zig-0.16:/usr/bin" ++ brew ++ ":/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
         .{ "/usr/bin", "", "/usr/bin" },
     }) |case| {
         try names.put("PATH", case[0]);

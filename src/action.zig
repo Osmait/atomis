@@ -1,5 +1,6 @@
 //! What the keys do. An action is of the text, and an order is of the window around it. gpuzi has room
 //! for 64 of each kind.
+const std = @import("std");
 const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const Model = @import("model.zig").Model;
@@ -126,7 +127,9 @@ const of_text = gpuzi.shortcuts(Action, .{
     .{ "ctrl+space", .propose },              .{ "f12", .definition },           .{ "f8", .problem_next },              .{ "shift+f8", .problem_previous },
     .{ "ctrl+shift+space", .show_signature }, .{ "alt+shift+right", .grow },     .{ "alt+shift+left", .shrink },        .{ "ctrl+e", .vim_e },
     .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                 .{ "ctrl+r", .vim_r },
-    .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },
+    .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },      .{ "shift+page_up", .page_up },
+    .{ "shift+page_down", .page_down },       .{ "ctrl+shift+home", .top },      .{ "ctrl+shift+end", .bottom },       .{ "shift+backspace", .delete_left },
+    .{ "shift+escape", .escape },
 });
 
 const of_window = gpuzi.shortcuts(Order, .{
@@ -142,7 +145,111 @@ const of_window = gpuzi.shortcuts(Order, .{
     .{ "ctrl+4", .format_oct },         .{ "ctrl+5", .format_chr },
 });
 
-pub const shortcuts = of_text ++ of_window;
+/// On a Mac the usual key is command, and control is of Vim and of a few keys that are the same
+/// everywhere. These are the ones that a Mac writes in another way.
+const of_mac_text = gpuzi.shortcuts(Action, .{
+    .{ "super+left", .home },             .{ "super+right", .end },             .{ "super+up", .top },                 .{ "super+down", .bottom },
+    .{ "super+shift+left", .home },       .{ "super+shift+right", .end },       .{ "super+shift+up", .top },           .{ "super+shift+down", .bottom },
+    .{ "alt+left", .word_left },          .{ "alt+right", .word_right },        .{ "ctrl+shift+super+left", .shrink }, .{ "ctrl+shift+super+right", .grow },
+    .{ "alt+shift+left", .word_left },    .{ "alt+shift+right", .word_right },  .{ "alt+backspace", .delete_word_left }, .{ "super+alt+[", .fold },
+    .{ "super+alt+]", .unfold },
+});
+const of_mac_window = gpuzi.shortcuts(Order, .{
+    .{ "super+alt+f", .replace }, .{ "super+alt+c", .find_case },    .{ "super+alt+w", .find_word },     .{ "super+alt+r", .find_regex },
+    .{ "super+alt+l", .find_scope }, .{ "ctrl+-", .go_back },         .{ "super+shift+[", .previous_file }, .{ "super+shift+]", .next_file },
+});
+
+pub const is_mac = @import("builtin").os.tag.isDarwin();
+pub const shortcuts = if (is_mac) list_of_mac(of_text ++ of_window, of_mac_text ++ of_mac_window) else of_text ++ of_window;
+
+/// The usual ones, the same with command in the place of control, and the ones of a Mac, which go
+/// before any other with the same keys.
+fn list_of_mac(comptime usual: []const gpuzi.Shortcut, comptime own: []const gpuzi.Shortcut) []const gpuzi.Shortcut {
+    return comptime make: {
+        @setEvalBranchQuota(1_000_000);
+        var list: []const gpuzi.Shortcut = own;
+        for (usual) |one| list = list ++ if (has(list, one)) &[_]gpuzi.Shortcut{} else &[_]gpuzi.Shortcut{one};
+        for (usual) |one| {
+            var with = one;
+            with.stroke.modifiers.ctrl = false;
+            with.stroke.modifiers.super = true;
+            if (!one.stroke.modifiers.ctrl or is_of_system(one) or has(list, with)) continue;
+            list = list ++ &[_]gpuzi.Shortcut{with};
+        }
+        break :make list;
+    };
+}
+
+fn has(list: []const gpuzi.Shortcut, other: gpuzi.Shortcut) bool {
+    for (list) |one| if (std.meta.eql(one.stroke, other.stroke) and std.meta.eql(one.then, other.then)) return true;
+    return false;
+}
+
+/// What command does with that key is of macOS, or the key is only of Vim.
+fn is_of_system(one: gpuzi.Shortcut) bool {
+    if (one.action.as(Action)) |action| switch (action) {
+        .vim_b, .vim_e, .vim_i, .vim_n, .vim_o, .vim_q, .vim_r, .vim_bracket, .vim_bracket_end => return true,
+        else => {},
+    };
+    for (keys_of_system) |keys| {
+        if (std.meta.eql(one.stroke, gpuzi.testing.stroke(keys))) return true;
+    }
+    return false;
+}
+
+/// The key that goes with a click or with Enter: command on a Mac, and control elsewhere.
+pub fn is_primary(held: gpuzi.Modifiers) bool {
+    return if (is_mac) held.super else held.ctrl;
+}
+
+/// Whether some key is held that makes a letter something else than a letter.
+pub fn is_command(held: gpuzi.Modifiers) bool {
+    return held.ctrl or held.alt or held.super;
+}
+
+const keys_of_system = [_][]const u8{ "ctrl+tab", "ctrl+shift+tab", "ctrl+space", "ctrl+shift+space", "ctrl+h" };
+
+/// The keys that a person of this system uses for something, from the ones of Linux.
+pub fn keys_here(comptime usual: []const u8) []const u8 {
+    return comptime found: {
+        if (!is_mac) break :found usual;
+        for ([_][2][]const u8{
+            .{ "alt+left", "ctrl+-" },
+            .{ "alt+shift+left", "ctrl+shift+super+left" },
+            .{ "alt+shift+right", "ctrl+shift+super+right" },
+            .{ "ctrl+h", "super+alt+f" },
+            .{ "ctrl+shift+[", "super+alt+[" },
+            .{ "ctrl+shift+]", "super+alt+]" },
+        }) |pair| if (std.mem.eql(u8, usual, pair[0])) break :found pair[1];
+        for (keys_of_system) |keys| if (std.mem.eql(u8, usual, keys)) break :found usual;
+        break :found replaced(usual, "ctrl+", "super+");
+    };
+}
+
+/// How a Mac writes the keys of `keys_here`.
+pub fn signs(comptime keys: []const u8) []const u8 {
+    return comptime found: {
+        if (!is_mac) break :found keys;
+        var text = keys;
+        for ([_][2][]const u8{ .{ "ctrl+", "⌃" }, .{ "alt+", "⌥" }, .{ "shift+", "⇧" }, .{ "super+", "⌘" }, .{ "enter", "↵" } }) |pair| {
+            text = replaced(text, pair[0], pair[1]);
+        }
+        break :found text;
+    };
+}
+
+/// The name of some keys, written as on Linux, for the person of this system.
+pub fn shown(comptime text: []const u8) []const u8 {
+    return comptime if (is_mac) replaced(replaced(text, "Ctrl+", "⌘"), "ctrl+", "⌘") else text;
+}
+
+fn replaced(comptime text: []const u8, comptime from: []const u8, comptime to: []const u8) []const u8 {
+    return comptime make: {
+        @setEvalBranchQuota(100_000);
+        const at = std.mem.indexOf(u8, text, from) orelse break :make text;
+        break :make text[0..at] ++ to ++ replaced(text[at + from.len ..], from, to);
+    };
+}
 
 /// What an action asks of the editor. Null for what the window does.
 pub fn command_of(action: Action) ?struct { u32, Model.How } {

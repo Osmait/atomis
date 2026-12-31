@@ -1,5 +1,6 @@
 //! The files at the left: the workspace, the folder of the sources, and a row for each file.
 const std = @import("std");
+const action_zig = @import("action.zig");
 const gpuzi = @import("gpuzi");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
@@ -217,7 +218,7 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         try ui.menu_item(builder, page_zig.menu_key + index, .{
             .icon = one[0],
             .label = one[1],
-            .note = if (one[2] == .toggle_tree) "Ctrl+B" else "",
+            .note = if (one[2] == .toggle_tree) action_zig.shown("Ctrl+B") else "",
             .on_click = if (one[3]) null else context.on_with(.press, page_zig.Press{ .what = one[2] }),
         });
     }

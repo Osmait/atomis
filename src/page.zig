@@ -228,7 +228,7 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     }
     const page = try ui.create(Page, .{
         .state = .{ .code = code, .fields = fields },
-        .data = .{ .files = files, .shown = shown, .fonts = fonts, .peek = .{ .run = &files.client.run } },
+        .data = .{ .gpa = gpa, .files = files, .shown = shown, .fonts = fonts, .peek = .{ .run = &files.client.run } },
     });
     // They are made before the page, so each one hears of it here.
     {
@@ -329,6 +329,7 @@ pub const Page = struct {
     };
 
     pub const Data = struct {
+        gpa: std.mem.Allocator,
         files: *Files,
         shown: *Shown,
         fonts: *const Fonts,
@@ -346,14 +347,14 @@ pub const Page = struct {
         is_leaving: bool = false,
     };
 
+    /// The files, the client and what is shown belong to `main`, and went away before.
     pub fn deinit(page: *Page) void {
-        const gpa = page.data.files.gpa;
+        const gpa = page.data.gpa;
         page.data.quick.close();
         gpa.free(page.data.target);
         gpa.free(page.data.draft.base);
         gpa.free(page.data.hint);
         gpa.free(page.data.peek.probe);
-        // The files belong to `main`.
     }
 
     fn model_of(page: *const Page) *Model {
@@ -1460,7 +1461,7 @@ pub const Page = struct {
 
     pub fn key_in_tree(page: *Page, context: *Context, struck: gpuzi.Struck) void {
         if (struck.what == .release or page.data.draft.kind != .none) return;
-        if (struck.modifiers.ctrl or struck.modifiers.alt) return;
+        if (action_zig.is_command(struck.modifiers)) return;
         if (page.lead_with(context, struck)) return;
         const rows = page.data.shown.tree;
         const at = page.state.tree_at;
@@ -1493,7 +1494,7 @@ pub const Page = struct {
     }
 
     pub fn key_in_panel(page: *Page, context: *Context, struck: gpuzi.Struck) void {
-        if (struck.what == .release or struck.modifiers.ctrl or struck.modifiers.alt) return;
+        if (struck.what == .release or action_zig.is_command(struck.modifiers)) return;
         if (page.lead_with(context, struck)) return;
         const size = context.size_of(panel.list_key) orelse return;
         const scroll = context.scroll_of(panel.list_key) orelse return;
@@ -1692,7 +1693,7 @@ pub const Page = struct {
             }
             if (!waits) continue;
             const still = if (page.data.files.vim) |*same| same else return;
-            still.answer(event.request_number, "", is_failed, now_ms(context));
+            still.answer_shown(page.model_of(), event.request_number, is_failed, now_ms(context));
         }
     }
 
@@ -1991,7 +1992,7 @@ pub const Page = struct {
 
     fn choose(page: *Page, context: *Context, at: u32) void {
         const goes = page.data.quick.chosen(at) orelse return;
-        const runs = context.modifiers().ctrl;
+        const runs = action_zig.is_primary(context.modifiers());
         // Its texts go away with the box, so it is closed at the end.
         switch (goes) {
             .file => |path| {

@@ -97,8 +97,11 @@ test "python: a session, a run, its values, its output and an error" {
     const client = stage.client;
     try stage.wait("a first session", is_open);
     // What runs here is confined: the tests never turn it off.
-    try testing.expectEqualStrings("files+network", client.session.?.made.value.sandboxSupport);
-    try testing.expect(client.preferences.now.settings.sandbox);
+    // Only Linux has what the server keeps a program in.
+    const is_linux = @import("builtin").os.tag == .linux;
+    const support = if (is_linux) "files+network" else "unsupported";
+    try testing.expectEqualStrings(support, client.session.?.made.value.sandboxSupport);
+    try testing.expectEqual(is_linux, client.preferences.now.settings.sandbox);
     try stage.seed(&.{ .language = .py, .files = &.{.{ .path = "main.py", .source = "total = 0\nfor i in range(3):\n    total += i\n    print('step', i)\nprint('ñ', total)\n" }} });
     try stage.wait("the first run", is_finished);
     try testing.expect(stage.says("step 2") and stage.says("ñ 3"));

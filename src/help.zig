@@ -373,7 +373,7 @@ pub const Help = struct {
                     c.blk_document_colours_run(colours, colour_lines_waited) != 0;
                 if (!is_ready) wanted.values = &values;
             } else if (result != c.BLK_OK and answer.missing_bytes > 0) {
-                if (!model.reserve(answer.missing_bytes * 2)) return false;
+                if (!model.make_room(answer.missing_bytes)) return false;
             } else return result == c.BLK_OK;
         }
         return false;

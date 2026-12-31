@@ -1,6 +1,7 @@
 //! The whole window with the real server of Atomis, without a screen.
 const std = @import("std");
 const gpuzi = @import("gpuzi");
+const action_zig = @import("action.zig");
 const c = @import("blinky");
 const places = @import("test_places.zig");
 const client_zig = @import("client.zig");
@@ -404,7 +405,7 @@ test "clangd: F12 and ctrl with a press, the arguments of a call, and a proposal
     const model = own.model();
     const x = 238 + model.gutter() + 11.5 * model.letter;
     const y = 39 + @import("code.zig").top_space + 3.5 * @as(f32, @floatFromInt(@import("look.zig").now.row));
-    try own.run(&.{ .{ .modifiers_changed = .{ .ctrl = true } }, .{ .pointer_entered = .{ .x = x, .y = y } }, .{ .button_pressed = .left }, .{ .button_released = .left }, .{ .modifiers_changed = .{} } });
+    try own.run(&.{ .{ .modifiers_changed = if (action_zig.is_mac) .{ .super = true } else .{ .ctrl = true } }, .{ .pointer_entered = .{ .x = x, .y = y } }, .{ .button_pressed = .left }, .{ .button_released = .left }, .{ .modifiers_changed = .{} } });
     try testing.expectEqual(1, model.selected().len);
     const end = own.client.now() + 20_000;
     while (line_now(&stage) != 1) {

@@ -9,16 +9,32 @@ They are copies in `deps/`, which git ignores. Each one is a commit of a reposit
 
 | Folder | Commit | Version |
 | --- | --- | --- |
-| `deps/gpuzi` | `ebe0c78`, `main` of `../gpuzi` | 0.8.0 |
-| `deps/blinky` | `cf48a38a` of `../editor-core` | 0.8.0 |
+| `deps/gpuzi` | `89f4657`, `main` of `../gpuzi` | 0.9.0 |
+| `deps/blinky` | `91b9c14d` of `../editor-core` | 0.8.0 |
 
 ```sh
 mkdir -p deps/gpuzi deps/blinky
-git -C ../gpuzi archive ebe0c78 | tar -x -C deps/gpuzi
-git -C ../editor-core archive cf48a38a | tar -x -C deps/blinky
+git -C ../gpuzi archive 89f4657 | tar -x -C deps/gpuzi
+git -C ../editor-core archive 91b9c14d | tar -x -C deps/blinky
 ```
 
 Nobody changes what is in `deps/`. What they lack is in `gaps.md`.
+
+## On a Mac
+
+It needs Zig 0.17.1 and, of Homebrew, `freetype`, `harfbuzz` and `pkgconf`. The server is the one of Atomis:
+
+```sh
+(cd ATOMIS/apps/server-rs && cargo build --release)
+(cd ATOMIS/rust/instrumenter && cargo build --release)
+(cd ATOMIS/go/instrumenter && go build -o bin/golive-instrument .)
+zig build bundle -Doptimize=safe
+sh packing/mac.sh ATOMIS          # ~/Applications/Atomis Native.app, with the server inside
+```
+
+It is signed only for that Mac. Command has the keys that control has on Linux, and control keeps its own too, because Vim
+uses them: `src/action.zig` makes one list from the other. Programs in Zig need Zig 0.16 in `~/.local/share/zig-0.16`, and
+its instrumenter in `ATOMIS/zig-out/bin`.
 
 ## Commands
 
