@@ -310,6 +310,16 @@ fn add_output(page: *const Page, context: *const Context, builder: *gpuzi.Builde
                     .text = .{ .bytes = text catch pack.run, .style = look.wrapped(look.words(12.5, p.green)), .parts = &.{bold} },
                 });
             },
+            .cut => {
+                var room: [64]u8 = undefined;
+                var own: [26]u8 = undefined;
+                const all = output_zig.with_commas(&own, client.run.output.dropped + entries.len);
+                try builder.leaf(.{
+                    .key = key,
+                    .style = .{ .padding = ui.edges(2.5, 14) },
+                    .text = .{ .bytes = std.fmt.bufPrint(&room, "the last {d} of {s}", .{ entries.len, all }) catch "", .style = look.words(12.5, p.dim) },
+                });
+            },
             .entry => |entry| if (entry.at < entries.len) {
                 try builder.open(.{ .key = key, .style = outer });
                 try add_entry(page, context, builder, &entries[entry.at], entry.at, entry.is_child);

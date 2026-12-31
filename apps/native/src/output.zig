@@ -148,6 +148,8 @@ pub const Output = struct {
     gpa: Allocator,
     entries: std.ArrayList(Entry) = .empty,
     next: u64 = 1,
+    /// The first ones, which went away because there were too many.
+    dropped: u64 = 0,
 
     pub fn deinit(output: *Output) void {
         output.clear();
@@ -157,6 +159,7 @@ pub const Output = struct {
     pub fn clear(output: *Output) void {
         for (output.entries.items) |*one| one.arena.deinit();
         output.entries.clearRetainingCapacity();
+        output.dropped = 0;
     }
 
     pub fn add(output: *Output, kind: Kind, chunk: []const u8, time_ms: u64, place: ?wire.Place) !void {
@@ -189,6 +192,7 @@ pub const Output = struct {
         if (last == entries_max) {
             var old = output.entries.orderedRemove(0);
             old.arena.deinit();
+            output.dropped += 1;
         }
         output.entries.appendAssumeCapacity(entry);
         output.entries.items[output.entries.items.len - 1].arena = arena;
@@ -296,6 +300,22 @@ pub fn preview(text: []const u8) struct { []const u8, bool } {
     return .{ line, false };
 }
 
+/// A number for somebody who reads it, as 13,300.
+pub fn with_commas(room: *[26]u8, number: u64) []const u8 {
+    var digits: [20]u8 = undefined;
+    const text = std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable;
+    var count: usize = 0;
+    for (text, 0..) |digit, at| {
+        if (at > 0 and (text.len - at) % 3 == 0) {
+            room[count] = ',';
+            count += 1;
+        }
+        room[count] = digit;
+        count += 1;
+    }
+    return room[0..count];
+}
+
 pub fn first_line(text: []const u8) []const u8 {
     return std.mem.trim(u8, std.mem.sliceTo(text, '\n'), " \t");
 }
@@ -368,6 +388,17 @@ test "the fold is the same one while its first lines go away" {
     try testing.expectEqual(entries_max, output.entries.items.len);
     try testing.expectEqual(41, output.entries.items[0].number);
     try expect_rows(&output, true, "l1[0-500] ");
+    // It knows how many there were, until somebody takes them away.
+    try testing.expectEqual(40, output.dropped);
+    output.clear();
+    try testing.expectEqual(0, output.dropped);
+}
+
+test "a number with commas" {
+    var room: [26]u8 = undefined;
+    for ([_]struct { u64, []const u8 }{
+        .{ 0, "0" }, .{ 999, "999" }, .{ 1000, "1,000" }, .{ 13_300, "13,300" }, .{ std.math.maxInt(u64), "18,446,744,073,709,551,615" },
+    }) |one| try testing.expectEqualStrings(one[1], with_commas(&room, one[0]));
 }
 
 test "the logs of the lines of a file" {

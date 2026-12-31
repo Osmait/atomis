@@ -85,3 +85,11 @@ Each one says what was chosen and why. The newest is at the end.
     now does not.
 33. **The colours are only the ones of the lexers.** Atomis asks the language servers for more of them, and does not
     paint them, so the look would not be the same.
+
+## After somebody used it
+
+What Atomis does not have, and somebody missed here.
+
+34. **The panel gives what it has.** Its texts are selected with the mouse, one at a time, and its menu copies all of the
+    output or all of the problems. A press that does not move still goes to the line. The output keeps its last 500
+    entries, as in Atomis, and then a row says how many there were.

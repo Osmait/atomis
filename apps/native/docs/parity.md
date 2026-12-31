@@ -95,7 +95,7 @@ From the source of the web client.
 | W3 | Queue edits while the socket is away, and send them again in order | done | `server_test`: the connection is lost |
 | W4 | Auto Run after an edit, with its wait, and Run by hand (button, Ctrl+Enter) | done | `window_server_test`: a file runs by itself, with `:w`, with `ZZ`, and with the button |
 | W5 | Cancel a run | done | `server_test`: a run that is stopped |
-| W6 | Output of the program: stdout, stderr, times, colours taken out, 500 entries at most | done | `output.zig` |
+| W6 | Output of the program: stdout, stderr, times, colours taken out, 500 entries at most | done | `output.zig`. A row says how many there were, which Atomis does not. Decision 34 |
 | W7 | Folds in the output: loops and panic traces | done | `output.zig` |
 | W8 | Output row to its line in the source, with the pointer and with a click | done | `around_test`: a press on what a run said |
 | W9 | Problems panel, without repeated ones, each row goes to its place | done | `around_test`, and `run.zig` for the repeated ones |

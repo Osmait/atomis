@@ -15,6 +15,8 @@ const Allocator = std.mem.Allocator;
 /// A row of the output. The entries are places in the list of `Output`.
 pub const Row = union(enum) {
     command,
+    /// The first ones are not here any more.
+    cut,
     entry: struct { at: u32, is_child: bool },
     fold: struct { number: u64, start: u32, end: u32, is_panic: bool, is_open: bool },
     /// Nothing was written yet.
@@ -164,6 +166,7 @@ pub const Shown = struct {
         const run = &files.client.run;
         var list: std.ArrayList(Row) = .empty;
         try list.append(arena, .command);
+        if (run.output.dropped > 0) try list.append(arena, .cut);
         // The lines of a program that reads are not the trace of a loop.
         for (try run.output.rows(arena, files.client.input.items.len == 0)) |row| switch (row) {
             .line => |at| try list.append(arena, .{ .entry = .{ .at = at, .is_child = false } }),

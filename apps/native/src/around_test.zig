@@ -465,6 +465,24 @@ test "what the program wrote and what is wrong are selected and copied" {
     try testing.expectEqualStrings("main.py", stage.files.current().path);
 }
 
+test "the output says that its first lines went away" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", program }});
+    defer stage.deinit();
+    try says(&stage, a_run[0..1]);
+    const output = &stage.client.run.output;
+    for (0..500) |_| try output.add(.program, "tick\n", 0, .{ .line = 2, .executionIndex = 1 });
+    try says(&stage, &.{});
+    try stage.expect_seen("▸ trace · line:2 (500 lines) show");
+    try testing.expect(!stage.sees("the last 500 of 500"));
+    for (0..12_800) |_| try output.add(.program, "tick\n", 0, .{ .line = 2, .executionIndex = 1 });
+    try says(&stage, &.{});
+    try stage.expect_seen("the last 500 of 13,300");
+    try stage.clicks("Terminal options");
+    try stage.clicks("Clear output");
+    try testing.expect(!stage.sees("the last 500 of 13,300"));
+}
+
 test "a box of the panel copies its own text" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{.{ "main.py", program }});
