@@ -7,6 +7,7 @@ use regex::Regex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::languages::fallback::{self, BuildFailed};
 use crate::languages::packs;
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, RunResult, RunState, Severity, Stream, TestCase,
@@ -429,6 +430,104 @@ fn parse_go_test_events(stdout: &str) -> Vec<GoTestResult> {
     results
 }
 
+/// The program, or how the run ends without one.
+async fn build_program(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    cancel: &CancellationToken,
+    events: &Events,
+    metrics: RunResult,
+) -> Result<(std::path::PathBuf, RunResult), RunnerOutcome> {
+    fallback::build(session, snapshot, cancel, events, metrics, |events, metrics| {
+        compile(session, snapshot, settings, cancel, events, metrics)
+    })
+    .await
+}
+
+/// Builds what is in `generated/`.
+async fn compile(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    cancel: &CancellationToken,
+    events: Events,
+    mut metrics: RunResult,
+) -> Result<(std::path::PathBuf, RunResult), BuildFailed> {
+    let emit = |event: RunnerEvent| {
+        let _ = events.send(event);
+    };
+    let executable = session.root.join("target/go-bin");
+    let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
+    // The compiler and linker directly when the session qualifies (see
+    // direct.rs); `go build` otherwise, or when that path gives up.
+    let direct = super::direct::build(&super::direct::Build {
+        root: &session.root,
+        executable: &executable,
+        env: go_env(&session.root),
+        sandbox: session.sandbox(settings),
+        cancel,
+        timeout_ms: COMPILE_TIMEOUT_MS,
+        ldflags: &["-s", "-w"],
+    })
+    .await;
+    let compile = match direct {
+        Some(compile) => compile,
+        None => {
+            supervisor::run(
+                "go",
+                &[
+                    "build".into(),
+                    LDFLAGS.into(),
+                    "-o".into(),
+                    executable.to_string_lossy().into_owned(),
+                    "./generated".into(),
+                ],
+                RunOptions {
+                    cwd: session.root.clone(),
+                    limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
+                    cancel: cancel.clone(),
+                    probe_fd: false,
+                    env: go_env(&session.root),
+                    sandbox: session.sandbox(settings),
+                    callbacks: StreamCallbacks::default(),
+                },
+            )
+            .await
+        }
+    };
+    metrics.compilation_ms = compile.duration_ms;
+    let failed = |outcome| BuildFailed { outcome, errors: compile.stderr.clone() };
+    if compile.cancelled || cancel.is_cancelled() {
+        return Err(failed(cancelled_outcome(metrics, "superseded")));
+    }
+    let mut compile_diagnostics = parse_go_diagnostics(&compile.stderr);
+    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
+    emit(RunnerEvent::Diagnostic {
+        owner: "compiler".to_string(),
+        diagnostics: compile_diagnostics.clone(),
+    });
+    if compile.exit_code != Some(0) || compile.limit.is_some() {
+        if compile_diagnostics.is_empty() {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: compile.stderr.clone(),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+        }
+        metrics.exit_code = compile.exit_code;
+        metrics.signal = compile.signal.clone();
+        metrics.timed_out = compile.timed_out;
+        metrics.reason = Some(compile_failure_reason(&compile));
+        return Err(failed(RunnerOutcome {
+            result: metrics,
+            terminal_state: TerminalState::CompileError,
+        }));
+    }
+    Ok((executable, metrics))
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -485,73 +584,10 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
-    let executable = session.root.join("target/go-bin");
-    let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
-    // The compiler and linker directly when the session qualifies (see
-    // direct.rs); `go build` otherwise, or when that path gives up.
-    let direct = super::direct::build(&super::direct::Build {
-        root: &session.root,
-        executable: &executable,
-        env: go_env(&session.root),
-        sandbox: session.sandbox(settings),
-        cancel: &cancel,
-        timeout_ms: COMPILE_TIMEOUT_MS,
-        ldflags: &["-s", "-w"],
-    })
-    .await;
-    let compile = match direct {
-        Some(compile) => compile,
-        None => {
-            supervisor::run(
-                "go",
-                &[
-                    "build".into(),
-                    LDFLAGS.into(),
-                    "-o".into(),
-                    executable.to_string_lossy().into_owned(),
-                    "./generated".into(),
-                ],
-                RunOptions {
-                    cwd: session.root.clone(),
-                    limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
-                    cancel: cancel.clone(),
-                    probe_fd: false,
-                    env: go_env(&session.root),
-                    sandbox: session.sandbox(settings),
-                    callbacks: StreamCallbacks::default(),
-                },
-            )
-            .await
-        }
+    let (executable, mut metrics) = match build_program(session, snapshot, settings, &cancel, &events, metrics).await {
+        Ok(built) => built,
+        Err(outcome) => return outcome,
     };
-    metrics.compilation_ms = compile.duration_ms;
-    if compile.cancelled || cancel.is_cancelled() {
-        return cancelled_outcome(metrics, "superseded");
-    }
-    let mut compile_diagnostics = parse_go_diagnostics(&compile.stderr);
-    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
-    emit(RunnerEvent::Diagnostic {
-        owner: "compiler".to_string(),
-        diagnostics: compile_diagnostics.clone(),
-    });
-    if compile.exit_code != Some(0) || compile.limit.is_some() {
-        if compile_diagnostics.is_empty() {
-            emit(RunnerEvent::Output {
-                stream: Stream::Stderr,
-                chunk: compile.stderr.clone(),
-                category: OutputCategory::Error,
-                source_location: None,
-            });
-        }
-        metrics.exit_code = compile.exit_code;
-        metrics.signal = compile.signal.clone();
-        metrics.timed_out = compile.timed_out;
-        metrics.reason = Some(compile_failure_reason(&compile));
-        return RunnerOutcome {
-            result: metrics,
-            terminal_state: TerminalState::CompileError,
-        };
-    }
 
     emit(RunnerEvent::State(RunState::Running));
     let execution = execute_program(
@@ -919,5 +955,75 @@ func TestLast(t *testing.T) { t.Skip("later") }
         assert_eq!(names, ["Test", "Test_low", "Test1", "TestÑandú", "TestOther"], "{}", run.output);
         run.every_test_has_a_result();
         assert_eq!(run.summary, Some((5, 0, 0)), "{:?}", run.tests);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::languages::fallback::testing::{all, assert_ran_without_values, problems, told, Fixture};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    /// The call that Atomis put there is not good; the program is.
+    const SOURCE: &str = r#"package main
+
+import "fmt"
+
+func main() {
+	price := 44
+	fmt.Println(price)
+}
+"#;
+    const BROKEN: &str = r#"package main
+
+import "fmt"
+
+func main() { defer __atomis_flush();
+	price := 44; __atomis_probe("a", 6, 2, "price", prices)
+	fmt.Println(price)
+}
+"#;
+    /// And a mistake of the user, next to a call that is good.
+    const WRONG: &str = r#"package main
+
+import "fmt"
+
+func main() {
+	price := nothing
+	fmt.Println(price)
+}
+"#;
+    const WRONG_WITH_VALUES: &str = r#"package main
+
+import "fmt"
+
+func main() { defer __atomis_flush();
+	price := nothing; __atomis_probe("a", 6, 2, "price", price)
+	fmt.Println(price)
+}
+"#;
+
+    #[tokio::test]
+    async fn a_program_that_only_builds_without_values_runs_without_them() {
+        if std::process::Command::new("go").arg("version").output().is_err() {
+            return; // No Go on this machine: nothing to build with.
+        }
+        let mut f = Fixture::new(Language::Go, "main.go", SOURCE, BROKEN).await;
+        let (events, receiver) = unbounded_channel();
+        let built = build_program(&f.session, &f.snapshot, &f.settings, &f.cancel, &events, RunResult::default()).await;
+        let events = all(receiver);
+        assert!(built.is_ok(), "{events:?}");
+        assert_ran_without_values(&events);
+        assert_eq!(f.output(&f.session.root.join("target/go-bin")), "44\n");
+
+        // An error of the user is told as if there was no second build.
+        f.write("main.go", WRONG, WRONG_WITH_VALUES);
+        let (events, receiver) = unbounded_channel();
+        assert!(compile(&f.session, &f.snapshot, &f.settings, &f.cancel, events, RunResult::default()).await.is_err());
+        let expected = all(receiver);
+        assert!(problems(&expected).iter().any(|problem| problem.message.contains("nothing")), "{expected:?}");
+        let (events, receiver) = unbounded_channel();
+        assert!(build_program(&f.session, &f.snapshot, &f.settings, &f.cancel, &events, RunResult::default()).await.is_err());
+        assert_eq!(told(&all(receiver)), told(&expected));
     }
 }

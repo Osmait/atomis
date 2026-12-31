@@ -1023,7 +1023,7 @@ fn unique_anchors(generated: &[char], source: &[char]) -> Vec<(usize, usize)> {
 /// up with the source. Program code (a test run) can write the workspace,
 /// so the read stays under the root, follows no link, refuses anything but
 /// a regular file without blocking on it, and stops at a source's size.
-fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
+pub(crate) fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const LIMIT: u64 = 4 * 1024 * 1024;

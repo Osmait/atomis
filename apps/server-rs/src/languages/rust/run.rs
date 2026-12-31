@@ -9,6 +9,7 @@ use regex::Regex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::languages::fallback::{self, BuildFailed};
 use crate::languages::{packs, toml};
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, RunResult, RunState, Severity, Stream, TestCase,
@@ -835,6 +836,126 @@ async fn program_manifest(root: &std::path::Path, manifest: &str) -> std::io::Re
     Ok("generated/.atomis/Cargo.toml".into())
 }
 
+/// The program, or how the run ends without one.
+async fn build_program(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    cancel: &CancellationToken,
+    events: &Events,
+    metrics: RunResult,
+) -> Result<((), RunResult), RunnerOutcome> {
+    fallback::build(session, snapshot, cancel, events, metrics, |events, metrics| {
+        compile(session, snapshot, settings, cancel, events, metrics)
+    })
+    .await
+}
+
+/// Builds what is in `generated/`.
+async fn compile(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    cancel: &CancellationToken,
+    events: Events,
+    mut metrics: RunResult,
+) -> Result<((), RunResult), BuildFailed> {
+    let emit = |event: RunnerEvent| {
+        let _ = events.send(event);
+    };
+    let manifest = read_manifest(&session.root).await;
+    let manifest_path = match program_manifest(&session.root, &manifest).await {
+        Ok(path) => path,
+        Err(error) => {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: format!("Could not prepare the Rust library build: {error}\n"),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+            metrics.reason = Some("library build setup failed".into());
+            let outcome = RunnerOutcome { result: metrics, terminal_state: TerminalState::CompileError };
+            return Err(BuildFailed { outcome, errors: String::new() });
+        }
+    };
+    let direct = match direct_rustc_args(&session.root, &manifest) {
+        Some(args) => {
+            let _ = tokio::fs::create_dir_all(session.root.join("target/debug")).await;
+            let mut compile = supervisor::run(
+                "rustc",
+                &args,
+                RunOptions {
+                    cwd: session.root.clone(),
+                    limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 8 * 1024 * 1024),
+                    cancel: cancel.clone(),
+                    probe_fd: false,
+                    env: cargo_env(&session.root),
+                    sandbox: session.sandbox(settings),
+                    callbacks: StreamCallbacks::default(),
+                },
+            )
+            .await;
+            // A rustc that did not start at all is cargo's to try; one that
+            // ran and failed has the diagnostics.
+            if compile.exit_code.is_none() && !compile.cancelled && !compile.timed_out {
+                None
+            } else {
+                compile.stdout = as_cargo_messages(&compile.stderr);
+                Some(compile)
+            }
+        }
+        None => None,
+    };
+    let compile = match direct {
+        Some(compile) => compile,
+        None => supervisor::run(
+            "cargo",
+            &cargo_build_args(manifest_path),
+            RunOptions {
+                cwd: session.root.clone(),
+                limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 8 * 1024 * 1024, 512 * 1024),
+                cancel: cancel.clone(),
+                probe_fd: false,
+                env: cargo_env(&session.root),
+                sandbox: session.sandbox(settings),
+                callbacks: StreamCallbacks::default(),
+            },
+        )
+        .await,
+    };
+    metrics.compilation_ms = compile.duration_ms;
+    // JSON on both ways, with the lines that the errors are about.
+    let failed = |outcome| BuildFailed { outcome, errors: compile.stdout.clone() };
+    if compile.cancelled || cancel.is_cancelled() {
+        return Err(failed(cancelled_outcome(metrics, "superseded")));
+    }
+    let mut compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
+    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::CodePoints, true);
+    emit(RunnerEvent::Diagnostic {
+        owner: "compiler".to_string(),
+        diagnostics: compile_diagnostics.clone(),
+    });
+    if compile.exit_code != Some(0) || compile.limit.is_some() {
+        if compile_diagnostics.is_empty() {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: compile.stderr.clone(),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+        }
+        metrics.exit_code = compile.exit_code;
+        metrics.signal = compile.signal.clone();
+        metrics.timed_out = compile.timed_out;
+        metrics.reason = Some(compile_failure_reason(&compile));
+        return Err(failed(RunnerOutcome {
+            result: metrics,
+            terminal_state: TerminalState::CompileError,
+        }));
+    }
+    Ok(((), metrics))
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -907,93 +1028,10 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
-    let manifest = read_manifest(&session.root).await;
-    let manifest_path = match program_manifest(&session.root, &manifest).await {
-        Ok(path) => path,
-        Err(error) => {
-            emit(RunnerEvent::Output {
-                stream: Stream::Stderr,
-                chunk: format!("Could not prepare the Rust library build: {error}\n"),
-                category: OutputCategory::Error,
-                source_location: None,
-            });
-            metrics.reason = Some("library build setup failed".into());
-            return RunnerOutcome { result: metrics, terminal_state: TerminalState::CompileError };
-        }
+    let ((), mut metrics) = match build_program(session, snapshot, settings, &cancel, &events, metrics).await {
+        Ok(built) => built,
+        Err(outcome) => return outcome,
     };
-    let direct = match direct_rustc_args(&session.root, &manifest) {
-        Some(args) => {
-            let _ = tokio::fs::create_dir_all(session.root.join("target/debug")).await;
-            let mut compile = supervisor::run(
-                "rustc",
-                &args,
-                RunOptions {
-                    cwd: session.root.clone(),
-                    limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 8 * 1024 * 1024),
-                    cancel: cancel.clone(),
-                    probe_fd: false,
-                    env: cargo_env(&session.root),
-                    sandbox: session.sandbox(settings),
-                    callbacks: StreamCallbacks::default(),
-                },
-            )
-            .await;
-            // A rustc that did not start at all is cargo's to try; one that
-            // ran and failed has the diagnostics.
-            if compile.exit_code.is_none() && !compile.cancelled && !compile.timed_out {
-                None
-            } else {
-                compile.stdout = as_cargo_messages(&compile.stderr);
-                Some(compile)
-            }
-        }
-        None => None,
-    };
-    let compile = match direct {
-        Some(compile) => compile,
-        None => supervisor::run(
-            "cargo",
-            &cargo_build_args(manifest_path),
-            RunOptions {
-                cwd: session.root.clone(),
-                limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 8 * 1024 * 1024, 512 * 1024),
-                cancel: cancel.clone(),
-                probe_fd: false,
-                env: cargo_env(&session.root),
-                sandbox: session.sandbox(settings),
-                callbacks: StreamCallbacks::default(),
-            },
-        )
-        .await,
-    };
-    metrics.compilation_ms = compile.duration_ms;
-    if compile.cancelled || cancel.is_cancelled() {
-        return cancelled_outcome(metrics, "superseded");
-    }
-    let mut compile_diagnostics = parse_cargo_diagnostics(&compile.stdout);
-    editor_columns(&mut compile_diagnostics, &session.root, &snapshot.files, ColumnUnit::CodePoints, true);
-    emit(RunnerEvent::Diagnostic {
-        owner: "compiler".to_string(),
-        diagnostics: compile_diagnostics.clone(),
-    });
-    if compile.exit_code != Some(0) || compile.limit.is_some() {
-        if compile_diagnostics.is_empty() {
-            emit(RunnerEvent::Output {
-                stream: Stream::Stderr,
-                chunk: compile.stderr.clone(),
-                category: OutputCategory::Error,
-                source_location: None,
-            });
-        }
-        metrics.exit_code = compile.exit_code;
-        metrics.signal = compile.signal.clone();
-        metrics.timed_out = compile.timed_out;
-        metrics.reason = Some(compile_failure_reason(&compile));
-        return RunnerOutcome {
-            result: metrics,
-            terminal_state: TerminalState::CompileError,
-        };
-    }
 
     emit(RunnerEvent::State(RunState::Running));
     let executable = session.root.join("target/debug/atomis-session");
@@ -1595,5 +1633,60 @@ fn h_waits() {}
         let expects = "#![deny(warnings)]\nfn main() {\n    #[expect(unused_variables)]\n    let nobody = 2;\n    println!(\"runs\");\n}\n";
         let run = whole_run(Language::Rust, &[("main.rs", expects)]).await;
         assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::languages::fallback::testing::{all, assert_ran_without_values, problems, told, Fixture};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    /// The call that Atomis put there is not good; the program is.
+    const SOURCE: &str = r#"fn main() {
+    let price = 44;
+    println!("{price}");
+}
+"#;
+    const BROKEN: &str = r#"fn main() {
+    let price = 44; crate::atomis_gone!("a", 2, 9, "price", &price);
+    println!("{price}");
+}
+#[path = "atomis_runtime.rs"]
+mod __atomis_runtime;
+"#;
+    /// And a mistake of the user, next to a call that is good.
+    const WRONG: &str = r#"fn main() {
+    let price = nothing;
+    println!("{price}");
+}
+"#;
+    const WRONG_WITH_VALUES: &str = r#"fn main() {
+    let price = nothing; crate::atomis_probe!("a", 2, 9, "price", &price);
+    println!("{price}");
+}
+#[path = "atomis_runtime.rs"]
+mod __atomis_runtime;
+"#;
+
+    #[tokio::test]
+    async fn a_program_that_only_builds_without_values_runs_without_them() {
+        let mut f = Fixture::new(Language::Rust, "main.rs", SOURCE, BROKEN).await;
+        let (events, receiver) = unbounded_channel();
+        let built = build_program(&f.session, &f.snapshot, &f.settings, &f.cancel, &events, RunResult::default()).await;
+        let events = all(receiver);
+        assert!(built.is_ok(), "{events:?}");
+        assert_ran_without_values(&events);
+        assert_eq!(f.output(&f.session.root.join("target/debug/atomis-session")), "44\n");
+
+        // An error of the user is told as if there was no second build.
+        f.write("main.rs", WRONG, WRONG_WITH_VALUES);
+        let (events, receiver) = unbounded_channel();
+        assert!(compile(&f.session, &f.snapshot, &f.settings, &f.cancel, events, RunResult::default()).await.is_err());
+        let expected = all(receiver);
+        assert!(problems(&expected).iter().any(|problem| problem.message.contains("nothing")), "{expected:?}");
+        let (events, receiver) = unbounded_channel();
+        assert!(build_program(&f.session, &f.snapshot, &f.settings, &f.cancel, &events, RunResult::default()).await.is_err());
+        assert_eq!(told(&all(receiver)), told(&expected));
     }
 }

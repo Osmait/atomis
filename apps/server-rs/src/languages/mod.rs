@@ -12,6 +12,7 @@ pub mod instrument_cache;
 pub mod instrument_worker;
 pub mod deps;
 pub mod doctor;
+pub mod fallback;
 pub mod go;
 pub mod markers;
 pub mod ndjson;

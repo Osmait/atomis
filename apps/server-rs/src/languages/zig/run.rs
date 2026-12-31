@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::languages::common::{compile_failure_reason, crash_location, editor_columns, instrument_files, truncate_chars, ColumnUnit, InstrumentConfig};
 use crate::languages::markers::MarkerParser;
+use crate::languages::fallback::{self, BuildFailed};
 use crate::languages::packs;
 use crate::languages::test_run::{self, TestRun};
 use crate::protocol::{
@@ -31,8 +32,6 @@ pub async fn run(
     cancel: CancellationToken,
     events: Events,
 ) -> RunnerOutcome {
-    let generated_path = session.root.join("generated").join("main.zig");
-    let generated_path_str = generated_path.to_string_lossy().to_string();
     let mut metrics = RunResult::default();
     let emit = |event: RunnerEvent| {
         let _ = events.send(event);
@@ -108,6 +107,59 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
+    let (executables, metrics) = match build_program(session, snapshot, settings, &test_catalog, &cancel, &events, metrics).await {
+        Ok(built) => built,
+        Err(outcome) => return outcome,
+    };
+
+    run_executable(
+        session,
+        settings,
+        executables,
+        probes,
+        file_ids,
+        &test_catalog,
+        cancel,
+        events,
+        &snapshot.files,
+        metrics,
+    )
+    .await
+}
+
+/// The program and its tests, or how the run ends without them.
+async fn build_program(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    test_catalog: &[TestCase],
+    cancel: &CancellationToken,
+    events: &Events,
+    metrics: RunResult,
+) -> Result<(Executables, RunResult), RunnerOutcome> {
+    fallback::build(session, snapshot, cancel, events, metrics, async |events, metrics| {
+        compile(session, snapshot, settings, test_catalog, cancel.clone(), events, metrics)
+            .await
+            // What the compiler wrote is in the events.
+            .map_err(|outcome| BuildFailed { outcome, errors: String::new() })
+    })
+    .await
+}
+
+/// Builds what is in `generated/`, and the tests when there are any.
+async fn compile(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    test_catalog: &[TestCase],
+    cancel: CancellationToken,
+    events: Events,
+    mut metrics: RunResult,
+) -> Result<(Executables, RunResult), RunnerOutcome> {
+    let generated_path_str = session.root.join("generated/main.zig").to_string_lossy().to_string();
+    let emit = |event: RunnerEvent| {
+        let _ = events.send(event);
+    };
     // The incremental compile server first, or the compiler alone, when the
     // session qualifies; `None` means "build the classic way", silently.
     let compile_started = std::time::Instant::now();
@@ -124,7 +176,7 @@ pub async fn run(
     };
     if cancel.is_cancelled() {
         metrics.compilation_ms = compile_started.elapsed().as_secs_f64() * 1000.0;
-        return cancelled_outcome(metrics, "superseded");
+        return Err(cancelled_outcome(metrics, "superseded"));
     }
     let (executable, test_executable) = match fast {
         Some(Ok(built)) => {
@@ -151,30 +203,17 @@ pub async fn run(
             metrics.timed_out = timed_out;
             metrics.exit_code = (!timed_out).then_some(1);
             metrics.reason = Some(if timed_out { "compilation timed out" } else { "compiler error" }.to_string());
-            return RunnerOutcome {
+            return Err(RunnerOutcome {
                 result: metrics,
                 terminal_state: TerminalState::CompileError,
-            };
+            });
         }
-        None => match classic_compile(session, settings, &snapshot.files, &test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
+        None => match classic_compile(session, settings, &snapshot.files, test_catalog, &cancel, &events, &generated_path_str, &mut metrics).await {
             Ok(executable) => (executable, session.root.join("zig-out/bin/atomis-tests")),
-            Err(outcome) => return outcome,
+            Err(outcome) => return Err(outcome),
         },
     };
-
-    run_executable(
-        session,
-        settings,
-        Executables { program: executable, tests: test_executable },
-        probes,
-        file_ids,
-        &test_catalog,
-        cancel,
-        events,
-        &snapshot.files,
-        metrics,
-    )
-    .await
+    Ok((Executables { program: executable, tests: test_executable }, metrics))
 }
 
 struct Executables {
@@ -752,5 +791,64 @@ test "h is quiet" {
         assert_eq!((state, value(&events, "got").as_deref()), (TerminalState::Succeeded, Some("7")));
         assert!(built());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use crate::languages::fallback::testing::{all, assert_ran_without_values, problems, told, Fixture};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    /// The call that Atomis put there is not good; the program is.
+    const SOURCE: &str = r#"const std = @import("std");
+pub fn main() void {
+    const price: i32 = 44;
+    std.debug.print("{d}\n", .{price});
+}
+"#;
+    const BROKEN: &str = r#"const std = @import("std");
+pub fn main() void {
+    const price: i32 = 44; @import("runzig_runtime.zig").gone("a", price);
+    std.debug.print("{d}\n", .{price});
+}
+"#;
+    /// And a mistake of the user, next to a call that is good.
+    const WRONG: &str = r#"const std = @import("std");
+pub fn main() void {
+    const price: i32 = nothing;
+    std.debug.print("{d}\n", .{price});
+}
+"#;
+    const WRONG_WITH_VALUES: &str = r#"const std = @import("std");
+pub fn main() void {
+    const price: i32 = nothing; @import("runzig_runtime.zig").probe("a", price, .{ .line = 3, .column = 11, .name = "price" });
+    std.debug.print("{d}\n", .{price});
+}
+"#;
+
+    #[tokio::test]
+    async fn a_program_that_only_builds_without_values_runs_without_them() {
+        if std::process::Command::new("zig").arg("version").output().is_err() {
+            return; // No Zig on this machine: nothing to build with.
+        }
+        let mut f = Fixture::new(Language::Zig, "main.zig", SOURCE, BROKEN).await;
+        let (events, receiver) = unbounded_channel();
+        let built = build_program(&f.session, &f.snapshot, &f.settings, &[], &f.cancel, &events, RunResult::default()).await;
+        let events = all(receiver);
+        assert!(built.is_ok(), "{events:?}");
+        assert_ran_without_values(&events);
+        assert_eq!(f.output(&built.unwrap_or_else(|_| panic!("built")).0.program), "44\n");
+
+        // An error of the user is told as if there was no second build.
+        f.write("main.zig", WRONG, WRONG_WITH_VALUES);
+        let (events, receiver) = unbounded_channel();
+        assert!(compile(&f.session, &f.snapshot, &f.settings, &[], f.cancel.clone(), events, RunResult::default()).await.is_err());
+        let expected = all(receiver);
+        assert!(problems(&expected).iter().any(|problem| problem.message.contains("nothing")), "{expected:?}");
+        let (events, receiver) = unbounded_channel();
+        assert!(build_program(&f.session, &f.snapshot, &f.settings, &[], &f.cancel, &events, RunResult::default()).await.is_err());
+        assert_eq!(told(&all(receiver)), told(&expected));
+        compile_server::forget(&f.session.id).await;
     }
 }

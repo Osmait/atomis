@@ -8,6 +8,7 @@ use regex::Regex;
 use tokio_util::sync::CancellationToken;
 
 use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
+use crate::languages::fallback::{self, BuildFailed};
 use crate::languages::packs;
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, ProjectFile, RunResult, RunState, Severity, Stream,
@@ -928,6 +929,125 @@ int main(int argc, char **argv) {{
     )
 }
 
+/// What of the runtime goes into a program.
+#[derive(Clone, Copy)]
+struct Runtime<'a> {
+    /// Its header, precompiled with the ones of the program.
+    header: Option<&'a std::path::Path>,
+    objects: &'a [String],
+}
+
+/// Builds what is in `generated/`.
+async fn compile(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    cancel: &CancellationToken,
+    (config, runtime): (&CFamilyConfig, Runtime<'_>),
+    events: Events,
+    mut metrics: RunResult,
+) -> Result<(std::path::PathBuf, RunResult), BuildFailed> {
+    let emit = |event: RunnerEvent| {
+        let _ = events.send(event);
+    };
+    let code_files: Vec<&ProjectFile> = snapshot
+        .files
+        .iter()
+        .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
+        .collect();
+    let executable = session
+        .root
+        .join("target")
+        .join(format!("{}-bin", lang_flag(config)));
+    let compile_with = |pch: Option<&std::path::Path>| {
+        let mut compile_args = vec![format!("-std={}", config.std), "-g".into(), "-O0".into()];
+        match pch {
+            Some(pch) => {
+                compile_args.push("-include-pch".into());
+                compile_args.push(pch.to_string_lossy().into_owned());
+            }
+            None => {
+                compile_args.push("-include".into());
+                compile_args.push(
+                    session
+                        .root
+                        .join("generated")
+                        .join(config.runtime_header)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        compile_args.extend(runtime.objects.iter().cloned());
+        for file in &code_files {
+            compile_args.push(
+                session
+                    .root
+                    .join("generated")
+                    .join(&file.path)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        compile_args.extend(linker_args().iter().map(|arg| arg.to_string()));
+        compile_args.push("-o".into());
+        compile_args.push(executable.to_string_lossy().into_owned());
+        compile_args.extend(runtime_libraries().iter().map(|arg| arg.to_string()));
+        let options = RunOptions {
+            cwd: session.root.clone(),
+            limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
+            cancel: cancel.clone(),
+            probe_fd: false,
+            env: Vec::new(),
+            sandbox: session.sandbox(settings),
+            callbacks: StreamCallbacks::default(),
+        };
+        async move { supervisor::run(config.compiler, &compile_args, options).await }
+    };
+    // The attempt before this one may have dropped it.
+    let header = runtime.header.filter(|header| header.exists());
+    let mut compile = compile_with(header).await;
+    // A system header updated under a persistent workspace (a libc or
+    // libstdc++ upgrade without a clang one) makes clang refuse the PCH;
+    // its stamp only knows the compiler. Drop it and compile with the
+    // header itself — the next run rebuilds it.
+    if let Some(stale) = header.filter(|_| compile.exit_code != Some(0) && pch_is_stale(&compile.stderr)) {
+        drop_header(&session.root, stale).await;
+        let retry = compile_with(None).await;
+        compile = supervisor::ProcessResult { duration_ms: compile.duration_ms + retry.duration_ms, ..retry };
+    }
+    metrics.compilation_ms += compile.duration_ms;
+    let failed = |outcome| BuildFailed { outcome, errors: compile.stderr.clone() };
+    if compile.cancelled || cancel.is_cancelled() {
+        return Err(failed(cancelled_outcome(metrics, "superseded")));
+    }
+    let mut compile_diagnostics = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
+    editor_columns(&mut compile_diagnostics.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
+    emit(RunnerEvent::Diagnostic {
+        owner: "compiler".to_string(),
+        diagnostics: compile_diagnostics.diagnostics.clone(),
+    });
+    if compile.exit_code != Some(0) || compile.limit.is_some() {
+        if compile_diagnostics.show_raw() {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: compile.stderr.clone(),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+        }
+        metrics.exit_code = compile.exit_code;
+        metrics.signal = compile.signal.clone();
+        metrics.timed_out = compile.timed_out;
+        metrics.reason = Some(compile_failure_reason(&compile));
+        return Err(failed(RunnerOutcome {
+            result: metrics,
+            terminal_state: TerminalState::CompileError,
+        }));
+    }
+    Ok((executable, metrics))
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -1004,15 +1124,6 @@ pub async fn run(
     }
 
     emit(RunnerEvent::State(RunState::Compiling));
-    let code_files: Vec<&ProjectFile> = snapshot
-        .files
-        .iter()
-        .filter(|f| config.is_code(&f.path) && !config.is_test(&f.path))
-        .collect();
-    let executable = session
-        .root
-        .join("target")
-        .join(format!("{lang_flag}-bin"));
     let (objects, objects_ms) = match objects {
         Ok(built) => built,
         Err(failed) if failed.cancelled || cancel.is_cancelled() => return cancelled_outcome(metrics, "superseded"),
@@ -1031,90 +1142,17 @@ pub async fn run(
             return RunnerOutcome { result: metrics, terminal_state: TerminalState::CompileError };
         }
     };
-    let compile_with = |pch: Option<&std::path::Path>| {
-        let mut compile_args = vec![format!("-std={}", config.std), "-g".into(), "-O0".into()];
-        match pch {
-            Some(pch) => {
-                compile_args.push("-include-pch".into());
-                compile_args.push(pch.to_string_lossy().into_owned());
-            }
-            None => {
-                compile_args.push("-include".into());
-                compile_args.push(
-                    session
-                        .root
-                        .join("generated")
-                        .join(config.runtime_header)
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-        }
-        compile_args.extend(objects.iter().cloned());
-        for file in &code_files {
-            compile_args.push(
-                session
-                    .root
-                    .join("generated")
-                    .join(&file.path)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-        compile_args.extend(linker_args().iter().map(|arg| arg.to_string()));
-        compile_args.push("-o".into());
-        compile_args.push(executable.to_string_lossy().into_owned());
-        compile_args.extend(runtime_libraries().iter().map(|arg| arg.to_string()));
-        let options = RunOptions {
-            cwd: session.root.clone(),
-            limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
-            cancel: cancel.clone(),
-            probe_fd: false,
-            env: Vec::new(),
-            sandbox: session.sandbox(settings),
-            callbacks: StreamCallbacks::default(),
-        };
-        async move { supervisor::run(config.compiler, &compile_args, options).await }
-    };
-    let mut compile = compile_with(headers.program.as_deref()).await;
-    // A system header updated under a persistent workspace (a libc or
-    // libstdc++ upgrade without a clang one) makes clang refuse the PCH;
-    // its stamp only knows the compiler. Drop it and compile with the
-    // header itself — the next run rebuilds it.
-    if let Some(stale) = headers.program.as_deref().filter(|_| compile.exit_code != Some(0) && pch_is_stale(&compile.stderr)) {
-        drop_header(&session.root, stale).await;
-        let retry = compile_with(None).await;
-        compile = supervisor::ProcessResult { duration_ms: compile.duration_ms + retry.duration_ms, ..retry };
-    }
     // Building the headers counts as compiling: it is time the person waits.
-    metrics.compilation_ms = compile.duration_ms + headers.duration_ms.max(objects_ms);
-    if compile.cancelled || cancel.is_cancelled() {
-        return cancelled_outcome(metrics, "superseded");
-    }
-    let mut compile_diagnostics = parse_clang_diagnostics(&compile.stderr, &session.root, &snapshot.files);
-    editor_columns(&mut compile_diagnostics.diagnostics, &session.root, &snapshot.files, ColumnUnit::Bytes, true);
-    emit(RunnerEvent::Diagnostic {
-        owner: "compiler".to_string(),
-        diagnostics: compile_diagnostics.diagnostics.clone(),
-    });
-    if compile.exit_code != Some(0) || compile.limit.is_some() {
-        if compile_diagnostics.show_raw() {
-            emit(RunnerEvent::Output {
-                stream: Stream::Stderr,
-                chunk: compile.stderr.clone(),
-                category: OutputCategory::Error,
-                source_location: None,
-            });
-        }
-        metrics.exit_code = compile.exit_code;
-        metrics.signal = compile.signal.clone();
-        metrics.timed_out = compile.timed_out;
-        metrics.reason = Some(compile_failure_reason(&compile));
-        return RunnerOutcome {
-            result: metrics,
-            terminal_state: TerminalState::CompileError,
-        };
-    }
+    metrics.compilation_ms = headers.duration_ms.max(objects_ms);
+    let runtime = Runtime { header: headers.program.as_deref(), objects: &objects };
+    let built = fallback::build(session, snapshot, &cancel, &events, metrics, |events, metrics| {
+        compile(session, snapshot, settings, &cancel, (&config, runtime), events, metrics)
+    })
+    .await;
+    let (executable, mut metrics) = match built {
+        Ok(built) => built,
+        Err(outcome) => return outcome,
+    };
 
     emit(RunnerEvent::State(RunState::Running));
     let execution = execute_program(
@@ -2218,6 +2256,39 @@ mod session_tests {
 
     /// The types of the library are known, in every file; and what a run
     /// makes of the headers serves the next ones.
+    /// A name of the runtime that the program may not say, so what Atomis
+    /// puts into it does not compile.
+    #[tokio::test]
+    async fn a_program_that_only_builds_without_values_runs_without_them() {
+        use crate::languages::fallback::{testing::assert_ran_without_values, NOTICE};
+        for (config, name) in [(C_CONFIG, "main.c"), (CPP_CONFIG, "main.cpp")] {
+            let w = Workspace::new(config).await;
+            let good = "#include <stdio.h>\n#pragma GCC poison __atomis_probe\nint main(void) {\n\tint price = 44;\n\tprintf(\"%d\\n\", price);\n\treturn 0;\n}\n";
+            let ran = w.run(&[(name, good)]).await;
+            ran.assert_state(TerminalState::Succeeded);
+            assert_eq!(ran.output(), format!("{NOTICE}44\n"));
+            let running = ran.events.iter().position(|event| matches!(event, RunnerEvent::State(crate::protocol::RunState::Running)));
+            assert_ran_without_values(&ran.events[..running.expect("it runs")]);
+            assert!(w.session.probes.lock().await.is_empty());
+
+            // An error of the user, with and without it.
+            let wrong = good.replace("44", "nothing");
+            let told = |ran: &Ran| {
+                ran.assert_state(TerminalState::CompileError);
+                let diagnostics: Vec<_> = ran.events.iter().filter_map(|event| match event {
+                    RunnerEvent::Diagnostic { diagnostics, .. } => Some(diagnostics.iter()),
+                    _ => None,
+                }).collect();
+                diagnostics.into_iter().flatten().map(|d| (d.line, d.column, d.message.clone())).collect::<Vec<_>>()
+            };
+            let ran = w.run(&[(name, &wrong.replace("#pragma GCC poison __atomis_probe", ""))]).await;
+            assert_eq!(told(&ran), [(4, 14, "use of undeclared identifier 'nothing'".to_string())]);
+            assert!(!ran.output().contains(NOTICE));
+            let ran = w.run(&[(name, &wrong)]).await;
+            assert!(told(&ran).contains(&(4, 14, "use of undeclared identifier 'nothing'".to_string())));
+        }
+    }
+
     /// 13,300 short lines were too many: the marks of Atomis counted.
     #[tokio::test]
     async fn a_program_may_write_twenty_thousand_lines() {
