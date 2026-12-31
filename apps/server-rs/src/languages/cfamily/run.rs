@@ -656,8 +656,11 @@ fn tests_not_built(mut diagnostics: Vec<AppDiagnostic>, stderr: &str, catalog: &
     RunnerEvent::Diagnostic { owner: "compiler".to_string(), diagnostics }
 }
 
-/// Generates the test main translation unit (byte parity with
-/// buildCFamilyTestMain in CFamilyDiscovery.ts).
+/// Generates the test main translation unit. It runs the tests in order,
+/// from the one its argument names: see [`run_tests`].
+///
+/// It calls nothing that a program is likely to have a function of its own
+/// for (`write`, `strlen`): the linker would give it the program's.
 pub fn build_test_main(tests: &[TestCase], config: &CFamilyConfig) -> String {
     let declarations: String = tests
         .iter()
@@ -676,9 +679,11 @@ pub fn build_test_main(tests: &[TestCase], config: &CFamilyConfig) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        r#"#define _POSIX_C_SOURCE 200809L
+        r#"#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dlfcn.h>
 #include <stdio.h>
-#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -693,8 +698,11 @@ static struct __atomis_test __atomis_tests[] = {{
 {entries}
 }};
 
-static void __atomis_write(const char *record) {{
-	ssize_t written = write(3, record, strlen(record));
+typedef ssize_t (*__atomis_writer)(int, const void *, size_t);
+
+static void __atomis_write(const char *record, int length) {{
+	__atomis_writer writer = (__atomis_writer)dlsym(RTLD_NEXT, "write");
+	ssize_t written = (writer ? writer : write)(3, record, (size_t)length);
 	(void)written;
 }}
 
@@ -704,28 +712,23 @@ static long long __atomis_now(void) {{
 	return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }}
 
-int main(void) {{
+int main(int argc, char **argv) {{
 	char record[512];
 	int total = (int)(sizeof __atomis_tests / sizeof __atomis_tests[0]);
-	int passed = 0;
-	for (int index = 0; index < total; index++) {{
-		snprintf(record, sizeof record,
+	int first = 0;
+	for (const char *digit = argc > 1 ? argv[1] : ""; *digit != '\0'; digit++)
+		first = first * 10 + (*digit - '0');
+	for (int index = first; index < total; index++) {{
+		__atomis_write(record, snprintf(record, sizeof record,
 			"{{\"protocolVersion\":1,\"kind\":\"test_start\",\"index\":%d,\"name\":\"%.300s\"}}\n",
-			index, __atomis_tests[index].name);
-		__atomis_write(record);
+			index, __atomis_tests[index].name));
 		long long started = __atomis_now();
 		__atomis_tests[index].fn();
 		long long elapsed = __atomis_now() - started;
-		snprintf(record, sizeof record,
+		__atomis_write(record, snprintf(record, sizeof record,
 			"{{\"protocolVersion\":1,\"kind\":\"test_result\",\"index\":%d,\"status\":\"passed\",\"durationNs\":%lld,\"name\":\"%.300s\"}}\n",
-			index, elapsed, __atomis_tests[index].name);
-		__atomis_write(record);
-		passed++;
+			index, elapsed, __atomis_tests[index].name));
 	}}
-	snprintf(record, sizeof record,
-		"{{\"protocolVersion\":1,\"kind\":\"test_summary\",\"passed\":%d,\"failed\":0,\"skipped\":0,\"leaked\":0}}\n",
-		passed);
-	__atomis_write(record);
 	return 0;
 }}
 "#
@@ -1065,7 +1068,7 @@ async fn run_tests(
     link_args.extend(linker_args().iter().map(|arg| arg.to_string()));
     link_args.push("-o".into());
     link_args.push(test_executable.to_string_lossy().into_owned());
-    link_args.push("-lm".into());
+    link_args.extend(runtime_libraries().iter().map(|arg| arg.to_string()));
     let link = supervisor::run(
         config.compiler,
         &link_args,
@@ -1099,148 +1102,186 @@ async fn run_tests(
         return;
     }
 
-    struct TestState {
-        started: std::collections::HashMap<u32, String>,
-        counts: (u32, u32, u32),
-        stderr_buffer: String,
-        reported: std::collections::HashSet<String>,
-        summary: Option<(u32, u32, u32)>,
-    }
-    let state = Arc::new(StdMutex::new(TestState {
-        started: std::collections::HashMap::new(),
-        counts: (0, 0, 0),
-        stderr_buffer: String::new(),
-        reported: std::collections::HashSet::new(),
-        summary: None,
-    }));
-    let reader_state = Arc::clone(&state);
-    let reader_events = events.clone();
-    let catalog_owned = catalog.to_vec();
-    let mut reader = TestReader::new(Box::new(move |event| {
-        let mut state = reader_state.lock().expect("cfamily test state");
-        match event {
-            RawTestEvent::TestStart { index, name } => {
-                state.started.insert(index, name);
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestResult {
-                index,
-                name,
-                status,
-                duration_ns,
-                ..
-            } => {
-                state.started.remove(&index);
-                let status = match status {
-                    RawTestStatus::Passed => TestStatus::Passed,
-                    RawTestStatus::Skipped => TestStatus::Skipped,
-                    _ => TestStatus::Failed,
-                };
-                match status {
-                    TestStatus::Passed => state.counts.0 += 1,
-                    TestStatus::Failed => state.counts.1 += 1,
-                    _ => state.counts.2 += 1,
-                }
-                let matched = catalog_owned.iter().find(|c| c.name == name);
-                if let Some(matched) = matched {
-                    state.reported.insert(matched.test_id.clone());
-                }
-                let _ = reader_events.send(RunnerEvent::TestResult {
-                    test_id: matched.map(|m| m.test_id.clone()),
-                    name: matched.map(|m| m.name.clone()).unwrap_or(name),
-                    status,
-                    duration_ms: duration_ns / 1_000_000.0,
-                    message: None,
-                });
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestSummary {
-                passed,
-                failed,
-                skipped,
-                ..
-            } => {
-                state.summary = Some((passed, failed, skipped));
-            }
-        }
-    }));
+    run_test_binary(session, settings, catalog, cancel, events, &test_executable).await;
+}
 
-    let stderr_state = Arc::clone(&state);
-    let execution = {
-        let reader_ref = &mut reader;
-        supervisor::run(
-            &test_executable.to_string_lossy(),
-            &[],
-            RunOptions {
-                cwd: session.root.join("src"),
-                limits: ProcessLimits::for_test_runner(settings.timeout_ms),
-                cancel: cancel.clone(),
-                probe_fd: true,
-                env: Vec::new(),
-                sandbox: session.program_sandbox(settings),
-                callbacks: StreamCallbacks {
-                    stdout: None,
-                    stderr: Some(Box::new(move |chunk: &str| {
-                        stderr_state
-                            .lock()
-                            .expect("cfamily stderr")
-                            .stderr_buffer
-                            .push_str(chunk);
-                    })),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
-                    probe_capped: None,
-                    quiet: None,
+/// How a process ended, for a test that ended with it.
+fn ending(execution: &supervisor::ProcessResult) -> String {
+    match (&execution.signal, execution.exit_code) {
+        (Some(signal), _) => format!("with {signal}"),
+        (None, Some(code)) => format!("with code {code}"),
+        (None, None) => "early".to_string(),
+    }
+}
+
+/// Runs the tests of `catalog`, which are the ones of the binary in the
+/// same order.
+///
+/// They share a process, as they always did. One that takes it down (a
+/// failed assert, a bad pointer, an `exit`) is a failed test, and another
+/// process goes on with the one after it. All of them share one time.
+async fn run_test_binary(
+    session: &Session,
+    settings: &SessionSettings,
+    catalog: &[TestCase],
+    cancel: &CancellationToken,
+    events: &Events,
+    test_executable: &std::path::Path,
+) {
+    #[derive(Default)]
+    struct TestState {
+        running: Option<usize>,
+        passed: u32,
+        failed: u32,
+        /// What the running test wrote to stderr.
+        stderr: String,
+        reported: std::collections::HashSet<String>,
+    }
+    let state = Arc::new(StdMutex::new(TestState::default()));
+    let timeout_ms = ProcessLimits::for_test_runner(settings.timeout_ms).timeout_ms;
+    let mut duration_ms = 0.0;
+    let mut first = 0;
+    loop {
+        let reader_state = Arc::clone(&state);
+        let mut reader = TestReader::new(Box::new(move |event| {
+            let mut state = reader_state.lock().expect("cfamily test state");
+            match event {
+                RawTestEvent::TestStart { index, .. } => {
+                    state.running = Some(index as usize);
+                    state.stderr.clear();
+                }
+                RawTestEvent::TestResult { index, status, duration_ns, .. } => {
+                    state.running = None;
+                    state.stderr.clear();
+                    let Some(test) = catalog.get(index as usize) else { return };
+                    // A child that the test forked and that came back out of
+                    // it runs the rest too: each test has one result.
+                    if !state.reported.insert(test.test_id.clone()) {
+                        return;
+                    }
+                    let passed = matches!(status, RawTestStatus::Passed);
+                    if passed {
+                        state.passed += 1;
+                    } else {
+                        state.failed += 1;
+                    }
+                    let _ = events.send(RunnerEvent::TestResult {
+                        test_id: Some(test.test_id.clone()),
+                        name: test.name.clone(),
+                        status: if passed { TestStatus::Passed } else { TestStatus::Failed },
+                        duration_ms: duration_ns / 1_000_000.0,
+                        message: None,
+                    });
+                }
+                RawTestEvent::TestSummary { .. } => {}
+            }
+        }));
+        let stderr_state = Arc::clone(&state);
+        let execution = {
+            let mut limits = ProcessLimits::for_test_runner(settings.timeout_ms);
+            limits.timeout_ms = timeout_ms.saturating_sub(duration_ms as u64).max(1);
+            let reader = &mut reader;
+            supervisor::run(
+                &test_executable.to_string_lossy(),
+                &[first.to_string()],
+                RunOptions {
+                    cwd: session.root.join("src"),
+                    limits,
+                    cancel: cancel.clone(),
+                    probe_fd: true,
+                    env: Vec::new(),
+                    sandbox: session.program_sandbox(settings),
+                    callbacks: StreamCallbacks {
+                        stdout: None,
+                        stderr: Some(Box::new(move |chunk: &str| {
+                            stderr_state.lock().expect("cfamily stderr").stderr.push_str(chunk);
+                        })),
+                        probe: Some(Box::new(move |chunk: &[u8]| reader.push(chunk))),
+                        probe_capped: None,
+                        quiet: None,
+                    },
                 },
-            },
-        )
-        .await
-    };
-    reader.end();
-    let read_error = reader.error.clone();
-    if execution.cancelled || cancel.is_cancelled() {
+            )
+            .await
+        };
+        reader.end();
+        let read_error = reader.error.take();
+        drop(reader);
+        duration_ms += execution.duration_ms;
+        if execution.cancelled || cancel.is_cancelled() {
+            return;
+        }
+        let state = &mut *state.lock().expect("cfamily test state");
+        let stopped = state.running.take().and_then(|index| Some((index, catalog.get(index)?)));
+        if let Some((_, test)) = stopped {
+            let mut said = std::mem::take(&mut state.stderr);
+            let how = format!("The test ended the program {}", ending(&execution));
+            let whole = if execution.timed_out {
+                execution.stderr.clone()
+            } else {
+                // Under what it wrote: a bad pointer says nothing of its own.
+                if !said.trim().is_empty() {
+                    said = format!("{}\n{how}", said.trim_end());
+                }
+                format!("{}\n{how}", execution.stderr.trim_end())
+            };
+            state.failed += report_aborted_tests(
+                vec![test.name.clone()],
+                &mut said,
+                &whole,
+                execution.timed_out,
+                events,
+                &|_| Some((test.test_id.clone(), test.name.clone())),
+                &mut state.reported,
+            );
+        }
+        if execution.timed_out {
+            state.failed +=
+                crate::languages::common::report_timed_out_remainder(catalog, &mut state.reported, events);
+        }
+        if let Some(limit) = execution.limit {
+            state.failed +=
+                crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
+        }
+        if let Some(message) = &read_error {
+            let _ = events.send(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: format!("test channel error: {message}\n"),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+        }
+        let complete = !execution.timed_out && execution.limit.is_none() && read_error.is_none();
+        // Always further on, whatever the program wrote on that channel.
+        if let Some((index, _)) = stopped.filter(|(index, _)| complete && *index >= first && index + 1 < catalog.len()) {
+            first = index + 1;
+            continue;
+        }
+        // The process ended with no test running: before the first one (a
+        // constructor), or between two.
+        for test in catalog {
+            if !state.reported.insert(test.test_id.clone()) {
+                continue;
+            }
+            state.failed += 1;
+            let why = format!("not run: the tests ended {}\n{}", ending(&execution), execution.stderr.trim());
+            let _ = events.send(RunnerEvent::TestResult {
+                test_id: Some(test.test_id.clone()),
+                name: test.name.clone(),
+                status: TestStatus::Failed,
+                duration_ms: 0.0,
+                message: crate::languages::common::aborted_message(&why, ""),
+            });
+        }
+        let _ = events.send(RunnerEvent::TestSummary {
+            passed: state.passed,
+            failed: state.failed,
+            skipped: 0,
+            leaked: 0,
+            duration_ms,
+        });
         return;
     }
-    let mut state = state.lock().expect("cfamily test state");
-    let started: Vec<String> = state.started.values().cloned().collect();
-    let state = &mut *state;
-    state.counts.1 += report_aborted_tests(
-        started,
-        &mut state.stderr_buffer,
-        &execution.stderr,
-        execution.timed_out,
-        events,
-        &|name| catalog.iter().find(|c| c.name == name).map(|c| (c.test_id.clone(), c.name.clone())),
-        &mut state.reported,
-    );
-    if execution.timed_out {
-        state.counts.1 += crate::languages::common::report_timed_out_remainder(
-            catalog,
-            &mut state.reported,
-            events,
-        );
-    }
-    if let Some(limit) = execution.limit {
-        // Stopped at a limit: what the runner summed up so far is not the
-        // run's result.
-        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
-        state.summary = None;
-    }
-    if let Some(message) = read_error {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: format!("test channel error: {message}\n"),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    let (passed, failed, skipped) = state.summary.unwrap_or(state.counts);
-    let _ = events.send(RunnerEvent::TestSummary {
-        passed,
-        failed,
-        skipped,
-        leaked: 0,
-        duration_ms: execution.duration_ms,
-    });
 }
 
 #[cfg(test)]
@@ -1806,6 +1847,30 @@ mod session_tests {
             })
         }
 
+        /// Each test with how it ended and what it says, in order; and the
+        /// summary's passed and failed.
+        fn tests(&self) -> (Vec<(String, &'static str, String)>, (u32, u32)) {
+            let mut results = Vec::new();
+            let mut summary = (0, 0);
+            for event in &self.events {
+                match event {
+                    RunnerEvent::TestResult { test_id, name, status, message, .. } => {
+                        assert!(test_id.is_some(), "{name} is not in the catalog");
+                        let status = match status {
+                            crate::protocol::TestStatus::Passed => "passed",
+                            crate::protocol::TestStatus::Failed => "failed",
+                            crate::protocol::TestStatus::TimedOut => "timed out",
+                            _ => "skipped",
+                        };
+                        results.push((name.clone(), status, message.clone().unwrap_or_default()));
+                    }
+                    RunnerEvent::TestSummary { passed, failed, .. } => summary = (*passed, *failed),
+                    _ => {}
+                }
+            }
+            (results, summary)
+        }
+
         #[track_caller]
         fn assert_state(&self, state: TerminalState) {
             let problems: Vec<_> = self
@@ -1852,5 +1917,54 @@ mod session_tests {
                 first.outcome.result.compilation_ms, second.outcome.result.compilation_ms, second.outcome.result.instrumentation_ms,
             );
         }
+    }
+
+    /// A test that takes its process down is one failed test, with its
+    /// reason, and the ones after it still run.
+    #[tokio::test]
+    async fn a_test_that_crashes_does_not_take_the_others_with_it() {
+        let main = "int main(void) { return 0; }\nvoid write(int number) { (void)number; }\n";
+        let test = "#include <assert.h>\n#include <stdio.h>\n#include <stdlib.h>\nvoid test_a(void) {}\nvoid test_b(void) { assert(1 == 2); }\nvoid test_c(void) { fprintf(stderr, \"only talk\\n\"); }\nvoid test_d(void) { int *volatile nowhere = 0; *nowhere = 1; }\nvoid test_e(void) { exit(3); }\nvoid test_f(void) {}\nvoid test_g(void) { abort(); }\n";
+        for (config, name, test_name) in [(C_CONFIG, "main.c", "a_test.c"), (CPP_CONFIG, "main.cpp", "a_test.cpp")] {
+            let workspace = Workspace::new(config).await;
+            let ran = workspace.run(&[(name, main), (test_name, test)]).await;
+            ran.assert_state(TerminalState::Succeeded);
+            let (results, summary) = ran.tests();
+            let states: Vec<_> = results.iter().map(|(name, status, _)| (name.as_str(), *status)).collect();
+            assert_eq!(
+                states,
+                [
+                    ("test_a", "passed"), ("test_b", "failed"), ("test_c", "passed"), ("test_d", "failed"),
+                    ("test_e", "failed"), ("test_f", "passed"), ("test_g", "failed"),
+                ],
+            );
+            assert_eq!(summary, (3, 4));
+            assert!(results[1].2.contains("1 == 2"), "{:?}", results[1]);
+            assert!(results[3].2.contains("SIG"), "{:?}", results[3]);
+            assert!(results[4].2.contains("code 3"), "{:?}", results[4]);
+            assert!(results[6].2.contains("SIGABRT"), "{:?}", results[6]);
+        }
+    }
+
+    /// What never started says so, and one time covers all the processes.
+    #[tokio::test]
+    async fn tests_that_did_not_run_say_so() {
+        let mut workspace = Workspace::new(C_CONFIG).await;
+        let main = "int main(void) { return 0; }\n";
+        let early = "#include <stdlib.h>\n__attribute__((constructor)) static void early(void) { abort(); }\nvoid test_a(void) {}\nvoid test_b(void) {}\n";
+        let ran = workspace.run(&[("main.c", main), ("a_test.c", early)]).await;
+        let (results, summary) = ran.tests();
+        assert_eq!((results.len(), summary), (2, (0, 2)), "{results:?}");
+        assert!(results.iter().all(|one| one.1 == "failed" && one.2.contains("not run") && one.2.contains("SIGABRT")), "{results:?}");
+
+        workspace.settings.timeout_ms = 3000;
+        let slow = "#include <stdlib.h>\n#include <unistd.h>\nvoid test_a(void) { sleep(2); abort(); }\nvoid test_b(void) { sleep(2); }\nvoid test_c(void) {}\n";
+        let started = std::time::Instant::now();
+        let ran = workspace.run(&[("main.c", main), ("a_test.c", slow)]).await;
+        let (results, summary) = ran.tests();
+        let states: Vec<_> = results.iter().map(|(name, status, _)| (name.as_str(), *status)).collect();
+        assert_eq!(states, [("test_a", "failed"), ("test_b", "timed out"), ("test_c", "timed out")]);
+        assert_eq!(summary, (0, 3));
+        assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
     }
 }

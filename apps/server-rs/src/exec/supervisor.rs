@@ -144,12 +144,15 @@ fn signal_name(code: i32) -> String {
         2 => "SIGINT",
         3 => "SIGQUIT",
         4 => "SIGILL",
+        5 => "SIGTRAP",
         6 => "SIGABRT",
         8 => "SIGFPE",
         9 => "SIGKILL",
         11 => "SIGSEGV",
         13 => "SIGPIPE",
         15 => "SIGTERM",
+        // Not the same number everywhere: 7 on Linux, 10 on a Mac.
+        libc::SIGBUS => "SIGBUS",
         _ => return format!("SIG{code}"),
     }
     .to_string()
