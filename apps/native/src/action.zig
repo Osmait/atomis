@@ -114,23 +114,23 @@ pub const Order = enum {
 };
 
 const of_text = gpuzi.shortcuts(Action, .{
-    .{ "left", .left },                       .{ "right", .right },              .{ "up", .up },                        .{ "down", .down },
-    .{ "home", .home },                       .{ "end", .end },                  .{ "ctrl+home", .top },                .{ "ctrl+end", .bottom },
-    .{ "page_up", .page_up },                 .{ "page_down", .page_down },      .{ "ctrl+left", .word_left },          .{ "ctrl+right", .word_right },
-    .{ "shift+left", .left },                 .{ "shift+right", .right },        .{ "shift+up", .up },                  .{ "shift+down", .down },
-    .{ "shift+home", .home },                 .{ "shift+end", .end },            .{ "ctrl+shift+left", .word_left },    .{ "ctrl+shift+right", .word_right },
-    .{ "ctrl+a", .select_all },               .{ "backspace", .delete_left },    .{ "delete", .delete_right },          .{ "ctrl+backspace", .delete_word_left },
-    .{ "enter", .enter },                     .{ "tab", .tab },                  .{ "shift+tab", .outdent },            .{ "ctrl+z", .undo },
-    .{ "ctrl+y", .redo },                     .{ "ctrl+c", .copy },              .{ "ctrl+x", .cut },                   .{ "ctrl+v", .paste },
-    .{ "ctrl+d", .next_match },               .{ "ctrl+alt+up", .add_up },       .{ "ctrl+alt+down", .add_down },       .{ "ctrl+/", .comment },
-    .{ "escape", .escape },                   .{ "alt+up", .line_up },           .{ "alt+down", .line_down },           .{ "alt+shift+up", .copy_line_up },
-    .{ "alt+shift+down", .copy_line_down },   .{ "ctrl+shift+k", .delete_line }, .{ "ctrl+shift+enter", .line_before }, .{ "ctrl+shift+l", .select_matches },
-    .{ "ctrl+u", .cursor_undo },              .{ "ctrl+shift+z", .redo },        .{ "ctrl+shift+[", .fold },            .{ "ctrl+shift+]", .unfold },
-    .{ "ctrl+space", .propose },              .{ "f12", .definition },           .{ "f8", .problem_next },              .{ "shift+f8", .problem_previous },
-    .{ "ctrl+shift+space", .show_signature }, .{ "alt+shift+right", .grow },     .{ "alt+shift+left", .shrink },        .{ "ctrl+e", .vim_e },
-    .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                 .{ "ctrl+r", .vim_r },
-    .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },      .{ "shift+page_up", .page_up },
-    .{ "shift+page_down", .page_down },       .{ "ctrl+shift+home", .top },      .{ "ctrl+shift+end", .bottom },       .{ "shift+backspace", .delete_left },
+    .{ "left", .left },                       .{ "right", .right },              .{ "up", .up },                         .{ "down", .down },
+    .{ "home", .home },                       .{ "end", .end },                  .{ "ctrl+home", .top },                 .{ "ctrl+end", .bottom },
+    .{ "page_up", .page_up },                 .{ "page_down", .page_down },      .{ "ctrl+left", .word_left },           .{ "ctrl+right", .word_right },
+    .{ "shift+left", .left },                 .{ "shift+right", .right },        .{ "shift+up", .up },                   .{ "shift+down", .down },
+    .{ "shift+home", .home },                 .{ "shift+end", .end },            .{ "ctrl+shift+left", .word_left },     .{ "ctrl+shift+right", .word_right },
+    .{ "ctrl+a", .select_all },               .{ "backspace", .delete_left },    .{ "delete", .delete_right },           .{ "ctrl+backspace", .delete_word_left },
+    .{ "enter", .enter },                     .{ "tab", .tab },                  .{ "shift+tab", .outdent },             .{ "ctrl+z", .undo },
+    .{ "ctrl+y", .redo },                     .{ "ctrl+c", .copy },              .{ "ctrl+x", .cut },                    .{ "ctrl+v", .paste },
+    .{ "ctrl+d", .next_match },               .{ "ctrl+alt+up", .add_up },       .{ "ctrl+alt+down", .add_down },        .{ "ctrl+/", .comment },
+    .{ "escape", .escape },                   .{ "alt+up", .line_up },           .{ "alt+down", .line_down },            .{ "alt+shift+up", .copy_line_up },
+    .{ "alt+shift+down", .copy_line_down },   .{ "ctrl+shift+k", .delete_line }, .{ "ctrl+shift+enter", .line_before },  .{ "ctrl+shift+l", .select_matches },
+    .{ "ctrl+u", .cursor_undo },              .{ "ctrl+shift+z", .redo },        .{ "ctrl+shift+[", .fold },             .{ "ctrl+shift+]", .unfold },
+    .{ "ctrl+space", .propose },              .{ "f12", .definition },           .{ "f8", .problem_next },               .{ "shift+f8", .problem_previous },
+    .{ "ctrl+shift+space", .show_signature }, .{ "alt+shift+right", .grow },     .{ "alt+shift+left", .shrink },         .{ "ctrl+e", .vim_e },
+    .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                  .{ "ctrl+r", .vim_r },
+    .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },        .{ "shift+page_up", .page_up },
+    .{ "shift+page_down", .page_down },       .{ "ctrl+shift+home", .top },      .{ "ctrl+shift+end", .bottom },         .{ "shift+backspace", .delete_left },
     .{ "shift+escape", .escape },             .{ "shift+enter", .enter },        .{ "ctrl+delete", .delete_word_right },
 });
 
@@ -150,15 +150,15 @@ const of_window = gpuzi.shortcuts(Order, .{
 /// On a Mac the usual key is command, and control is of Vim and of a few keys that are the same
 /// everywhere. These are the ones that a Mac writes in another way.
 const of_mac_text = gpuzi.shortcuts(Action, .{
-    .{ "super+left", .home },             .{ "super+right", .end },             .{ "super+up", .top },                 .{ "super+down", .bottom },
-    .{ "super+shift+left", .home },       .{ "super+shift+right", .end },       .{ "super+shift+up", .top },           .{ "super+shift+down", .bottom },
-    .{ "alt+left", .word_left },          .{ "alt+right", .word_right },        .{ "ctrl+shift+super+left", .shrink }, .{ "ctrl+shift+super+right", .grow },
-    .{ "alt+shift+left", .word_left },    .{ "alt+shift+right", .word_right },  .{ "alt+backspace", .delete_word_left }, .{ "super+alt+[", .fold },
-    .{ "super+alt+]", .unfold },          .{ "alt+delete", .delete_word_right }, .{ "super+backspace", .delete_line_left },
+    .{ "super+left", .home },          .{ "super+right", .end },              .{ "super+up", .top },                     .{ "super+down", .bottom },
+    .{ "super+shift+left", .home },    .{ "super+shift+right", .end },        .{ "super+shift+up", .top },               .{ "super+shift+down", .bottom },
+    .{ "alt+left", .word_left },       .{ "alt+right", .word_right },         .{ "ctrl+shift+super+left", .shrink },     .{ "ctrl+shift+super+right", .grow },
+    .{ "alt+shift+left", .word_left }, .{ "alt+shift+right", .word_right },   .{ "alt+backspace", .delete_word_left },   .{ "super+alt+[", .fold },
+    .{ "super+alt+]", .unfold },       .{ "alt+delete", .delete_word_right }, .{ "super+backspace", .delete_line_left },
 });
 const of_mac_window = gpuzi.shortcuts(Order, .{
-    .{ "super+alt+f", .replace }, .{ "super+alt+c", .find_case },    .{ "super+alt+w", .find_word },     .{ "super+alt+r", .find_regex },
-    .{ "super+alt+l", .find_scope }, .{ "ctrl+-", .go_back },         .{ "super+shift+[", .previous_file }, .{ "super+shift+]", .next_file },
+    .{ "super+alt+f", .replace },    .{ "super+alt+c", .find_case }, .{ "super+alt+w", .find_word },       .{ "super+alt+r", .find_regex },
+    .{ "super+alt+l", .find_scope }, .{ "ctrl+-", .go_back },        .{ "super+shift+[", .previous_file }, .{ "super+shift+]", .next_file },
 });
 
 pub const is_mac = @import("builtin").os.tag.isDarwin();

@@ -130,6 +130,16 @@ pub const Result = struct {
         return result.exitCode == 0 and !result.timedOut;
     }
 
+    /// What to say when Atomis ended the program by a limit that the state does not name, as it does
+    /// with a timeout.
+    pub fn stopped_because(result: *const Result) ?[]const u8 {
+        const reason = result.reason orelse return null;
+        if (result.cancelled) return null;
+        if (!std.mem.endsWith(u8, reason, " limit exceeded")) return null;
+        if (std.mem.startsWith(u8, reason, "probes")) return "Atomis stopped the program: it had too many values to show.\n";
+        return "Atomis stopped the program: it wrote more than a run may write.\n";
+    }
+
     /// Whether there was a program: the compiler did not refuse it.
     pub fn did_run(result: *const Result) bool {
         return result.executionMs > 0;

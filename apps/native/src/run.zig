@@ -237,6 +237,8 @@ pub const Run = struct {
                 if (run.finished) |old| old.deinit();
                 run.finished = event;
                 run.finish(&event.value.result);
+                // A good program would only look wrong, as its last lines are not there either.
+                if (event.value.result.stopped_because()) |why| try run.output.add(.wrong, why, now_ms -| run.start_ms, null);
             },
             .@"deps.catalog" => {
                 const event = try wire.parse(wire.Dependencies, gpa, bytes);
@@ -504,6 +506,33 @@ test "a run from its start to its end" {
         \\{"type":"probe.catalog","documentVersion":2,"probes":[{"probeId":"q"}]}
     );
     try testing.expectEqual(0, run.values.items.len);
+}
+
+test "a run that Atomis stopped says why" {
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "stdout limit exceeded", "wrote more" },
+        .{ "stderr limit exceeded", "wrote more" },
+        .{ "probes limit exceeded", "too many values" },
+        .{ "execution timeout", null },
+        .{ "abnormal exit", null },
+    }) |case| {
+        var run: Run = .init(testing.allocator);
+        defer run.deinit();
+        try say(&run, 1,
+            \\{"type":"run.state","documentVersion":1,"runId":"a","state":"instrumenting"}
+        );
+        const said = try std.fmt.allocPrint(testing.allocator,
+            \\{{"type":"run.finished","documentVersion":1,"runId":"a","result":{{"executionMs":5,"exitCode":null,"signal":"SIGTERM","reason":"{s}"}}}}
+        , .{case[0]});
+        defer testing.allocator.free(said);
+        try say(&run, 1, said);
+        const entries = run.output.entries.items;
+        if (case[1]) |why| {
+            try testing.expectEqual(1, entries.len);
+            try testing.expectEqual(.wrong, entries[0].kind);
+            try testing.expect(std.mem.indexOf(u8, entries[0].text, why) != null);
+        } else try testing.expectEqual(0, entries.len);
+    }
 }
 
 test "a value of the run before is old, and goes away when the program ends" {
