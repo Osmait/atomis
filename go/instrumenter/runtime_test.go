@@ -357,6 +357,65 @@ func main() {
 	}
 }
 
+// The runtime is a file of the program's own package, so whatever the
+// program declares at the top is also what the runtime sees.
+func TestRuntimeBuildsBesideAnyNameOfTheProgram(t *testing.T) {
+	stdout, records := runWithRuntime(t, `package main
+
+import f "fmt"
+
+type (
+	atomic  struct{}
+	reflect int
+	any     interface{}
+	error   int
+)
+
+var strings = []string{"a", "b"}
+
+const os = "mac"
+
+func fmt() int            { return 1 }
+func sync() int           { return 2 }
+func log() int            { return 3 }
+func max(a, b int) int    { return a }
+func min(a, b int) int    { return b }
+func new() atomic         { return atomic{} }
+func delete(s string) int { return len(s) }
+func copy(r reflect) any  { return r }
+func append(x int) int    { return x }
+func close() error        { return 4 }
+func make(x int) int      { return x }
+func panic(x int) int     { return x }
+func print(x int) int     { return x }
+
+func main() {
+	sum := fmt() + sync() + log() + max(1, 2) + min(1, 2) + delete(os) + int(close())
+	boxed := copy(7)
+	table := map[string][]int{"x": {append(1), make(2)}}
+	for i := 0; i < 150; i++ {
+		late := table
+		_ = late
+	}
+	for word := range table {
+		f.Println(word, strings, new(), sum+panic(0)+print(0))
+	}
+	_ = boxed
+}
+`)
+	if !strings.HasPrefix(stdout, "x [a b] {} 16\n") {
+		t.Fatalf("program output changed: %q", stdout)
+	}
+	previews := previewsByName(records)
+	for name, want := range map[string]string{
+		"sum": "16", "boxed": "7", "table": `map[string][]int{"x":[]int{1, 2}}`, "late": `map[string][]int{"x":[]int{1, 2}}`,
+	} {
+		if previews[name].Preview != want {
+			t.Fatalf("%s: got %q, want %q", name, previews[name].Preview, want)
+		}
+	}
+}
+
 func TestRuntimeASlowValueCannotReplaceANewerOne(t *testing.T) {
 	_, records := runWithRuntime(t, `package main
 

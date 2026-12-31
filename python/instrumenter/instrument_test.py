@@ -406,7 +406,7 @@ class InstrumentTests(unittest.TestCase):
             self.assertIn("error", answers[1])
 
 
-def _run_instrumented(source, env=None, timeout=None):
+def _run_instrumented(source, env=None, timeout=None, files=()):
     """Instruments `source` and runs it the way the server does: the real
     runtime on PYTHONPATH and fd 3 open for probe records. Returns stdout
     and the probe records."""
@@ -423,6 +423,9 @@ def _run_instrumented(source, env=None, timeout=None):
         main = os.path.join(directory, "main.py")
         with open(main, "w", encoding="utf-8") as handle:
             handle.write(result["generated"])
+        for name, text in files:
+            with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
         shutil.copy(
             os.path.join(here, "..", "runtime", "sitecustomize.py"), directory
         )
@@ -532,6 +535,31 @@ class UnboundLoopVariableTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_a_file_of_the_program_named_as_a_module_the_runtime_uses(self):
+        # The folder of the program is on the path before the standard
+        # library when the runtime starts, as it is for the program.
+        files = [
+            ("json.py", "print('my json')\ndef mine(): return 'json of the program'\n"),
+            ("keyword.py", "words = ['if', 'else']\n"),
+            ("reprlib.py", "print('never imported')\n"),
+        ]
+        stdout, records = _run_instrumented(
+            "import json\nimport keyword\ntext = json.mine()\nwords = keyword.words\n", files=files
+        )
+        # Its own modules, run when it imports them, and no other.
+        self.assertEqual(stdout, "my json\n")
+        self.assertEqual([r["preview"] for r in records], ["'json of the program'", "['if', 'else']"])
+
+    def test_the_runtime_leaves_the_path_and_the_modules_as_they_were(self):
+        source = (
+            "import sys, os\n"
+            "path = [os.path.basename(p) for p in sys.path[:2]]\n"
+            "here = os.path.basename(os.path.dirname(os.path.abspath(__file__)))\n"
+            "same = path == [here, here]\n"
+        )
+        _, records = _run_instrumented(source)
+        self.assertEqual({r["name"]: r["preview"] for r in records}["same"], "True")
+
     def test_a_probe_heavy_loop_finishes_and_ends_on_its_last_value(self):
         stdout, records = _run_instrumented(
             "def f(n): y=n*2; return y\n"

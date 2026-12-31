@@ -6,17 +6,45 @@ the Python mirror of `node --import`. Probe values flow as NDJSON on fd 3;
 log markers ride the same stream objects `print` uses so ordering is exact.
 """
 
-import atexit
-import builtins
-import io
-import json
 import os
-import reprlib
 import sys
-# _thread, not threading: importing threading at startup changes what a
-# program that monkey-patches it (gevent) sees.
-import _thread
-from time import monotonic as _monotonic
+
+# The folder of the program is on the path before the standard library, so
+# a `keyword.py` or a `json.py` of the program was imported here in the place
+# of the one this file needs: it ran before the program did, and without what
+# was missing in it the program had no probes and ended with a NameError.
+_here = os.path.dirname(os.path.abspath(__file__))
+_modules_before = set(sys.modules)
+_path_before = sys.path[:]
+sys.path[:] = [entry for entry in sys.path if os.path.abspath(entry) != _here]
+try:
+    import atexit
+    import builtins
+    import io
+    import json
+    import reprlib
+    # _thread, not threading: importing threading at startup changes what a
+    # program that monkey-patches it (gevent) sees.
+    import _thread
+    from time import monotonic as _monotonic
+finally:
+    sys.path[:] = _path_before
+
+
+def _forget_shadowed_modules():
+    """Takes the modules imported above that the program has a file for out
+    of `sys.modules`: its own `import json` must find its own."""
+    try:
+        own = {entry.partition(".")[0] for entry in os.listdir(_here)}
+    except OSError:
+        return
+    for name in set(sys.modules) - _modules_before:
+        top = name.partition(".")[0]
+        if top in own and top not in sys.builtin_module_names:
+            del sys.modules[name]
+
+
+_forget_shadowed_modules()
 
 _MAX_PREVIEW = 512
 _MARKER_START = "\x1e"
