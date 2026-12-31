@@ -345,3 +345,74 @@ test "a workspace and the choices are there the next time" {
         }
     }.f);
 }
+
+/// The clients hear what came until something is true of one of them.
+fn both_wait(clients: [2]*Client, of: *Client, is_true: *const fn (*Client) bool) !void {
+    const end = of.now() + 25_000;
+    while (!is_true(of)) {
+        if (of.now() > end) {
+            std.debug.print("\nphase {t}, connection {t}\nstatus: {s}\n", .{ of.phase, of.connection, of.status });
+            return error.TooLate;
+        }
+        _ = std.c.poll(undefined, 0, 5);
+        for (clients) |client| {
+            client.hear_all(Nobody{});
+            try client.tick();
+        }
+    }
+}
+
+test "two devices write the same file, and one takes the text of the other" {
+    try takes("workspaces");
+    var stage: Stage = undefined;
+    try stage.init("devices");
+    defer stage.deinit();
+    const one = stage.client;
+    try stage.wait("the first session", is_open);
+    one.create_workspace("Of two", .py);
+    const is_in = struct {
+        fn f(own: *Client) bool {
+            const session = own.session orelse return false;
+            return session.made.value.workspace != null and is_open(own) and !session.has_work();
+        }
+    }.f;
+    try stage.wait("the workspace", is_in);
+    try write_file(one, "main.py", "print(1)\n");
+    try stage.wait("the text there", is_confirmed);
+    // Another window with the server of the first one.
+    const other = try Client.create(gpa, io, &stage.names, .{ .server = .{ .path = places.server } });
+    defer other.destroy();
+    other.sidecar_id = 1 << 20;
+    other.inbox.push(.{ .kind = .started, .id = other.sidecar_id, .code = one.port });
+    const both = [_]*Client{ one, other };
+    try both_wait(both, other, is_open);
+    other.open_workspace(one.session.?.made.value.workspace.?.id);
+    try both_wait(both, other, is_in);
+    try testing.expectEqualStrings("print(1)\n", other.session.?.find("main.py").?.source);
+    try both_wait(both, one, struct {
+        fn f(own: *Client) bool {
+            return own.session.?.peers == 2;
+        }
+    }.f);
+    // Neither of them heard the other one yet.
+    try write_file(one, "main.py", "print('one')\n");
+    _ = std.c.poll(undefined, 0, 300);
+    try write_file(other, "main.py", "print('other')\n");
+    try both_wait(both, other, struct {
+        fn f(own: *Client) bool {
+            return own.session.?.has_theirs();
+        }
+    }.f);
+    try testing.expectEqualStrings("print('other')\n", other.session.?.find("main.py").?.source);
+    try other.session.?.take_theirs();
+    try testing.expectEqualStrings("print('one')\n", other.session.?.find("main.py").?.source);
+    // Its next text comes from there, so the server takes it and the first one hears of it.
+    try write_file(other, "main.py", "print('after')\n");
+    try both_wait(both, one, struct {
+        fn f(own: *Client) bool {
+            return std.mem.eql(u8, own.session.?.find("main.py").?.source, "print('after')\n");
+        }
+    }.f);
+    try both_wait(both, other, is_confirmed);
+    try testing.expectEqual(null, other.session.?.conflict);
+}
