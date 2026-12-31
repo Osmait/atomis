@@ -620,7 +620,19 @@ async fn run_inner(
                 result.cancelled = true;
                 terminate(&mut terminating, &mut backstop);
             }
-            _ = tokio::time::sleep_until(deadline), if !result.timed_out && !terminating => {
+            // Before the time: when the server was busy both can be there to
+            // see, and a program that has ended did so before this moment.
+            status = child.wait(), if exited.is_none() => {
+                reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+                note_leader_at = None;
+                exited = Some(status.inspect_err(|error| {
+                    tracing::warn!(%error, command, "the exit status could not be read");
+                }).ok());
+                drain_deadline = Some(
+                    tokio::time::Instant::now() + Duration::from_millis(DESCENDANT_DRAIN_MS),
+                );
+            }
+            _ = tokio::time::sleep_until(deadline), if !result.timed_out && !terminating && exited.is_none() => {
                 result.timed_out = true;
                 terminate(&mut terminating, &mut backstop);
             }
@@ -722,16 +734,6 @@ async fn run_inner(
                         }
                     }
                 }
-            }
-            status = child.wait(), if exited.is_none() => {
-                reaped.store(true, std::sync::atomic::Ordering::SeqCst);
-                note_leader_at = None;
-                exited = Some(status.inspect_err(|error| {
-                    tracing::warn!(%error, command, "the exit status could not be read");
-                }).ok());
-                drain_deadline = Some(
-                    tokio::time::Instant::now() + Duration::from_millis(DESCENDANT_DRAIN_MS),
-                );
             }
         }
         if exited.is_some() && stdout_done && stderr_done && probe_done {
@@ -1018,6 +1020,29 @@ time.sleep(float(sys.argv[1]))
         .await
         .expect("the run must not wait for the background child");
         assert_eq!(result.exit_code, Some(0));
+        assert!(!result.timed_out);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ended_in_time_is_not_out_of_time() {
+        // The child holds the output, so the run waits a little for it, and
+        // the time of the program is over while it does.
+        let result = run("sh", &["-c".into(), "sleep 30 & sleep 0.2; exit 3".into()], options(700, 1024)).await;
+        assert_eq!(result.exit_code, Some(3));
+        assert!(!result.timed_out);
+        assert!(result.duration_ms > 700.0, "the time was over before the run was: {}", result.duration_ms);
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_does_not_say_that_a_program_is_out_of_time() {
+        // Something else has the only thread while the program ends and then
+        // its time: the run wakes up to both, and the program was first.
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::thread::sleep(Duration::from_millis(700));
+        });
+        let result = run("sh", &["-c".into(), "sleep 0.2; exit 3".into()], options(500, 1024)).await;
+        assert_eq!(result.exit_code, Some(3));
         assert!(!result.timed_out);
     }
 
