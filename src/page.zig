@@ -18,6 +18,7 @@ const paths = @import("paths.zig");
 const quick_zig = @import("quick.zig");
 const peek_zig = @import("peek.zig");
 const settings = @import("settings.zig");
+const top_zig = @import("top.zig");
 const tree = @import("tree.zig");
 const ui_zig = @import("ui.zig");
 const vim_zig = @import("vim.zig");
@@ -230,6 +231,12 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
         .state = .{ .code = code, .fields = fields },
         .data = .{ .gpa = gpa, .files = files, .shown = shown, .fonts = fonts, .peek = .{ .run = &files.client.run } },
     });
+    {
+        var lease = ui.lease(page).?;
+        defer lease.release();
+        // Only a Mac has them, over what the app draws.
+        lease.context.ask_window(.{ .system_buttons = top_zig.buttons_at });
+    }
     // They are made before the page, so each one hears of it here.
     {
         var lease = ui.lease(popup).?;
@@ -355,6 +362,17 @@ pub const Page = struct {
         gpa.free(page.data.draft.base);
         gpa.free(page.data.hint);
         gpa.free(page.data.peek.probe);
+    }
+
+    /// What is in the corner of the window, where a Mac has its three buttons.
+    pub fn corner(page: *const Page, context: *const Context) top_zig.Corner {
+        if (!top_zig.is_ours(context)) return .of_system;
+        const client = page.data.files.client;
+        if (client.session == null) return .alone;
+        if (page.is_tree_seen(context)) return .side_bar;
+        const layout = &client.local.layout;
+        if (layout.zen or !client.preferences.now.chrome.toolbar) return .alone;
+        return if (layout.termOpen and layout.termMax) .alone else .tabs;
     }
 
     fn model_of(page: *const Page) *Model {
@@ -2159,6 +2177,10 @@ pub const Page = struct {
             .style = .{ .grow = 1 },
             .keys = &.{ .answers = answers, .measures_size = true },
         });
+        if (page.corner(context) == .alone) {
+            const fill = if (client.session == null) look.now.p.base else if (layout.zen) look.now.editor else look.now.p.mantle;
+            try top_zig.add_line(context, builder, fill);
+        }
         if (client.session == null) {
             try page.add_start(context, builder);
             return builder.close();
@@ -2193,7 +2215,7 @@ pub const Page = struct {
                 const size = context.size_of(page_key) orelse .{ 1000, 700 };
                 const own = context.size_of(panel_key) orelse .{ 340, 260 };
                 const high = 340;
-                const top = if (is_below) @max(size[1] - own[1] - 28 - high, 8) else 38;
+                const top: f32 = if (is_below) @max(size[1] - own[1] - 28 - high, 8) else if (top_zig.is_ours(context)) top_zig.line_height else 38;
                 try panel.add_menu(page, context, builder, page.is_narrow(context), .{ .right = .{ .points = 10 }, .top = .{ .points = top } });
             },
         }
@@ -2212,7 +2234,8 @@ pub const Page = struct {
         const layout = &page.data.files.client.local.layout;
         var style = ui_zig.fills;
         if (layout.zen) {
-            style.padding = .{ .top = 40 };
+            // The line of the buttons of a Mac is as high.
+            style.padding = .{ .top = if (top_zig.taken(context) > 0) 0 else 40 };
             style.align_items = .center;
         }
         try builder.open(.{ .fill = look.now.editor, .style = style });

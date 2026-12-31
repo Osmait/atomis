@@ -5,6 +5,7 @@ const gpuzi = @import("gpuzi");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
 const paths = @import("paths.zig");
+const top = @import("top.zig");
 const ui = @import("ui.zig");
 const page_zig = @import("page.zig");
 const Page = page_zig.Page;
@@ -26,6 +27,7 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .style = .{ .width = .{ .points = look.scaled(236) }, .shrink = 0 },
         .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_tree) },
     });
+    try top.add_side_line(page, context, builder);
     try add_workspace(page, context, builder);
     try builder.open(.{
         .key = page_zig.tree_key + 1,

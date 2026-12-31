@@ -123,9 +123,6 @@ fn places_of_programs(gpa: Allocator, names: *const std.process.Environ.Map) ![]
     errdefer all.deinit(gpa);
     const home = names.get("HOME") orelse "";
     const has_home = home.len > 0 and home[0] == '/';
-    // Atomis needs that version of Zig, and the one of the system may be newer, so it goes first. A
-    // folder that is not there does nothing.
-    if (has_home) try all.print(gpa, "{s}/.local/share/zig-0.16:", .{home});
     try all.appendSlice(gpa, usual);
     if (!has_home) return all.toOwnedSlice(gpa);
     // Where Homebrew puts them. What Finder starts has only the folders of the system.
@@ -257,13 +254,13 @@ test "one that ends before its port says why" {
     sidecar.stop();
 }
 
-test "the programs of the person are found after the ones of the path, and the Zig of Atomis before" {
+test "the programs of the person are found after the ones of the path" {
     const gpa = std.testing.allocator;
     var names: std.process.Environ.Map = .init(gpa);
     defer names.deinit();
     const brew = if (@import("builtin").os.tag.isDarwin()) ":/opt/homebrew/bin:/usr/local/bin" else "";
     for ([_][3][]const u8{
-        .{ "/usr/bin", "/home/one", "/home/one/.local/share/zig-0.16:/usr/bin" ++ brew ++ ":/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
+        .{ "/usr/bin", "/home/one", "/usr/bin" ++ brew ++ ":/home/one/go/bin:/home/one/.cargo/bin:/home/one/.local/bin:/home/one/.local/share/nvim/mason/bin" },
         .{ "/usr/bin", "", "/usr/bin" },
     }) |case| {
         try names.put("PATH", case[0]);

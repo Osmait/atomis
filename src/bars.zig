@@ -6,6 +6,7 @@ const gpuzi = @import("gpuzi");
 const c = @import("blinky");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
+const top = @import("top.zig");
 const ui = @import("ui.zig");
 const vim_zig = @import("vim.zig");
 const page_zig = @import("page.zig");
@@ -22,7 +23,7 @@ pub fn add_tabs(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     const client = files.client;
     const choices = &client.preferences.now;
     const is_off = page.cannot_run() != null;
-    try builder.open(.{ .style = ui.row(10, ui.edges(7, 10)) });
+    try builder.open(.{ .key = top.tabs_key, .style = top.row(context, 10, ui.edges(7, 10), page.corner(context) == .tabs), .keys = top.keys(context) });
     if (!page.is_tree_seen(context) and !page.is_tight(context)) {
         try ui.icon_button(page, context, builder, .{ .key = bar_key, .icon = .panel_left, .tip = action_zig.shown("Show tree (Ctrl+B)") }, context.on_with(.press, page_zig.Press{ .what = .toggle_tree }));
     }

@@ -4,6 +4,7 @@
 //! atomis [--server PATH] [--root PATH]
 const std = @import("std");
 const gpuzi = @import("gpuzi");
+const action_zig = @import("action.zig");
 const fonts_zig = @import("fonts.zig");
 const icons = @import("icons.zig");
 const model_zig = @import("model.zig");
@@ -133,6 +134,7 @@ pub fn main(init: std.process.Init) !void {
     try app.init(init.gpa, .{
         .title = "Atomis",
         .app_id = "atomis-gpuzi",
+        .title_bar = if (action_zig.is_mac) .app else .desktop,
         .limits = .{ .clipboard_bytes_max = model_zig.copied_bytes_max },
     }, ui.view());
     defer app.deinit();
@@ -149,6 +151,7 @@ test {
     _ = @import("settings.zig");
     _ = @import("window_server_test.zig");
     _ = @import("quick.zig");
+    _ = @import("top_test.zig");
     _ = @import("arguments.zig");
     _ = @import("commands.zig");
     _ = @import("vim.zig");

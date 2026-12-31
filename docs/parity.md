@@ -253,7 +253,7 @@ The source of its self-test has 207 of them. The {} are filled in when it runs.
 | C116 | a traceback's File \"…main.py\", line 2 jumps there | done | `around_test`: a traceback |
 | C117 | the runtime error has an error lens on line 2 | done | `server_test` has the line of the error, and `around_test` how it is seen |
 | C118 | main.zig opens | done | `editor_test` and `window_test` open it |
-| C119 | zls connected over /ws/lsp and main.zig opened on it | not yet | `zls` is here, but the server gives it nothing without Zig 0.16, and it ends at once |
+| C119 | zls connected over /ws/lsp and main.zig opened on it | done | `window_server_test`, the group `window_zig`: its problems, and what a name is |
 | C120 | hover shows the function's signature | done | With clangd and rust-analyzer: `window_server_test` |
 | C121 | resting the pointer on a name shows its hover popover | done | The pointer over a name asks what `K` asks. Seen in the window, with rust-analyzer |
 | C122 | F12 goes to the definition (line 3) | done | `window_server_test`: F12 and ctrl with a press |

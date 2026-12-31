@@ -698,6 +698,33 @@ fn can_help(stage: *Stage, language: @import("language.zig").Language) !bool {
     return false;
 }
 
+test "zig: a run, its values, its tests, an error, and zls" {
+    try places.takes("window_zig");
+    var stage: Stage = undefined;
+    try stage.init("window-zig");
+    defer stage.deinit();
+    const own = &stage.own;
+    try stage.wait(is_open);
+    if (own.client.session.?.made.value.degraded_by("zig") != null) return error.SkipZigTest;
+    try stage.seed(&.{ .language = .zig, .files = &.{
+        .{ .path = "main.zig", .source = "const std = @import(\"std\");\n\nfn twice(one: i32) i32 {\n    return one * 2;\n}\n\npub fn main() void {\n    const total = twice(21);\n    std.debug.print(\"sum {d}\\n\", .{total});\n}\n\ntest \"twice\" {\n    try std.testing.expectEqual(@as(i32, 4), twice(2));\n}\n" },
+    } });
+    try stage.wait_for("sum 42");
+    try stage.wait(is_finished);
+    try own.expect_seen("42 : i32");
+    try own.write("Gofn wrong() i32 { return nothere; }");
+    try own.press("escape");
+    try stage.wait_for("error");
+    if (!try can_help(&stage, .zig)) return;
+    try wait_server(&stage, has_server);
+    try wait_server(&stage, has_problems);
+    try own.write("u");
+    try wait_server(&stage, has_no_problems);
+    try own.write("8G02w");
+    try own.write("K");
+    try wait_server(&stage, is_told);
+}
+
 test "go: a run, its values, its tests, an error, and gopls" {
     try places.takes("window_go");
     var stage: Stage = undefined;

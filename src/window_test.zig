@@ -66,7 +66,7 @@ pub const Stage = struct {
         return stage.offline_in(language, files, .{ .width = 1440, .height = 900 });
     }
 
-    fn offline_in(stage: *Stage, language: []const u8, files: []const [2][]const u8, size: gpuzi.Size) !void {
+    pub fn offline_in(stage: *Stage, language: []const u8, files: []const [2][]const u8, size: gpuzi.Size) !void {
         try stage.init(try testing.environ.createMap(gpa), .{ .size = size });
         const Made = struct { sessionId: []const u8, authToken: []const u8, language: []const u8, files: []const wire.File };
         const list = try stage.arena.allocator().alloc(wire.File, files.len);
@@ -161,6 +161,7 @@ pub const Stage = struct {
         defer gpa.destroy(app);
         try app.init(gpa, .{ .size = stage.app_size }, stage.ui.view());
         defer app.deinit(gpa);
+        app.geometry.state = stage.app.geometry.state;
         // What is measured is known in the next frame.
         for (0..3) |_| _ = try app.draw(stage.ui.view());
         const image = try app.draw(stage.ui.view());

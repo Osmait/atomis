@@ -7,6 +7,7 @@ const drawer = @import("drawer.zig");
 const icons = @import("icons.zig");
 const look = @import("look.zig");
 const output_zig = @import("output.zig");
+const top = @import("top.zig");
 const ui = @import("ui.zig");
 const views = @import("views.zig");
 const wire = @import("wire.zig");
@@ -77,7 +78,7 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
         .style = style,
         .keys = &.{ .takes_focus = page.state.dialog == .none, .on_key = context.on(.key_in_panel) },
     });
-    try add_header(page, context, builder);
+    try add_header(page, context, builder, is_below);
     switch (page.state.view) {
         .output => try add_output(page, context, builder),
         .problems => try add_problems(page, context, builder),
@@ -94,9 +95,16 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     builder.close();
 }
 
-fn add_header(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
+fn add_header(page: *const Page, context: *const Context, builder: *gpuzi.Builder, is_below: bool) !void {
     const p = &look.now.p;
-    try builder.open(.{ .style = ui.row(10, .{ .left = 14, .top = 7, .right = 10, .bottom = 5 }) });
+    const edges: gpuzi.Edges = .{ .left = 14, .top = 7, .right = 10, .bottom = 5 };
+    // Beside the text it is at the top of the window, in the line of the tabs.
+    const is_at_top = !is_below and page.corner(context) != .alone;
+    try builder.open(.{
+        .key = top.panel_key,
+        .style = if (is_at_top) top.row(context, 10, edges, false) else ui.row(10, edges),
+        .keys = if (is_at_top) top.keys(context) else null,
+    });
     try ui.dot(builder, 7, bars.tone(page));
     var room: [64]u8 = undefined;
     const client = page.data.files.client;

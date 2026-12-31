@@ -26,10 +26,9 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 
 ## The server of Atomis
 
-It was not changed. What was seen, and what this app does:
+Only its Zig was changed, from 0.16 to 0.17. What was seen, and what this app does:
 
-- **Zig sessions need Zig 0.16.** The server takes no other, and the one of a system may be newer. The app looks first in
-  `~/.local/share/zig-0.16`. Without it, it says so and lets somebody edit.
+- **Zig sessions need Zig 0.17.** The server takes no other. Without it, it says so and lets somebody edit.
 - **Inside a session rust-analyzer does not know the macros of the library**, such as `vec!`, so what they give has no
   hints. The same program outside of the session has them. Everything else that was asked works.
 - **TypeScript has no language server here**: `typescript-language-server` is not installed. Its files have no help, and
