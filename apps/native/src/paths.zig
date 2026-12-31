@@ -40,6 +40,35 @@ pub fn conflict_of(files: []const []const u8, path: []const u8, renamed: ?[]cons
     return null;
 }
 
+/// What a path has after a folder: nothing for the folder itself, and null for what is not of it. The
+/// capitals count here, because the tree has a row for each of `lib` and `Lib`.
+fn rest_in(path: []const u8, folder: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, folder)) return null;
+    const rest = path[folder.len..];
+    return if (rest.len == 0 or rest[0] == '/') rest else null;
+}
+
+pub fn is_of(path: []const u8, folder: []const u8) bool {
+    return rest_in(path, folder) != null;
+}
+
+/// The path of something when its folder has another name. The caller frees it.
+pub fn moved(gpa: Allocator, path: []const u8, folder: []const u8, other: []const u8) ![]u8 {
+    return std.mem.concat(gpa, u8, &.{ other, rest_in(path, folder).? });
+}
+
+/// Why a folder cannot have another name. `made` are the folders without files. Other capitals are the
+/// same folder on the disk of a Mac, and two folders do not become one.
+pub fn conflict_of_folder(files: []const []const u8, made: []const []const u8, folder: []const u8, other: []const u8) ?Conflict {
+    if (std.ascii.eqlIgnoreCase(folder, other)) return .{ .there = folder };
+    for ([_][]const []const u8{ files, made }, 0..) |list, kind| for (list) |one| {
+        if (is_of(one, folder)) continue;
+        if (std.ascii.eqlIgnoreCase(one, other) or is_inside(one, other)) return .{ .there = other };
+        if (kind == 0 and is_inside(other, one)) return .{ .file = one };
+    };
+    return null;
+}
+
 fn parent_of(path: []const u8) []const u8 {
     return path[0 .. std.mem.findScalarLast(u8, path, '/') orelse 0];
 }
@@ -167,6 +196,23 @@ pub const List = struct {
         list.items.items[at] = copy;
     }
 
+    /// A folder has another name, and all that is in it too.
+    pub fn move(list: *List, gpa: Allocator, folder: []const u8, other: []const u8) !void {
+        for (list.items.items) |*one| if (is_of(one.*, folder)) {
+            const own = try moved(gpa, one.*, folder, other);
+            gpa.free(one.*);
+            one.* = own;
+        };
+    }
+
+    pub fn remove_folder(list: *List, gpa: Allocator, folder: []const u8) void {
+        var index = list.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (is_of(list.items.items[index], folder)) gpa.free(list.items.orderedRemove(index));
+        }
+    }
+
     pub fn toggle(list: *List, gpa: Allocator, path: []const u8) !void {
         if (list.has(path)) list.remove(gpa, path) else try list.add(gpa, path);
     }
@@ -198,6 +244,24 @@ test "names that are taken" {
     try testing.expect(conflict_of(&files, "lib", null).? == .folder);
     try testing.expectEqualStrings("main.py", conflict_of(&files, "main.py/x.py", null).?.file);
     try testing.expectEqual(null, conflict_of(&files, "library", null));
+}
+
+test "a folder with another name" {
+    const files = [_][]const u8{ "main.py", "lib/a.py", "library/b.py", "Lib/c.py" };
+    try testing.expectEqual(null, conflict_of_folder(&files, &.{}, "lib", "core"));
+    try testing.expectEqualStrings("library", conflict_of_folder(&files, &.{}, "lib", "library").?.there);
+    try testing.expectEqualStrings("Main.py", conflict_of_folder(&files, &.{}, "lib", "Main.py").?.there);
+    try testing.expectEqualStrings("lib", conflict_of_folder(&files, &.{}, "lib", "LIB").?.there);
+    try testing.expectEqualStrings("main.py", conflict_of_folder(&files, &.{}, "lib", "main.py/lib").?.file);
+    try testing.expectEqualStrings("new", conflict_of_folder(&files, &.{"new/deep"}, "lib", "new").?.there);
+    try testing.expectEqual(null, conflict_of_folder(&files, &.{"new"}, "lib", "new/lib"));
+    var list: List = .{};
+    defer list.deinit(testing.allocator);
+    for ([_][]const u8{ "lib", "lib/deep", "library", "Lib" }) |path| try list.add(testing.allocator, path);
+    try list.move(testing.allocator, "lib", "a/b");
+    try testing.expectEqualDeep(&[_][]const u8{ "a/b", "a/b/deep", "library", "Lib" }, list.slice());
+    list.remove_folder(testing.allocator, "a");
+    try testing.expectEqualDeep(&[_][]const u8{ "library", "Lib" }, list.slice());
 }
 
 fn expect_rows(expected: []const u8, rows: []const Row) !void {

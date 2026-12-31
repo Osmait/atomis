@@ -101,3 +101,6 @@ What Atomis does not have, and somebody missed here.
 36. **A Mac has the menus Atomis, File, View and Window**, with what the window always answers. There is no Edit menu:
     AppKit takes the keys of an item also while it is gray, and `⌘C` or `⌘V` would not get to a box. Linux shows no
     menus, and everything in them has another place.
+37. **A folder of the tree gets another name or goes away with all that is in it.** The server knows only files, so each
+    one goes by itself. The folder where the run starts stays, two folders do not become one, and other capitals are
+    not another name. One without files goes away without a question.

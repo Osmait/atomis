@@ -185,6 +185,11 @@ test "a program that serves is called from its routes" {
     try stage.wait_for("off");
 }
 
+/// The server confirmed all, and refused nothing.
+fn is_kept(client: *Client) bool {
+    return client.session.?.pending.items.len == 0;
+}
+
 test "a workspace is made, gets another name, and goes away" {
     try places.takes("window_workspaces");
     var stage: Stage = undefined;
@@ -200,6 +205,26 @@ test "a workspace is made, gets another name, and goes away" {
     // It opens the one that it makes.
     try stage.wait_for("first");
     try testing.expect(!own.sees("Workspaces"));
+    // The server takes a folder file by file.
+    const session = &own.client.session.?;
+    for ([_][]const u8{ "lib/a.py", "lib/deep/b.py", "lib/deep/c.py" }) |path| try session.create(path, "one = 1\n");
+    own.client.flush();
+    try stage.wait_for("lib/deep/c.py");
+    try stage.wait(is_kept);
+    try own.clicks_with(.right, "lib");
+    try own.clicks("Rename");
+    try own.press("primary+a");
+    try own.write("core/one");
+    try own.press("enter");
+    try stage.wait(is_kept);
+    try testing.expectEqual(4, session.files.items.len);
+    try testing.expectEqualStrings("one = 1\n", session.find("core/one/deep/c.py").?.source);
+    try own.clicks_with(.right, "core/one/deep");
+    try own.clicks("Delete");
+    try own.clicks("Delete folder");
+    try stage.wait(is_kept);
+    try testing.expectEqual(2, session.files.items.len);
+    try testing.expect(session.find("core/one/a.py") != null);
     try own.clicks("first");
     try stage.wait_for("Rename first");
     try own.clicks("Rename first");

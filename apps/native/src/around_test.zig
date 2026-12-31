@@ -202,6 +202,94 @@ test "the tree makes, renames and deletes, and the entry stays" {
     try testing.expect(stage.client.session.?.find("main.py") != null);
 }
 
+test "a folder gets another name with all that it has, and goes away whole" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "lib/a.py", "b = 1\n" }, .{ "lib/deep/b.py", "c = 1\n" }, .{ "library.py", "d = 1\n" } });
+    defer stage.deinit();
+    const session = &stage.client.session.?;
+    try stage.clicks("lib/deep");
+    try stage.clicks("lib/a.py");
+    try stage.write("x");
+    try stage.clicks_with(.right, "lib");
+    try testing.expect(!stage.sees("Open"));
+    try stage.clicks("Rename");
+    // What cannot be, and why is said.
+    for ([_][2][]const u8{
+        .{ "lib/in", "A folder cannot be inside of itself" },
+        .{ "Library.py", "Library.py already exists" },
+        .{ "main.py/lib", "main.py is a file, not a folder" },
+        .{ "a//b", "Invalid folder name" },
+    }) |one| {
+        try stage.press("primary+a");
+        try stage.write(one[0]);
+        try stage.press("enter");
+        try stage.expect_seen(one[1]);
+        try testing.expect(session.find("lib/a.py") != null);
+    }
+    try stage.press("primary+a");
+    try stage.write("core/one/");
+    try stage.press("enter");
+    try testing.expectEqualStrings("xb = 1\n", session.find("core/one/a.py").?.source);
+    try testing.expectEqualStrings("c = 1\n", session.find("core/one/deep/b.py").?.source);
+    try testing.expectEqual(4, session.files.items.len);
+    try testing.expect(session.find("library.py") != null);
+    // The tab and its undo are the ones of before, and a folder that was closed still is.
+    try stage.expect_seen("tab core/one/a.py");
+    try stage.expect_seen("core/one/deep");
+    try testing.expect(!stage.sees("core/one/deep/b.py"));
+    try stage.press("ctrl+z");
+    try testing.expectEqualStrings("b = 1\n", session.find("core/one/a.py").?.source);
+    try stage.clicks_with(.right, "core");
+    try stage.clicks("Delete");
+    try stage.expect_seen("Delete src/core?");
+    try stage.expect_seen("Its 2 files are removed from the workspace. This cannot be undone.");
+    try stage.press("escape");
+    try testing.expectEqual(4, session.files.items.len);
+    try stage.clicks_with(.right, "core");
+    try stage.clicks("Delete");
+    try stage.clicks("Delete folder");
+    try testing.expectEqual(2, session.files.items.len);
+    try testing.expect(!stage.sees("core"));
+    try testing.expectEqualStrings("main.py", stage.files.current().path);
+}
+
+test "a folder without files has another name or goes away, and the one of the entry stays" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "b.py", "b = 1\n" } });
+    defer stage.deinit();
+    try stage.clicks("Tree actions");
+    try stage.clicks("New folder");
+    try stage.write("one/two");
+    try stage.press("enter");
+    try stage.clicks_with(.right, "one");
+    try stage.clicks("Rename");
+    try stage.press("primary+a");
+    try stage.write("three");
+    try stage.press("enter");
+    try stage.expect_seen("three/two");
+    try testing.expect(!stage.sees("one"));
+    // Nothing is lost, so nothing is asked.
+    try stage.clicks_with(.right, "three");
+    try stage.clicks("Delete");
+    try testing.expect(!stage.sees("three"));
+    try testing.expect(!stage.sees("Delete folder"));
+    const session = &stage.client.session.?;
+    const usual = session.entry;
+    defer session.entry = usual;
+    try session.create("app/start.py", "");
+    session.entry = session.find("app/start.py").?.path;
+    stage.client.news += 1;
+    try stage.hears();
+    try stage.run(&.{});
+    try stage.clicks_with(.right, "app");
+    try stage.expect_seen("The run starts here, so it stays put.");
+    try stage.clicks("Delete");
+    try stage.clicks_with(.right, "app");
+    try stage.clicks("Rename");
+    try testing.expect(session.find("app/start.py") != null);
+    try testing.expectEqual(.none, stage.ui.read(stage.page).?.data.draft.kind);
+}
+
 test "a file with another name keeps its undo, unless it is of another language now" {
     var stage: Stage = undefined;
     try stage.offline("py", &.{ .{ "main.py", "a = 1\n" }, .{ "b.py", "b = 1\n" } });

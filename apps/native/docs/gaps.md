@@ -12,7 +12,7 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 | gpuzi | There are 4 channels and 64 timers | Each socket and each process would have its channel | One channel says that there are news, and one inbox has them |
 | gpuzi | `on_key` hears a key, and cannot stop its shortcut | A leader that is also a key of the text, as Tab | The key does both things |
 | gpuzi | A dialog does not keep the focus inside | Settings, workspaces and the questions | `Escape` closes them, and a press outside too |
-| gpuzi | The hover of an element ends just before a press on it is heard | The menu of the right button over a value | The text remembers the last value under the mouse |
+| gpuzi | The hover of an element ends just before a press on it is heard | The menu of the right button over a value, and over a row of the tree | The last value and the last row under the mouse are remembered |
 | gpuzi | `HeadlessApp` gives what is drawn, and not its pixels | Tests that look at a picture | `ImageApp` draws it with the graphics card, in a step of its own |
 | gpuzi | What is selected with the mouse does not go on from one text to the next one | The output and the problems | Each text is selected alone, and the menu copies all of them |
 | gpuzi | An item of the menus of a Mac takes its keys also while nobody answers it | An Edit menu, with the keys of the boxes | There is none. Decision 36 |

@@ -304,6 +304,28 @@ pub const Files = struct {
         files.help();
     }
 
+    /// The server knows only files, so each one goes by itself.
+    pub fn rename_folder(files: *Files, folder: []const u8, other: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(files.gpa);
+        defer arena.deinit();
+        const session = &(files.client.session orelse return);
+        for (try session.paths(arena.allocator())) |path| if (paths.is_of(path, folder)) {
+            const own = try arena.allocator().dupe(u8, path);
+            try files.rename(own, try paths.moved(arena.allocator(), own, folder, other));
+        };
+    }
+
+    pub fn delete_folder(files: *Files, folder: []const u8) !void {
+        const session = &(files.client.session orelse return);
+        var index = session.files.items.len;
+        while (index > 0) {
+            index -= 1;
+            const path = session.files.items[index].path;
+            if (paths.is_of(path, folder)) try session.delete(path);
+        }
+        files.client.flush();
+    }
+
     fn is_of_language(files: *Files, one: *const File, path: []const u8, text: []const u8) !bool {
         if (one.language != Language.of_server(path, files.client.language())) return false;
         return one.model.languages == try files.languages.of_file(path, text);

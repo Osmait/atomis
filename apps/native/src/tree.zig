@@ -39,7 +39,7 @@ pub fn describe(page: *const Page, context: *const Context, builder: *gpuzi.Buil
     const draft = &page.data.draft;
     if (draft.kind == .file or draft.kind == .folder) if (draft.base.len == 0) try add_draft(page, builder, 0);
     if (!shown.is_tree_closed) for (shown.tree, 0..) |row, index| {
-        if (draft.kind == .rename and std.mem.eql(u8, draft.base, row.path)) {
+        if ((draft.kind == .rename or draft.kind == .rename_folder) and std.mem.eql(u8, draft.base, row.path)) {
             try add_draft(page, builder, row.depth);
             continue;
         }
@@ -185,7 +185,7 @@ fn add_draft(page: *const Page, builder: *gpuzi.Builder, depth: u32) !void {
         .border_color = if (draft.is_wrong) look.now.p.red else look.now.mauve_border,
         .style = ui.row(8, .{ .left = 10 + step * @as(f32, @floatFromInt(depth)), .top = 2, .right = 6, .bottom = 2 }),
     });
-    try icons.add_kind(builder, if (draft.kind == .folder) .folder else .file, 15, 1);
+    try icons.add_kind(builder, if (draft.kind == .folder or draft.kind == .rename_folder) .folder else .file, 15, 1);
     var style = ui.fills;
     style.min_height = .auto;
     try builder.leaf(.{ .style = style, .view = page.state.fields.draft.view() });
@@ -236,20 +236,21 @@ pub fn add_menu(page: *const Page, context: *const Context, builder: *gpuzi.Buil
 pub fn add_file_menu(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
     const p = &look.now.p;
     const target = page.data.target;
-    const is_entry = std.mem.eql(u8, target, page.data.files.entry());
     const is_folder = page.state.is_target_folder;
+    // A file, or a folder with the one where the run starts.
+    const is_entry = paths.is_of(page.data.files.entry(), target);
     try ui.open_menu(builder, .{
         .left = .{ .points = page.state.menu_x },
         .top = .{ .points = page.state.menu_y },
     }, context.on_with(.press, page_zig.Press{ .what = .close_menu }));
     var key: u64 = page_zig.menu_key;
-    if (target.len > 0 and !is_folder) {
+    if (target.len > 0) {
         const items = [_]struct { ?icons.Icon, []const u8, page_zig.What, bool }{
             .{ .code, "Open", .open_target, false },
             .{ .pencil, "Rename", .rename_target, is_entry },
             .{ .trash_2, "Delete", .delete_target, is_entry },
         };
-        for (items) |one| {
+        for (items[@intFromBool(is_folder)..]) |one| {
             try ui.menu_item(builder, key, .{
                 .icon = one[0],
                 .label = one[1],

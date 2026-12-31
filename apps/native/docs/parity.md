@@ -106,7 +106,7 @@ From the source of the web client.
 | W14 | Line of stdin for a run that waits, with end of file | done | `window_server_test`: somebody types for the program |
 | W15 | HTTP panel: run as a server, endpoints found in the code, request, answer, history | done | `window_server_test`: a program that serves |
 | W16 | Tree of files: folders, icons, badge of failed tests, active file, collapse | done | `around_test`: the badge of a failed test; `paths.zig` |
-| W17 | Tree: new file, new folder, rename, delete, menus, the entry file stays | done | `around_test`: the tree makes, renames and deletes |
+| W17 | Tree: new file, new folder, rename, delete, menus, the entry file stays | done | `around_test`: the tree makes, renames and deletes. A folder too, which Atomis does not have |
 | W18 | Tabs: open, close, close the others, stale dot, hidden for one file | done | `window_test`: a file of the tree opens in a tab |
 | W19 | Workspaces that stay: list, open, create, rename, delete, scratch session | done | `window_server_test`: a workspace is made, gets another name, and goes away |
 | W20 | Other devices: their edits, number of devices, conflicts | done | `around_test`: another device |

@@ -160,16 +160,16 @@ fn FieldOf(comptime name: []const u8) type {
     return if (@FieldType(Fields, name) == gpuzi.Entity(gpuzi.TextArea)) gpuzi.TextArea else gpuzi.TextField;
 }
 
-/// A name that somebody writes in the tree. `base` is the folder where it goes, or the file that gets
-/// another name.
+/// A name that somebody writes in the tree. `base` is the folder where it goes, or what gets another
+/// name.
 pub const Draft = struct {
-    kind: enum { none, file, folder, rename } = .none,
+    kind: enum { none, file, folder, rename, rename_folder } = .none,
     base: []u8 = &.{},
     is_wrong: bool = false,
 };
 
 /// Something that is asked before it is done.
-pub const Question = enum { none, delete_file, clear_workspace, load_demo, delete_workspace };
+pub const Question = enum { none, delete_file, delete_folder, clear_workspace, load_demo, delete_workspace };
 
 const area_max = 1 << 20;
 
@@ -715,8 +715,13 @@ pub const Page = struct {
                 page.ask_question(context, .delete_file);
             },
             .open_target => page.open_file(context, page.data.target),
-            .rename_target => page.start_draft(context, .rename, page.data.target),
-            .delete_target => page.ask_question(context, .delete_file),
+            .rename_target => page.start_draft(context, if (page.state.is_target_folder) .rename_folder else .rename, page.data.target),
+            .delete_target => if (!page.state.is_target_folder)
+                page.ask_question(context, .delete_file)
+            else if (page.count_in(page.data.target) > 0)
+                page.ask_question(context, .delete_folder)
+            else
+                page.delete_folder(context, page.data.target),
             .new_file_at_target, .new_folder_at_target => {
                 const base = if (page.state.is_target_folder) page.data.target else std.fs.path.dirname(page.data.target) orelse "";
                 page.start_draft(context, if (what.what == .new_file_at_target) .file else .folder, base);
@@ -1221,7 +1226,8 @@ pub const Page = struct {
     }
 
     pub fn over_tree(page: *Page, _: *Context, hovered: gpuzi.Hovered) void {
-        if (hovered.is_over) page.state.over_tree = hovered.tag else if (page.state.over_tree == hovered.tag) page.state.over_tree = null;
+        // It ends before a press on the row is heard, so the last one stays.
+        if (hovered.is_over) page.state.over_tree = hovered.tag;
     }
 
     pub fn over_entry(page: *Page, context: *Context, hovered: gpuzi.Hovered) void {
@@ -1366,7 +1372,8 @@ pub const Page = struct {
 
     fn start_draft(page: *Page, context: *Context, kind: @FieldType(Draft, "kind"), base: []const u8) void {
         const files = page.data.files;
-        if (kind == .rename and std.mem.eql(u8, base, files.entry())) return page.say("The run starts in {s}, so it keeps its name", .{base});
+        const is_renamed = kind == .rename or kind == .rename_folder;
+        if (is_renamed and paths.is_of(files.entry(), base)) return page.say("The run starts in {s}, so it keeps its name", .{base});
         const own = files.gpa.dupe(u8, base) catch return;
         files.gpa.free(page.data.draft.base);
         page.data.draft = .{ .kind = kind, .base = own };
@@ -1377,11 +1384,11 @@ pub const Page = struct {
             layout.zen = false;
             files.client.save_local();
         }
-        if (page.data.shown.closed.has(own)) page.data.shown.toggle_folder(own);
+        if (!is_renamed and page.data.shown.closed.has(own)) page.data.shown.toggle_folder(own);
         var field = context.lease(page.state.fields.draft) orelse return;
         defer field.release();
-        field.value.set_text(&field.context, if (kind == .rename) own else "") catch {};
-        field.value.data.options.placeholder = if (kind == .folder) "folder" else "name.ext";
+        field.value.set_text(&field.context, if (is_renamed) own else "") catch {};
+        field.value.data.options.placeholder = if (kind == .folder or kind == .rename_folder) "folder" else "name.ext";
         field.context.ask_focus(gpuzi.TextField.key);
         field.context.notify();
     }
@@ -1399,7 +1406,7 @@ pub const Page = struct {
         if (text.len == 0) return page.end_draft(context);
         const files = page.data.files;
         const gpa = files.gpa;
-        const path = (if (draft.kind == .rename or draft.base.len == 0)
+        const path = (if (draft.kind == .rename or draft.kind == .rename_folder or draft.base.len == 0)
             gpa.dupe(u8, text)
         else
             std.fmt.allocPrint(gpa, "{s}/{s}", .{ draft.base, text })) catch return;
@@ -1409,6 +1416,7 @@ pub const Page = struct {
             .file => page.create_file(path),
             .folder => page.create_folder(std.mem.trimEnd(u8, path, "/")),
             .rename => page.rename_file(context, draft.base, path),
+            .rename_folder => page.rename_folder(context, draft.base, std.mem.trimEnd(u8, path, "/")),
         };
         if (!is_done) {
             draft.is_wrong = true;
@@ -1435,19 +1443,21 @@ pub const Page = struct {
         var arena: std.heap.ArenaAllocator = .init(files.gpa);
         defer arena.deinit();
         const all = session.paths(arena.allocator()) catch return false;
-        if (paths.conflict_of(all, path, renamed)) |conflict| {
-            switch (conflict) {
-                .there => |other| page.say("{s} already exists", .{other}),
-                .folder => page.say("{s} is a folder", .{path}),
-                .file => |other| page.say("{s} is a file, not a folder", .{other}),
-            }
-            return false;
-        }
+        if (paths.conflict_of(all, path, renamed)) |conflict| return page.refuse_name(path, conflict);
         if (renamed == null and all.len >= paths.files_max) {
             page.say("A project can contain at most {d} files", .{paths.files_max});
             return false;
         }
         return true;
+    }
+
+    fn refuse_name(page: *Page, path: []const u8, conflict: paths.Conflict) bool {
+        switch (conflict) {
+            .there => |other| page.say("{s} already exists", .{other}),
+            .folder => page.say("{s} is a folder", .{path}),
+            .file => |other| page.say("{s} is a file, not a folder", .{other}),
+        }
+        return false;
     }
 
     fn create_file(page: *Page, path: []const u8) bool {
@@ -1496,6 +1506,62 @@ pub const Page = struct {
         page.take_back(context, number, before);
     }
 
+    fn count_in(page: *const Page, folder: []const u8) u32 {
+        var count: u32 = 0;
+        for (page.data.files.client.session.?.files.items) |*file| count += @intFromBool(paths.is_of(file.path, folder));
+        return count;
+    }
+
+    fn rename_folder(page: *Page, context: *Context, path: []const u8, other: []const u8) bool {
+        if (std.mem.eql(u8, path, other)) return true;
+        const files = page.data.files;
+        const shown = page.data.shown;
+        const session = &files.client.session.?;
+        // Each file has a longer path now, maybe one that cannot be.
+        const is_good = paths.is_good(other) and for (session.files.items) |*file| {
+            if (!paths.is_of(file.path, path)) continue;
+            const own = paths.moved(files.gpa, file.path, path, other) catch break false;
+            defer files.gpa.free(own);
+            if (!paths.is_good(own)) break false;
+        } else true;
+        if (!is_good) {
+            page.say("Invalid folder name", .{});
+            return false;
+        }
+        if (paths.is_of(other, path)) {
+            page.say("A folder cannot be inside of itself", .{});
+            return false;
+        }
+        var arena: std.heap.ArenaAllocator = .init(files.gpa);
+        defer arena.deinit();
+        const all = session.paths(arena.allocator()) catch return false;
+        if (paths.conflict_of_folder(all, shown.folders.slice(), path, other)) |conflict| return page.refuse_name(other, conflict);
+        const before = page.model_of().selected()[0];
+        const number = page.let_go(context);
+        files.rename_folder(path, other) catch |failure| page.say("Cannot rename it: {t}", .{failure});
+        for ([_]*paths.List{ &shown.folders, &shown.closed }) |list| list.move(files.gpa, path, other) catch {};
+        shown.turn += 1;
+        files.client.news += 1;
+        page.take_back(context, number, before);
+        return true;
+    }
+
+    fn delete_folder(page: *Page, context: *Context, path: []const u8) void {
+        const files = page.data.files;
+        const shown = page.data.shown;
+        if (paths.is_of(files.entry(), path)) return;
+        const before = page.model_of().selected()[0];
+        const is_active = paths.is_of(files.current().path, path);
+        const number = page.let_go(context);
+        files.delete_folder(path) catch |failure| page.say("Cannot delete it: {t}", .{failure});
+        for ([_]*paths.List{ &shown.folders, &shown.closed }) |list| list.remove_folder(files.gpa, path);
+        shown.turn += 1;
+        files.client.news += 1;
+        files.follow() catch {};
+        if (is_active) files.open(files.entry()) catch {};
+        page.take_back(context, number, before);
+    }
+
     /// It is one step of undo, as any text of another device.
     fn take_theirs(page: *Page, context: *Context) void {
         const files = page.data.files;
@@ -1526,6 +1592,7 @@ pub const Page = struct {
         switch (question) {
             .none => {},
             .delete_file => page.delete_file(context, page.data.target),
+            .delete_folder => page.delete_folder(context, page.data.target),
             .clear_workspace, .load_demo => {
                 const before = page.model_of().selected()[0];
                 const number = page.let_go(context);
@@ -2342,12 +2409,21 @@ pub const Page = struct {
     fn add_question(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
         const p = &look.now.p;
         var room: [320]u8 = undefined;
+        var other_room: [100]u8 = undefined;
         const words: struct { []const u8, []const u8, []const u8 } = switch (page.state.question) {
             .none => return,
             .delete_file => .{
                 std.fmt.bufPrint(&room, "Delete src/{s}?", .{page.data.target}) catch "Delete the file?",
                 "The file is removed from the workspace. This cannot be undone.",
                 "Delete file",
+            },
+            .delete_folder => .{
+                std.fmt.bufPrint(&room, "Delete src/{s}?", .{page.data.target}) catch "Delete the folder?",
+                switch (page.count_in(page.data.target)) {
+                    1 => "Its file is removed from the workspace. This cannot be undone.",
+                    else => |count| std.fmt.bufPrint(&other_room, "Its {d} files are removed from the workspace. This cannot be undone.", .{count}) catch unreachable,
+                },
+                "Delete folder",
             },
             .clear_workspace => .{ "Clear the workspace?", "Every file is removed, and only an empty entry file stays. This cannot be undone.", "Clear workspace" },
             .delete_workspace => .{
