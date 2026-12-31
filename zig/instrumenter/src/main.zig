@@ -9,6 +9,7 @@ const Options = struct {
     version: u64 = 1,
     file_id: u32 = 0,
     auto_inspect: bool = true,
+    runtime_import: []const u8 = "runzig_runtime.zig",
     manual_ids: std.ArrayList([]const u8) = .empty,
 };
 
@@ -90,6 +91,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--file-id") and index + 1 < args.len) {
             index += 1;
             options.file_id = try std.fmt.parseInt(u32, args[index], 10);
+        } else if (std.mem.eql(u8, arg, "--runtime-import") and index + 1 < args.len) {
+            index += 1;
+            options.runtime_import = args[index];
         } else if (std.mem.eql(u8, arg, "--manual") and index + 1 < args.len) {
             index += 1;
             try options.manual_ids.append(allocator, args[index]);
@@ -104,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
 
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, input, allocator, .limited(1024 * 1024));
     const source = try allocator.dupeSentinel(u8, bytes, 0);
-    const result = try AstAdapter.instrument(allocator, source, options.uri, options.auto_inspect, options.manual_ids.items, options.file_id);
+    const result = try AstAdapter.instrumentWith(allocator, source, options.uri, options.auto_inspect, options.manual_ids.items, options.file_id, options.runtime_import);
 
     var json_writer: std.Io.Writer.Allocating = .init(allocator);
     defer json_writer.deinit();

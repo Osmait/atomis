@@ -611,7 +611,10 @@ fn selected(id: *const [32]u8, manual_ids: []const []const u8) bool {
 
 /// Put at the top of `main`: past its first hits a probe keeps only its
 /// latest value, and this sends what is still waiting when main returns.
-const flush_snippet = " defer @import(\"runzig_runtime.zig\").flush();";
+const flush_call = "runzig_runtime.zig\").flush();";
+
+/// The runtime as a file beside it imports it.
+const sibling_runtime = "runzig_runtime.zig";
 
 pub fn instrument(
     allocator: std.mem.Allocator,
@@ -621,10 +624,27 @@ pub fn instrument(
     manual_ids: []const []const u8,
     file_id: u32,
 ) !Result {
-    if (std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").probe(") != null or
-        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSource(") != null or
-        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSourceLoop(") != null or
-        std.mem.indexOf(u8, source, flush_snippet) != null)
+    return instrumentWith(allocator, source, uri, auto_inspect, manual_ids, file_id, sibling_runtime);
+}
+
+/// `runtime_import` is the runtime's path from the folder the generated file
+/// is written to: Zig resolves an import from the file that has it, and the
+/// runtime is only at the top of the generated copy, so `utils/math.zig`
+/// has to import `../runzig_runtime.zig`.
+pub fn instrumentWith(
+    allocator: std.mem.Allocator,
+    source: [:0]const u8,
+    uri: []const u8,
+    auto_inspect: bool,
+    manual_ids: []const []const u8,
+    file_id: u32,
+    runtime_import: []const u8,
+) !Result {
+    // Whatever the folder: the end of the import is the same in all.
+    if (std.mem.indexOf(u8, source, "runzig_runtime.zig\").probe(") != null or
+        std.mem.indexOf(u8, source, "runzig_runtime.zig\").logSource(") != null or
+        std.mem.indexOf(u8, source, "runzig_runtime.zig\").logSourceLoop(") != null or
+        std.mem.indexOf(u8, source, flush_call) != null)
     {
         return .{
             .generated = try allocator.dupe(u8, source[0..source.len]),
@@ -906,22 +926,18 @@ pub fn instrument(
         copied = insertion.offset;
         switch (insertion.kind) {
             .comment_open => try generated.appendSlice(allocator, "// atomis: observed discard "),
-            .flush => try generated.appendSlice(allocator, flush_snippet),
+            .flush => try generated.print(allocator, " defer @import(\"{s}\").flush();", .{runtime_import}),
             .log_block_open => try generated.appendSlice(allocator, "{ "),
             .log_marker => {
-                var snippet: [384]u8 = undefined;
                 const suffix: []const u8 = if (insertion.closes_loop_block) " }" else "";
-                const text = if (insertion.loop) |loop|
-                    try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{s}\" }}, {s});{s}", .{ file_id, insertion.line, insertion.column, loop.line, loop.column, loop.variable, loop.variable, suffix })
+                if (insertion.loop) |loop|
+                    try generated.print(allocator, " @import(\"{s}\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{s}\" }}, {s});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, loop.line, loop.column, loop.variable, loop.variable, suffix })
                 else
-                    try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").logSource(.{{ .file_id = {d}, .line = {d}, .column = {d} }});{s}", .{ file_id, insertion.line, insertion.column, suffix });
-                try generated.appendSlice(allocator, text);
+                    try generated.print(allocator, " @import(\"{s}\").logSource(.{{ .file_id = {d}, .line = {d}, .column = {d} }});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, suffix });
             },
             .probe => {
                 const probe = probes.items[insertion.probe_index];
-                var snippet: [512]u8 = undefined;
-                const text = try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{s}\" }});", .{ &probe.probe_id, probe.name, probe.range.start_line, probe.range.start_column, probe.name });
-                try generated.appendSlice(allocator, text);
+                try generated.print(allocator, " @import(\"{s}\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{s}\" }});", .{ runtime_import, &probe.probe_id, probe.name, probe.range.start_line, probe.range.start_column, probe.name });
             },
         }
     }
@@ -949,13 +965,33 @@ test "main sends what its probes still hold when it returns" {
         std.testing.allocator.free(result.probes);
     }
     const generated = result.generated.?;
-    try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn main() !void {" ++ flush_snippet ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn main() !void { defer @import(\"runzig_runtime.zig\").flush();\n") != null);
     // Only the file's own main: a method named main is not the program's.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "flush()"));
     try std.testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, generated, "\n"));
     const generated_z = try std.testing.allocator.dupeSentinel(u8, generated, 0);
     defer std.testing.allocator.free(generated_z);
     const again = try instrument(std.testing.allocator, generated_z, "file:///main.zig", true, &.{}, 0);
+    defer std.testing.allocator.free(again.generated.?);
+    try std.testing.expectEqualStrings(generated, again.generated.?);
+}
+
+test "a file in a folder imports the runtime from above it" {
+    const source: [:0]const u8 = "const std = @import(\"std\");\npub fn main() void {\n    const x: i32 = 2;\n    std.debug.print(\"{d}\\n\", .{x});\n    for (0..2) |i| std.debug.print(\"{d}\\n\", .{i});\n}\n";
+    const result = try instrumentWith(std.testing.allocator, source, "file:///a/b/c.zig", true, &.{}, 0, "../../runzig_runtime.zig");
+    defer {
+        if (result.generated) |generated| std.testing.allocator.free(generated);
+        for (result.probes) |probe| std.testing.allocator.free(probe.name);
+        std.testing.allocator.free(result.probes);
+    }
+    const generated = result.generated.?;
+    // The probe, both kinds of marker and the flush: none beside the file.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, generated, "@import(\"../../runzig_runtime.zig\")."));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "@import(\"runzig_runtime.zig\")"));
+    // And such a copy is known for what it is.
+    const generated_z = try std.testing.allocator.dupeSentinel(u8, generated, 0);
+    defer std.testing.allocator.free(generated_z);
+    const again = try instrument(std.testing.allocator, generated_z, "file:///a/b/c.zig", true, &.{}, 0);
     defer std.testing.allocator.free(again.generated.?);
     try std.testing.expectEqualStrings(generated, again.generated.?);
 }

@@ -112,6 +112,10 @@ pub async fn run(
             snapshot.version.to_string(),
             "--file-id".into(),
             file_id.to_string(),
+            // The runtime is only at the top of `generated/`, and Zig
+            // resolves an import from the file that has it.
+            "--runtime-import".into(),
+            format!("{}runzig_runtime.zig", "../".repeat(file.path.matches('/').count())),
         ];
         if !settings.auto_inspect {
             args.push("--no-auto-inspect".into());
@@ -771,4 +775,35 @@ async fn run_tests(
         leaked,
         duration_ms: execution.duration_ms,
     });
+}
+
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::whole_run;
+    use crate::protocol::Language;
+
+    #[tokio::test]
+    async fn files_in_folders_find_the_runtime() {
+        let run = whole_run(
+            Language::Zig,
+            &[
+                (
+                    "main.zig",
+                    "const math = @import(\"utils/math.zig\");\npub fn main() void {\n    const sum = math.add(2, 3);\n    _ = sum;\n}\n",
+                ),
+                (
+                    "utils/math.zig",
+                    "const std = @import(\"std\");\nconst twice = @import(\"deep/er/twice.zig\");\npub fn add(a: i32, b: i32) i32 {\n    const added = a + b;\n    std.debug.print(\"added\\n\", .{});\n    for (0..2) |turn| {\n        std.debug.print(\"turn {d}\\n\", .{turn});\n    }\n    return twice.of(added);\n}\n",
+                ),
+                ("utils/deep/er/twice.zig", "pub fn of(x: i32) i32 {\n    const doubled = x * 2;\n    return doubled;\n}\n"),
+            ],
+        )
+        .await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        assert_eq!(run.values["added"], [("5".to_string(), 1)]);
+        assert_eq!(run.values["doubled"], [("10".to_string(), 1)]);
+        assert_eq!(run.values["sum"], [("10".to_string(), 1)]);
+        assert!(run.printed.contains(&("added\n".to_string(), Some(("src/utils/math.zig".to_string(), 5)))), "{:?}", run.printed);
+    }
 }
