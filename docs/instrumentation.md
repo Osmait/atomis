@@ -14,7 +14,7 @@ ZLS unused diagnostics are filtered only for an active supported probe, an exact
 
 ## Tests
 
-The test binary compiles the **visible** sources under `src/`, never the instrumented mirror, so probes cannot alter test semantics and the probe channel stays free for the runner. A generated `test_root.zig` imports every project `.zig` file; `runzig_test_runner.zig` runs each collected test sequentially, resets `std.testing.allocator_instance` around it to detect leaks, times it with the monotonic clock, and reports `test_start`/`test_result`/`test_summary` NDJSON on fd 3. Failure details rely on the stderr the test wrote between its start and result records, falling back to the Zig error name.
+The test binary compiles the **visible** sources under `src/`, never the instrumented mirror, so probes cannot alter test semantics and the probe channel stays free for the runner. A generated `test_root.zig` imports every project `.zig` file; `runzig_test_runner.zig` runs each collected test sequentially, resets `std.testing.allocator_instance` around it to detect leaks, times it with the monotonic clock, and reports `test_start`/`test_result`/`test_summary` NDJSON on fd 3. Failure details are the stderr that the test wrote, between two marks that the runner writes in stderr itself (`\x1eATOMIS_TEST:start:N\x1f` and `…:end:N…`): stderr and fd 3 are read in any order, so a record on fd 3 cannot say where in stderr a test begins. Without text, it is the Zig error name. A test that panics takes the process with it; the server then starts the binary again with `--start N`, after that test. The runner of Python does the same (`languages/test_run.rs`).
 
 ## Rust
 

@@ -3,17 +3,16 @@
 //! marker-parsed stderr, then run the custom test runner.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::common::{compile_failure_reason, report_aborted_tests, truncate_chars};
+use crate::languages::common::compile_failure_reason;
 use crate::languages::markers::MarkerParser;
-use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
 use crate::languages::packs;
+use crate::languages::test_run::{self, TestRun};
 use crate::protocol::{
     AppDiagnostic, Language, OutputCategory, ProbeDescriptor, RunResult, RunState, Severity,
-    Stream, TestCase, TestStatus,
+    Stream, TestCase,
 };
 use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
@@ -602,14 +601,6 @@ fn find_runtime_location(stderr: &str, generated_path: &str) -> Option<(u32, u32
     Some((line.parse().ok()?, column.parse().ok()?))
 }
 
-struct TestRunState {
-    started: HashMap<u32, String>,
-    counts: (u32, u32, u32, u32),
-    stderr_buffer: String,
-        reported: std::collections::HashSet<String>,
-    summary: Option<(u32, u32, u32, u32)>,
-}
-
 async fn run_tests(
     session: &Session,
     settings: &SessionSettings,
@@ -618,170 +609,27 @@ async fn run_tests(
     cancel: &CancellationToken,
     events: &Events,
 ) {
-    if catalog.is_empty() || cancel.is_cancelled() {
-        return;
-    }
-    let _ = events.send(RunnerEvent::State(RunState::Testing));
-    let state = Arc::new(Mutex::new(TestRunState {
-        started: HashMap::new(),
-        counts: (0, 0, 0, 0),
-        stderr_buffer: String::new(),
-        reported: std::collections::HashSet::new(),
-        summary: None,
-    }));
-    let read_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    let reader_state = Arc::clone(&state);
-    let reader_events = events.clone();
-    let catalog_owned = catalog.to_vec();
-    let mut reader = TestReader::new(Box::new(move |event| {
-        let mut state = reader_state.lock().expect("test state");
-        match event {
-            RawTestEvent::TestStart { index, name } => {
-                state.started.insert(index, name);
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestResult {
-                index,
-                name,
-                status,
-                duration_ns,
-                error,
-            } => {
-                state.started.remove(&index);
-                match status {
-                    RawTestStatus::Passed => state.counts.0 += 1,
-                    RawTestStatus::Failed => state.counts.1 += 1,
-                    RawTestStatus::Skipped => state.counts.2 += 1,
-                    RawTestStatus::Leaked => state.counts.3 += 1,
-                }
-                let matched = match_runner_name(&catalog_owned, &name);
-                if let Some(matched) = matched {
-                    state.reported.insert(matched.test_id.clone());
-                }
-                let failing =
-                    matches!(status, RawTestStatus::Failed | RawTestStatus::Leaked);
-                let tail = state.stderr_buffer.trim().to_string();
-                let message = if failing {
-                    if tail.is_empty() {
-                        error
-                    } else {
-                        Some(truncate_chars(&tail, 1200))
-                    }
-                } else {
-                    None
-                };
-                let _ = reader_events.send(RunnerEvent::TestResult {
-                    test_id: matched.map(|m| m.test_id.clone()),
-                    name: matched.map(|m| m.name.clone()).unwrap_or(name),
-                    status: match status {
-                        RawTestStatus::Passed => TestStatus::Passed,
-                        RawTestStatus::Failed => TestStatus::Failed,
-                        RawTestStatus::Skipped => TestStatus::Skipped,
-                        RawTestStatus::Leaked => TestStatus::Leaked,
-                    },
-                    duration_ms: duration_ns / 1_000_000.0,
-                    message,
-                });
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestSummary {
-                passed,
-                failed,
-                skipped,
-                leaked,
-            } => {
-                state.summary = Some((passed, failed, skipped, leaked));
-            }
-        }
-    }));
-
-    let stderr_state = Arc::clone(&state);
-    let execution = supervisor::run(
-        &executable.to_string_lossy(),
-        &[],
-        RunOptions {
-            cwd: session.root.join("src"),
-            limits: ProcessLimits::for_test_runner(settings.timeout_ms),
-            cancel: cancel.clone(),
-            probe_fd: true,
+    test_run::run(
+        TestRun {
+            session,
+            settings,
+            catalog,
+            command: executable.to_string_lossy().into_owned(),
+            args: Vec::new(),
             env: Vec::new(),
-            sandbox: session.program_sandbox(settings),
-            callbacks: StreamCallbacks {
-                stdout: None,
-                stderr: Some(Box::new(move |chunk: &str| {
-                    stderr_state
-                        .lock()
-                        .expect("test stderr")
-                        .stderr_buffer
-                        .push_str(chunk);
-                })),
-                probe: Some(Box::new({
-                    let error = Arc::clone(&read_error);
-                    move |chunk: &[u8]| {
-                        reader.push(chunk);
-                        if let Some(message) = reader.error.clone() {
-                            error.lock().expect("read error").get_or_insert(message);
-                        }
-                    }
-                })),
-                probe_capped: None,
-                quiet: None,
-            },
+            matching: match_runner_name,
         },
+        cancel,
+        events,
     )
     .await;
-    if execution.cancelled || cancel.is_cancelled() {
-        return;
-    }
-    let mut state = state.lock().expect("test state");
-    let started: Vec<String> = state.started.values().cloned().collect();
-    let state = &mut *state;
-    state.counts.1 += report_aborted_tests(
-        started,
-        &mut state.stderr_buffer,
-        &execution.stderr,
-        execution.timed_out,
-        events,
-        &|name| match_runner_name(catalog, name).map(|c| (c.test_id.clone(), c.name.clone())),
-        &mut state.reported,
-    );
-    if execution.timed_out {
-        state.counts.1 += crate::languages::common::report_timed_out_remainder(
-            catalog,
-            &mut state.reported,
-            events,
-        );
-    }
-    if let Some(limit) = execution.limit {
-        // Stopped at a limit: what the runner summed up so far is not the
-        // run's result.
-        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
-        state.summary = None;
-    }
-    if let Some(message) = read_error.lock().expect("read error").clone() {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: format!("test channel error: {message}\n"),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    let (passed, failed, skipped, leaked) = state.summary.unwrap_or(state.counts);
-    let _ = events.send(RunnerEvent::TestSummary {
-        passed,
-        failed,
-        skipped,
-        leaked,
-        duration_ms: execution.duration_ms,
-    });
 }
 
 #[cfg(test)]
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
     use crate::languages::whole_run::whole_run;
-    use crate::protocol::Language;
+    use crate::protocol::{Language, TestStatus};
 
     #[tokio::test]
     async fn files_in_folders_find_the_runtime() {
@@ -805,5 +653,47 @@ mod whole_run_tests {
         assert_eq!(run.values["doubled"], [("10".to_string(), 1)]);
         assert_eq!(run.values["sum"], [("10".to_string(), 1)]);
         assert!(run.printed.contains(&("added\n".to_string(), Some(("src/utils/math.zig".to_string(), 5)))), "{:?}", run.printed);
+    }
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let source = r#"const std = @import("std");
+pub fn main() void {}
+test "a passes" {}
+test "b says" {
+    try std.testing.expectEqual(@as(u8, 3), 4);
+}
+test "c is quiet" {
+    return error.Quiet;
+}
+test "d panics" {
+    @panic("boom");
+}
+test "e says" {
+    try std.testing.expectEqual(@as(u8, 5), 6);
+}
+test "f ends it" {
+    std.process.exit(0);
+}
+test "g passes and prints" {
+    std.debug.print("not for h\n", .{});
+}
+test "h is quiet" {
+    return error.Last;
+}
+"#;
+        let run = whole_run(Language::Zig, &[("main.zig", source)]).await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((2, 6, 0)), "{:#?}", run.tests);
+        assert_eq!(run.test("a passes").0, TestStatus::Passed);
+        assert_eq!(run.test("b says"), (TestStatus::Failed, "expected 3, found 4".into()));
+        assert_eq!(run.test("c is quiet"), (TestStatus::Failed, "Quiet".into()));
+        let (status, message) = run.test("d panics");
+        assert!(status == TestStatus::Failed && message.contains("boom") && !message.contains("expected"), "{message}");
+        assert_eq!(run.test("e says"), (TestStatus::Failed, "expected 5, found 6".into()));
+        let (status, message) = run.test("f ends it");
+        assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
+        assert_eq!(run.test("g passes and prints").0, TestStatus::Passed);
+        assert_eq!(run.test("h is quiet"), (TestStatus::Failed, "Last".into()));
     }
 }

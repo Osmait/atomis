@@ -16,8 +16,8 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
-    ExecuteConfig, InstrumentConfig,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, how_it_ended, instrument_files, report_limit_remainder,
+    report_not_run, report_timed_out_remainder, truncate_chars, ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
 
@@ -49,7 +49,91 @@ const LDFLAGS: &str = "-ldflags=-s -w";
 /// `go test` for the visible source, started with the run rather than after
 /// it: it reads only `src/`, so it can build and run while the program is
 /// instrumented, compiled and executed. Killed if the run ends early.
-struct TestRun(tokio::task::JoinHandle<supervisor::ProcessResult>);
+struct TestRun(tokio::task::JoinHandle<GoTests>);
+
+/// The test binary's run, or its runs: see `run_test_binary`.
+struct GoTests {
+    /// The output of all of them, and the end of the last.
+    execution: supervisor::ProcessResult,
+    /// The last one went through all its tests.
+    finished: bool,
+}
+
+impl From<supervisor::ProcessResult> for GoTests {
+    fn from(execution: supervisor::ProcessResult) -> Self {
+        GoTests { finished: went_through_its_tests(&execution.stdout), execution }
+    }
+}
+
+/// Whether the binary wrote its last line, `PASS` or `FAIL`. One that a test
+/// ended (a panic, `os.Exit`, `log.Fatal`) does not get to it.
+fn went_through_its_tests(stdout: &str) -> bool {
+    go_test_events(stdout).any(|event| {
+        event.get("Test").is_none()
+            && matches!(event.get("Output").and_then(Value::as_str).map(str::trim), Some("PASS" | "FAIL"))
+    })
+}
+
+/// Whether the tests were built and started, with a result or without one (a
+/// `TestMain` that exits).
+fn tests_began(stdout: &str) -> bool {
+    let has = |action: &str| go_test_events(stdout).any(|event| event.get("Action").and_then(Value::as_str) == Some(action));
+    has("start") && !has("build-fail")
+}
+
+fn go_test_events(stdout: &str) -> impl Iterator<Item = Value> + '_ {
+    stdout.lines().filter(|line| line.starts_with('{')).filter_map(|line| serde_json::from_str(line).ok())
+}
+
+/// Runs the test binary under test2json. All its tests are in one process,
+/// so one that panics or exits takes the ones after it along: the binary is
+/// then run again without the tests that have a result, until all have one.
+/// Each time there is at least one more, the one that ended it.
+async fn run_test_binary(
+    test2json: &str,
+    binary: &std::path::Path,
+    timeout_ms: u64,
+    options: impl Fn(u64) -> RunOptions<'static>,
+) -> GoTests {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut told = std::collections::BTreeSet::new();
+    let mut whole: Option<supervisor::ProcessResult> = None;
+    loop {
+        let mut args: Vec<String> = vec![
+            // -t: timestamps, which carry each test's elapsed time.
+            "-t".into(),
+            binary.to_string_lossy().into_owned(),
+            "-test.v=test2json".into(),
+            "-test.count=1".into(),
+            "-test.paniconexit0".into(),
+        ];
+        if !told.is_empty() {
+            let names: Vec<&str> = told.iter().map(String::as_str).collect();
+            args.push(format!("-test.skip=^({})$", names.join("|")));
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut last = supervisor::run(test2json, &args, options(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))).await;
+        let before = told.len();
+        // Identifiers of Go: nothing in them has a meaning in a pattern.
+        told.extend(go_test_events(&last.stdout).filter_map(|event| {
+            let ended = matches!(event.get("Action")?.as_str()?, "pass" | "fail" | "skip");
+            let name = event.get("Test")?.as_str()?;
+            (ended && !name.contains('/')).then(|| name.to_string())
+        }));
+        let finished = went_through_its_tests(&last.stdout);
+        let stopped = last.timed_out || last.cancelled || last.limit.is_some();
+        let more = !finished && !stopped && told.len() > before && std::time::Instant::now() < deadline;
+        if let Some(whole) = whole {
+            last.stdout.insert_str(0, &whole.stdout);
+            last.stderr.insert_str(0, &whole.stderr);
+            last.duration_ms += whole.duration_ms;
+        }
+        if !more {
+            return GoTests { execution: last, finished };
+        }
+        whole = Some(last);
+    }
+}
 
 impl Drop for TestRun {
     fn drop(&mut self) {
@@ -104,7 +188,8 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
                 &["test".into(), "-json".into(), "-count=1".into(), "-vet=off".into(), LDFLAGS.into(), "./src".into()],
                 options(run_sandbox, root.clone()),
             )
-            .await;
+            .await
+            .into();
         };
         let binary = root.join("target").join("atomis-go.test");
         // `go test -c` with nothing to build succeeds without writing a
@@ -115,7 +200,8 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
                     exit_code: Some(1),
                     stderr: format!("could not clear the previous test binary: {error}"),
                     ..Default::default()
-                };
+                }
+                .into();
             }
             _ => {}
         }
@@ -134,21 +220,14 @@ fn start_tests(session: &Session, settings: &SessionSettings, cancel: &Cancellat
         )
         .await;
         if compile.exit_code != Some(0) || !binary.exists() {
-            return compile;
+            return compile.into();
         }
-        supervisor::run(
-            &test2json.to_string_lossy(),
-            &[
-                // -t: timestamps, which carry each test's elapsed time.
-                "-t".into(),
-                binary.to_string_lossy().into_owned(),
-                "-test.v=test2json".into(),
-                "-test.count=1".into(),
-                "-test.paniconexit0".into(),
-            ],
-            // `go test` runs a package's tests in its own directory.
-            options(run_sandbox, root.join("src")),
-        )
+        // `go test` runs a package's tests in its own directory.
+        run_test_binary(&test2json.to_string_lossy(), &binary, timeout, |timeout_ms| {
+            let mut options = options(run_sandbox.clone(), root.join("src"));
+            options.limits.timeout_ms = timeout_ms;
+            options
+        })
         .await
     }))
 }
@@ -533,7 +612,7 @@ async fn run_tests(
         return;
     }
     let _ = events.send(RunnerEvent::State(RunState::Testing));
-    let Ok(execution) = (&mut tests.0).await else {
+    let Ok(GoTests { execution, finished }) = (&mut tests.0).await else {
         return;
     };
     if execution.cancelled || cancel.is_cancelled() {
@@ -556,7 +635,8 @@ async fn run_tests(
         if diagnostics.is_empty() {
             let _ = events.send(RunnerEvent::Output {
                 stream: Stream::Stderr,
-                chunk: execution.stderr.clone(),
+                // What the tests wrote is in the events.
+                chunk: format!("{}{joined_output}", execution.stderr),
                 category: OutputCategory::Error,
                 source_location: None,
             });
@@ -570,7 +650,9 @@ async fn run_tests(
     let mut counts = (0u32, 0u32, 0u32);
     let mut reported = std::collections::HashSet::new();
     for result in &results {
+        // A part of a test (`t.Run`) is told and is not one more test.
         match result.status {
+            _ if result.name.contains('/') => {}
             TestStatus::Passed => counts.0 += 1,
             TestStatus::Failed => counts.1 += 1,
             _ => counts.2 += 1,
@@ -582,7 +664,7 @@ async fn run_tests(
             let parent = result.name.split('/').next().unwrap_or(&result.name);
             catalog.iter().find(|c| c.name == parent)
         });
-        if let Some(matched) = matched {
+        if let Some(matched) = matched.filter(|m| m.name == result.name) {
             reported.insert(matched.test_id.clone());
         }
         let _ = events.send(RunnerEvent::TestResult {
@@ -594,19 +676,17 @@ async fn run_tests(
         });
     }
     if execution.timed_out {
-        for test in catalog {
-            if reported.contains(&test.test_id) {
-                continue;
-            }
-            counts.1 += 1;
-            let _ = events.send(RunnerEvent::TestResult {
-                test_id: Some(test.test_id.clone()),
-                name: test.name.clone(),
-                status: TestStatus::TimedOut,
-                duration_ms: 0.0,
-                message: None,
-            });
-        }
+        counts.1 += report_timed_out_remainder(catalog, &mut reported, events);
+    } else if let Some(limit) = execution.limit {
+        counts.1 += report_limit_remainder(limit, catalog, &mut reported, events);
+    } else if finished {
+        // A file that is not of this system, or a function that only looks
+        // like a test.
+        let why = "not run: this test is not one of those that were built";
+        counts.2 += report_not_run(catalog, &mut reported, events, TestStatus::Skipped, why);
+    } else if tests_began(&execution.stdout) {
+        let why = format!("not run: the process of the tests ended before this test ({})", how_it_ended(&execution));
+        counts.1 += report_not_run(catalog, &mut reported, events, TestStatus::Failed, &why);
     }
     let _ = events.send(RunnerEvent::TestSummary {
         passed: counts.0,
@@ -698,5 +778,75 @@ mod diagnostic_tests {
         assert_eq!(diagnostics.len(), 2);
         assert_eq!(diagnostics[0].message, "not enough return values\n\thave (number)\n\twant (int, error)");
         assert_eq!(diagnostics[1].message, "undefined: nope");
+    }
+}
+
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::whole_run;
+    use crate::protocol::{Language, TestStatus};
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let source = r#"package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestA(t *testing.T) {}
+func TestPanics(t *testing.T) { var m map[string]int; m["a"] = 1 }
+func TestExits(t *testing.T) { println("last words"); os.Exit(1) }
+func TestWaits(t *testing.T) { t.Parallel() }
+func TestParts(t *testing.T) {
+	t.Run("one", func(t *testing.T) {})
+	t.Run("two", func(t *testing.T) {})
+}
+func TestFails(t *testing.T) { t.Fatal("no") }
+func TestLast(t *testing.T) { t.Skip("later") }
+"#;
+        let run = whole_run(Language::Go, &[("main.go", "package main\n\nfunc main() {}\n"), ("main_test.go", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        run.every_test_has_a_result();
+        // The parts of a test are not tests of their own in the count.
+        assert_eq!(run.summary, Some((3, 3, 1)), "{:#?}", run.tests);
+        let (status, message) = run.test("TestPanics");
+        assert!(status == TestStatus::Failed && message.contains("assignment to entry in nil map"), "{message}");
+        let (status, message) = run.test("TestExits");
+        assert!(status == TestStatus::Failed && message.contains("last words"), "{message}");
+        assert_eq!(run.test("TestWaits").0, TestStatus::Passed);
+        assert_eq!(run.test("TestParts").0, TestStatus::Passed);
+        assert_eq!(run.test("TestFails").0, TestStatus::Failed);
+        assert_eq!(run.test("TestLast").0, TestStatus::Skipped);
+    }
+
+    /// What this system does not build is not a failure, and is not hidden.
+    #[tokio::test]
+    async fn a_test_that_is_not_built_says_so() {
+        let run = whole_run(
+            Language::Go,
+            &[
+                ("main.go", "package main\n\nfunc main() {}\n"),
+                ("a_test.go", "package main\n\nimport \"testing\"\n\nfunc TestHere(t *testing.T) {}\n"),
+                ("b_plan9_test.go", "package main\n\nimport \"testing\"\n\nfunc TestElsewhere(t *testing.T) {}\n"),
+            ],
+        )
+        .await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((1, 0, 1)), "{:#?}", run.tests);
+        let (status, message) = run.test("TestElsewhere");
+        assert!(status == TestStatus::Skipped && message.starts_with("not run"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn tests_that_did_not_begin_say_so() {
+        let source = "package main\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { panic(\"no tests today\") }\nfunc TestA(t *testing.T) {}\nfunc TestB(t *testing.T) {}\n";
+        let run = whole_run(Language::Go, &[("main.go", "package main\n\nfunc main() {}\n"), ("main_test.go", source)]).await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((0, 2, 0)), "{:#?}", run.tests);
+        assert!(run.test("TestB").1.starts_with("not run"), "{:#?}", run.tests);
+        assert!(run.output.contains("no tests today"), "{}", run.output);
     }
 }

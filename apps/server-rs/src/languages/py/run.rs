@@ -2,22 +2,17 @@
 //! run `python3 -u generated/main.py` with the sitecustomize runtime on
 //! PYTHONPATH, tests via the custom stdlib runner emitting NDJSON on fd 3.
 
-use std::sync::{Arc, Mutex as StdMutex};
-
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
 use crate::languages::packs;
+use crate::languages::test_run::{self, TestRun};
 use crate::protocol::{
-    AppDiagnostic, Language, OutputCategory, RunResult, RunState, Severity, Stream, TestCase,
-    TestStatus,
+    AppDiagnostic, Language, RunResult, RunState, Severity, TestCase,
 };
 use crate::domain::session::{Session, SessionSettings, Snapshot};
-use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
-use crate::languages::common::report_aborted_tests;
 use crate::languages::common::{
-    classify_execution, execute_program, instrument_files, truncate_chars, ExecuteConfig,
+    classify_execution, execute_program, instrument_files, ExecuteConfig,
     InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -312,88 +307,6 @@ async fn run_tests(
     cancel: &CancellationToken,
     events: &Events,
 ) {
-    if catalog.is_empty() || cancel.is_cancelled() {
-        return;
-    }
-    let _ = events.send(RunnerEvent::State(RunState::Testing));
-
-    struct TestState {
-        started: std::collections::HashMap<u32, String>,
-        counts: (u32, u32, u32),
-        stderr_buffer: String,
-        reported: std::collections::HashSet<String>,
-        summary: Option<(u32, u32, u32)>,
-    }
-    let state = Arc::new(StdMutex::new(TestState {
-        started: std::collections::HashMap::new(),
-        counts: (0, 0, 0),
-        stderr_buffer: String::new(),
-        reported: std::collections::HashSet::new(),
-        summary: None,
-    }));
-
-    let reader_state = Arc::clone(&state);
-    let reader_events = events.clone();
-    let catalog_owned = catalog.to_vec();
-    let mut reader = TestReader::new(Box::new(move |event| {
-        let mut state = reader_state.lock().expect("py test state");
-        match event {
-            RawTestEvent::TestStart { index, name } => {
-                state.started.insert(index, name);
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestResult {
-                index,
-                name,
-                status,
-                duration_ns,
-                error,
-            } => {
-                state.started.remove(&index);
-                let status = match status {
-                    RawTestStatus::Passed => TestStatus::Passed,
-                    RawTestStatus::Skipped => TestStatus::Skipped,
-                    _ => TestStatus::Failed,
-                };
-                match status {
-                    TestStatus::Passed => state.counts.0 += 1,
-                    TestStatus::Failed => state.counts.1 += 1,
-                    _ => state.counts.2 += 1,
-                }
-                let matched = match_py_test_name(&catalog_owned, &name);
-                if let Some(matched) = matched {
-                    state.reported.insert(matched.test_id.clone());
-                }
-                let tail = state.stderr_buffer.trim().to_string();
-                let message = if status == TestStatus::Failed {
-                    if tail.is_empty() {
-                        error
-                    } else {
-                        Some(truncate_chars(&tail, 1200))
-                    }
-                } else {
-                    None
-                };
-                let _ = reader_events.send(RunnerEvent::TestResult {
-                    test_id: matched.map(|m| m.test_id.clone()),
-                    name: matched.map(|m| m.name.clone()).unwrap_or(name),
-                    status,
-                    duration_ms: duration_ns / 1_000_000.0,
-                    message,
-                });
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestSummary {
-                passed,
-                failed,
-                skipped,
-                ..
-            } => {
-                state.summary = Some((passed, failed, skipped));
-            }
-        }
-    }));
-
     let runner = packs::project_root().join("python/test-runner/atomis_test_runner.py");
     let mut args: Vec<String> = vec!["-u".into(), runner.to_string_lossy().into_owned()];
     let mut seen = std::collections::HashSet::new();
@@ -403,93 +316,20 @@ async fn run_tests(
             args.push(path);
         }
     }
-    let stderr_state = Arc::clone(&state);
-    let execution = {
-        let reader_ref = &mut reader;
-        supervisor::run(
-            &python_command(&session.root),
-            &args,
-            RunOptions {
-                cwd: session.root.join("src"),
-                limits: ProcessLimits::for_test_runner(settings.timeout_ms),
-                cancel: cancel.clone(),
-                probe_fd: true,
-                env: py_env(&session.root, false),
-                sandbox: session.program_sandbox(settings),
-                callbacks: StreamCallbacks {
-                    stdout: None,
-                    stderr: Some(Box::new(move |chunk: &str| {
-                        stderr_state
-                            .lock()
-                            .expect("py stderr")
-                            .stderr_buffer
-                            .push_str(chunk);
-                    })),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
-                    probe_capped: None,
-                    quiet: None,
-                },
-            },
-        )
-        .await
-    };
-    reader.end();
-    let read_error = reader.error.clone();
-    if execution.cancelled || cancel.is_cancelled() {
-        return;
-    }
-    let mut state = state.lock().expect("py test state");
-    let started: Vec<String> = state.started.values().cloned().collect();
-    let state = &mut *state;
-    state.counts.1 += report_aborted_tests(
-        started,
-        &mut state.stderr_buffer,
-        &execution.stderr,
-        execution.timed_out,
-        events,
-        &|name| match_py_test_name(catalog, name).map(|c| (c.test_id.clone(), c.name.clone())),
-        &mut state.reported,
-    );
-    if execution.timed_out {
-        state.counts.1 += crate::languages::common::report_timed_out_remainder(
+    test_run::run(
+        TestRun {
+            session,
+            settings,
             catalog,
-            &mut state.reported,
-            events,
-        );
-    }
-    if let Some(limit) = execution.limit {
-        // Stopped at a limit: what the runner summed up so far is not the
-        // run's result.
-        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
-        state.summary = None;
-    }
-    if state.summary.is_none()
-        && execution.exit_code != Some(0)
-        && !state.stderr_buffer.trim().is_empty()
-    {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: state.stderr_buffer.clone(),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    if let Some(message) = read_error {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: format!("test channel error: {message}\n"),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    let (passed, failed, skipped) = state.summary.unwrap_or(state.counts);
-    let _ = events.send(RunnerEvent::TestSummary {
-        passed,
-        failed,
-        skipped,
-        leaked: 0,
-        duration_ms: execution.duration_ms,
-    });
+            command: python_command(&session.root),
+            args,
+            env: py_env(&session.root, false),
+            matching: match_py_test_name,
+        },
+        cancel,
+        events,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -665,4 +505,52 @@ def test_never():\n    pass\n"
         assert_eq!(summary, Some((0, 2)));
     }
 
+}
+
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::whole_run;
+    use crate::protocol::{Language, TestStatus};
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let source = r#"import os, sys
+import unittest
+
+def test_a_passes(): pass
+def test_b_says():
+    print("from b", file=sys.stderr)
+    assert 1 == 2
+def test_c_ends_it(): os._exit(0)
+def test_d_quiet(): sys.exit(4)
+
+class Shared(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): cls.value = 7
+    def test_e_ends_it(self):
+        print("last words", file=sys.stderr)
+        os._exit(3)
+    def test_f_uses_it(self): self.assertEqual(self.value, 7)
+
+def test_g_fails(): raise ValueError("g")
+"#;
+        let run = whole_run(Language::Py, &[("main.py", "x = 1\n"), ("test_main.py", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((2, 5, 0)), "{:#?}", run.tests);
+        assert_eq!(run.test("test_a_passes").0, TestStatus::Passed);
+        let (status, message) = run.test("test_b_says");
+        assert!(status == TestStatus::Failed && message.starts_with("from b") && message.ends_with("AssertionError"), "{message}");
+        let (status, message) = run.test("test_c_ends_it");
+        assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
+        assert_eq!(run.test("test_d_quiet"), (TestStatus::Failed, "SystemExit(4)".into()));
+        assert_eq!(
+            run.test("Shared.test_e_ends_it"),
+            (TestStatus::Failed, "last words\nthe process ended while this test ran (exit code 3)".into())
+        );
+        assert_eq!(run.test("Shared.test_f_uses_it").0, TestStatus::Passed);
+        let (_, message) = run.test("test_g_fails");
+        assert!(message.ends_with("ValueError: g") && !message.contains("last words"), "{message}");
+    }
 }

@@ -48,6 +48,8 @@ on the existing socket. It reopens each live model with its latest text.
 
 `test.catalog` lists every `test "…"` and `test decl {` block discovered by regex over the visible sources, with a stable `testId` (`path:line`) and 1-based positions. During the `testing` run state each executed test produces `test.result` with `status` (`passed`, `failed`, `skipped`, `leaked`, `timed_out`), its duration in milliseconds and, for failures, a bounded `message` taken from the runner error name and correlated stderr. `test.summary` closes the phase with aggregate counts and the total duration. Results reference catalog entries by `testId` when the runner-qualified name (`src.file.test.title`) can be mapped back; unmatched results keep only the raw name.
 
+In Zig, Go, Rust, Python and TypeScript every entry of the catalog gets a result. One that did not run says so in its `message` (`not run: …`): it is `failed` when the process of the tests ended before it, and `skipped` when it was not built or its group is skipped. In Go the parts of a test (`TestA/part`) are sent with the `testId` of their test and are not counted in the summary.
+
 Rust maps libtest results by crate and module path. Tests declared on the
 same line use a column suffix to disambiguate their IDs. When `lib.rs` is
 present, Cargo builds separate test binaries for the library and the

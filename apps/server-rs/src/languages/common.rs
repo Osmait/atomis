@@ -1127,6 +1127,42 @@ pub fn report_timed_out_remainder(
     reported
 }
 
+/// Gives every test of the catalog that has no result one with this status
+/// and the reason: a row without a result, beside a green summary, looks
+/// like a test that passed. Returns how many it sent.
+pub fn report_not_run(
+    catalog: &[crate::protocol::TestCase],
+    reported_ids: &mut std::collections::HashSet<String>,
+    events: &Events,
+    status: TestStatus,
+    why: &str,
+) -> u32 {
+    let mut reported = 0;
+    for test in catalog {
+        if !reported_ids.insert(test.test_id.clone()) {
+            continue;
+        }
+        reported += 1;
+        let _ = events.send(RunnerEvent::TestResult {
+            test_id: Some(test.test_id.clone()),
+            name: test.name.clone(),
+            status,
+            duration_ms: 0.0,
+            message: Some(why.to_string()),
+        });
+    }
+    reported
+}
+
+/// How a process ended, for a message: `exit code 3`, `signal SIGSEGV`.
+pub fn how_it_ended(result: &supervisor::ProcessResult) -> String {
+    match (&result.signal, result.exit_code) {
+        (Some(signal), _) => format!("signal {signal}"),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "no exit code".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod aborted_message_tests {
     use super::*;

@@ -98,3 +98,26 @@ pub(crate) async fn whole_run_with(language: Language, files: &[(&str, &str)], s
     let _ = std::fs::remove_dir_all(&root);
     run
 }
+
+impl WholeRun {
+    /// The status and the message of the one result the test of this name has.
+    pub fn test(&self, name: &str) -> (TestStatus, String) {
+        let found: Vec<_> = self.tests.iter().filter(|(_, test, ..)| test == name).collect();
+        assert_eq!(found.len(), 1, "results of {name}: {:#?}\n{}", self.tests, self.output);
+        (found[0].2, found[0].3.clone().unwrap_or_default())
+    }
+
+    /// Each test of the catalog has one result, there is no other, and the
+    /// summary counts them. A part of a test (`TestA/part` in Go) is told
+    /// beside its test and not counted.
+    pub fn every_test_has_a_result(&self) {
+        for test in &self.catalog {
+            let results = self.tests.iter().filter(|(id, name, ..)| id.as_deref() == Some(test.test_id.as_str()) && *name == test.name).count();
+            assert_eq!(results, 1, "results of {}: {:#?}\n{}", test.name, self.tests, self.output);
+        }
+        let whole = self.tests.iter().filter(|(_, name, ..)| !name.contains('/')).count();
+        assert_eq!(whole, self.catalog.len(), "{:#?}\n{}", self.tests, self.output);
+        let (passed, failed, skipped) = self.summary.expect("a summary");
+        assert_eq!(passed + failed + skipped, u32::try_from(whole).expect("few tests"), "{:?} {:#?}", self.summary, self.tests);
+    }
+}

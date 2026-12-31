@@ -18,8 +18,8 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
-    ExecuteConfig, InstrumentConfig,
+    crash_location, editor_columns, ColumnUnit, classify_execution, compile_failure_reason, dedupe_diagnostics, execute_program, how_it_ended, instrument_files,
+    report_limit_remainder, report_not_run, report_timed_out_remainder, tail_chars, truncate_chars, ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
 
@@ -476,22 +476,112 @@ pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<AppDiagnostic> {
 
 // ── libtest output (RustTestOutput.ts) ──
 
-struct LibtestLine {
-    name: String,
-    status: String,
+/// Reads the harness's output as it comes, and gives each test its status
+/// and how long it took. The harness writes `test name ... `, runs the test
+/// and then writes the status: what the test itself writes around the
+/// harness (a child process does) is between the two.
+#[derive(Default)]
+struct LibtestReader {
+    whole: String,
+    /// The bytes of `whole` that have been read.
+    read: usize,
+    /// Real result lines all precede the first failure-detail block; a block
+    /// REPLAYS captured stdout, and a test that printed such a line itself
+    /// must not mint phantom results.
+    in_failure_details: bool,
+    /// The test that has no status yet, and what its last line says.
+    open: Option<(String, String)>,
+    tests: Vec<LibtestResult>,
+    previous_ms: f64,
 }
 
-fn parse_libtest_line(line: &str) -> Option<LibtestLine> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        // `test boom - should panic ... ok` for a #[should_panic] test.
-        Regex::new(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:,.*)?$").expect("static")
-    });
-    let capture = re.captures(line.trim())?;
-    Some(LibtestLine {
-        name: capture.get(1)?.as_str().to_string(),
-        status: capture.get(2)?.as_str().to_string(),
-    })
+#[derive(Debug, Clone, PartialEq)]
+struct LibtestResult {
+    name: String,
+    status: TestStatus,
+    duration_ms: f64,
+    message: Option<String>,
+}
+
+fn libtest_status(rest: &str) -> Option<TestStatus> {
+    match rest.trim() {
+        "ok" => Some(TestStatus::Passed),
+        "FAILED" => Some(TestStatus::Failed),
+        rest if rest == "ignored" || rest.starts_with("ignored,") => Some(TestStatus::Skipped),
+        _ => None,
+    }
+}
+
+/// `test tests::adds ... ok` as its name and what follows, also for
+/// `test boom - should panic ... ok`.
+fn libtest_line(line: &str) -> Option<(&str, &str)> {
+    let (name, rest) = line.strip_prefix("test ")?.split_once(" ... ")?;
+    let name = name.strip_suffix(" - should panic").unwrap_or(name);
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some((name, rest))
+}
+
+impl LibtestReader {
+    fn push(&mut self, chunk: &str, now_ms: f64) {
+        self.whole.push_str(chunk);
+        while let Some(newline) = self.whole[self.read..].find('\n') {
+            let line = self.whole[self.read..self.read + newline].to_string();
+            self.read += newline + 1;
+            self.line(&line, now_ms);
+        }
+    }
+
+    fn line(&mut self, line: &str, now_ms: f64) {
+        if self.in_failure_details {
+            return;
+        }
+        if line.starts_with("---- ") && line.ends_with(" ----") {
+            self.in_failure_details = true;
+        } else if let Some((name, rest)) = libtest_line(line) {
+            self.close(now_ms);
+            match libtest_status(rest) {
+                Some(status) => self.result(name.to_string(), status, now_ms),
+                None => self.open = Some((name.to_string(), rest.to_string())),
+            }
+        } else if line == "failures:" || line.starts_with("test result: ") {
+            self.close(now_ms);
+        } else if let Some((_, last)) = &mut self.open {
+            if !line.is_empty() {
+                *last = line.to_string();
+            }
+        }
+    }
+
+    /// The harness went on after the open test: the status was the last
+    /// thing that it wrote for it, after the words of the test itself.
+    fn close(&mut self, now_ms: f64) {
+        if let Some((name, last)) = self.open.take() {
+            let failed = last.trim_end().ends_with("FAILED");
+            self.result(name, if failed { TestStatus::Failed } else { TestStatus::Passed }, now_ms);
+        }
+    }
+
+    fn result(&mut self, name: String, status: TestStatus, now_ms: f64) {
+        let duration_ms = (now_ms - self.previous_ms).max(0.0);
+        self.previous_ms = now_ms;
+        self.tests.push(LibtestResult { name, status, duration_ms, message: None });
+    }
+
+    /// The end of the process: whether the harness went through its list,
+    /// and if not, the test that was running.
+    fn end(&mut self) -> (bool, Option<String>) {
+        if self.whole.trim_end().lines().next_back().is_some_and(|line| line.starts_with("test result: ")) {
+            let mut messages = extract_failure_messages(&self.whole);
+            for test in &mut self.tests {
+                test.message = messages.remove(&test.name);
+            }
+            return (true, None);
+        }
+        let rest = self.whole[self.read..].to_string();
+        if !rest.is_empty() {
+            self.line(&rest, self.previous_ms);
+        }
+        (false, self.open.take().map(|(name, _)| name))
+    }
 }
 
 /// The panic's own report, from the last `thread '…' panicked at` header
@@ -553,12 +643,53 @@ fn defines_print_macro(files: &[crate::protocol::ProjectFile]) -> bool {
 
 #[cfg(test)]
 mod libtest_line_tests {
+    use super::*;
+
+    fn read(text: &str) -> (Vec<(String, TestStatus, Option<String>)>, bool, Option<String>) {
+        let mut reader = LibtestReader::default();
+        // Cut in the middle of the lines, as a pipe does.
+        let mut chars = text.chars().peekable();
+        while chars.peek().is_some() {
+            reader.push(&chars.by_ref().take(7).collect::<String>(), 0.0);
+        }
+        let (finished, open) = reader.end();
+        (reader.tests.into_iter().map(|t| (t.name, t.status, t.message)).collect(), finished, open)
+    }
+
     #[test]
     fn a_should_panic_test_gets_its_row() {
-        let line = super::parse_libtest_line("test tests::boom - should panic ... ok").expect("parsed");
-        assert_eq!((line.name.as_str(), line.status.as_str()), ("tests::boom", "ok"));
-        let plain = super::parse_libtest_line("test tests::adds ... FAILED").expect("parsed");
-        assert_eq!(plain.name, "tests::adds");
+        let (tests, ..) = read("test tests::boom - should panic ... ok\ntest tests::adds ... FAILED\ntest slow ... ignored, for later\n");
+        let seen: Vec<_> = tests.iter().map(|(name, status, _)| (name.as_str(), *status)).collect();
+        assert_eq!(
+            seen,
+            [("tests::boom", TestStatus::Passed), ("tests::adds", TestStatus::Failed), ("slow", TestStatus::Skipped)]
+        );
+    }
+
+    #[test]
+    fn what_a_child_writes_does_not_hide_the_status() {
+        let (tests, finished, open) = read(
+            "\nrunning 3 tests\ntest a ... of the child\nok\ntest b ... no line endFAILED\ntest c ... ok\n\nfailures:\n\n---- b stdout ----\ntest z ... ok\nwhy\n\n\nfailures:\n    b\n\ntest result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n",
+        );
+        assert_eq!(
+            tests,
+            [
+                ("a".into(), TestStatus::Passed, None),
+                ("b".into(), TestStatus::Failed, Some("test z ... ok\nwhy".into())),
+                ("c".into(), TestStatus::Passed, None)
+            ]
+        );
+        assert!(finished && open.is_none());
+    }
+
+    #[test]
+    fn the_test_that_ended_the_process_is_known() {
+        for last in ["test b ... ", "test b ... of the child\n", "test b ... of the child\nand more"] {
+            let (tests, finished, open) = read(&format!("running 2 tests\ntest a ... ok\n{last}"));
+            assert_eq!(tests.len(), 1, "{last:?}");
+            assert_eq!((finished, open.as_deref()), (false, Some("b")), "{last:?}");
+        }
+        assert_eq!(read("running 2 tests\n").1, false);
     }
 }
 
@@ -597,20 +728,6 @@ fn extract_failure_messages(stdout: &str) -> std::collections::HashMap<String, S
         index = cursor;
     }
     messages
-}
-
-fn parse_libtest_summary(stdout: &str) -> Option<(u32, u32, u32)> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?m)^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
-            .expect("static")
-    });
-    let capture = re.captures(stdout)?;
-    Some((
-        capture.get(1)?.as_str().parse().ok()?,
-        capture.get(2)?.as_str().parse().ok()?,
-        capture.get(3)?.as_str().parse().ok()?,
-    ))
 }
 
 fn find_test_executable(stdout: &str, target_name: &str) -> Option<String> {
@@ -956,18 +1073,19 @@ async fn run_tests(
         total.interrupted = total.interrupted.or(counts.interrupted);
     }
     // A module may belong to either crate. Wait for both harnesses before
-    // assigning failures to rows that a stopped process never reported.
-    if let Some(status) = total.interrupted {
-        for test in catalog.iter().map(|t| &t.case) {
-            if reported.contains(&test.test_id) { continue; }
-            total.failed += 1;
-            let _ = events.send(RunnerEvent::TestResult {
-                test_id: Some(test.test_id.clone()),
-                name: test.name.clone(),
-                status,
-                duration_ms: 0.0,
-                message: None,
-            });
+    // saying of a test that neither of them ran it.
+    let cases: Vec<TestCase> = catalog.iter().map(|t| t.case.clone()).collect();
+    match total.interrupted {
+        Some(Interrupted::TimedOut) => total.failed += report_timed_out_remainder(&cases, &mut reported, events),
+        Some(Interrupted::Limit(limit)) => total.failed += report_limit_remainder(limit, &cases, &mut reported, events),
+        Some(Interrupted::Ended(how)) => {
+            let why = format!("not run: the process of the tests ended before this test ({how})");
+            total.failed += report_not_run(&cases, &mut reported, events, TestStatus::Failed, &why);
+        }
+        None => {
+            // `#[cfg(...)]` of another system, or in a file that no `mod` names.
+            let why = "not run: this test is not one of those that were built";
+            total.skipped += report_not_run(&cases, &mut reported, events, TestStatus::Skipped, why);
         }
     }
     let _ = events.send(RunnerEvent::TestSummary {
@@ -976,15 +1094,27 @@ async fn run_tests(
     });
 }
 
+/// Why there can be tests without a result.
+enum Interrupted {
+    TimedOut,
+    Limit(&'static str),
+    /// How the process ended.
+    Ended(String),
+}
+
 #[derive(Default)]
 struct TestCounts {
     passed: u32,
     failed: u32,
     skipped: u32,
     duration_ms: f64,
-    interrupted: Option<TestStatus>,
+    interrupted: Option<Interrupted>,
 }
 
+/// Runs one test binary. All its tests are in one process, so one that ends
+/// it (`process::exit`, a stack that overflows, an abort) takes the ones
+/// after it along: the binary is then run again without the tests that are
+/// done. The ones that failed are not: the harness says why only at its end.
 async fn run_harness(
     session: &Session,
     settings: &SessionSettings,
@@ -994,117 +1124,107 @@ async fn run_harness(
     events: &Events,
     reported: &mut std::collections::HashSet<String>,
 ) -> Option<TestCounts> {
-    let started = Instant::now();
-    let arrivals: std::sync::Mutex<Vec<(String, String, f64)>> = std::sync::Mutex::new(Vec::new());
-    let mut full_stdout = String::new();
-    let execution = {
-        let arrivals = &arrivals;
-        let full = &mut full_stdout;
-        let mut buffer = String::new();
-        // Real `test name ... ok` lines all precede the first failure-detail
-        // block; a block REPLAYS captured stdout, and a test that printed
-        // such a line itself (a spawned thread escapes libtest's capture)
-        // must not mint phantom results.
-        let mut in_failure_details = false;
-        supervisor::run(
-            executable,
-            &["--test-threads=1".into()],
-            RunOptions {
-                cwd: session.root.join("src"),
-                limits: ProcessLimits::new(
-                    settings.timeout_ms.max(3000),
-                    1024 * 1024,
-                    512 * 1024,
-                ),
-                cancel: cancel.clone(),
-                probe_fd: false,
-                env: Vec::new(),
-                sandbox: session.program_sandbox(settings),
-                callbacks: StreamCallbacks {
-                    stdout: Some(Box::new(move |chunk: &str| {
-                        full.push_str(chunk);
-                        buffer.push_str(chunk);
-                        while let Some(newline) = buffer.find('\n') {
-                            let line: String = buffer.drain(..=newline).collect();
-                            let line = line.trim_end_matches('\n');
-                            if line.starts_with("---- ") && line.ends_with(" ----") {
-                                in_failure_details = true;
-                            }
-                            if in_failure_details {
-                                continue;
-                            }
-                            if let Some(parsed) = parse_libtest_line(line) {
-                                arrivals.lock().expect("arrivals").push((
-                                    parsed.name,
-                                    parsed.status,
-                                    started.elapsed().as_secs_f64() * 1000.0,
-                                ));
-                            }
-                        }
-                    })),
-                    stderr: None,
-                    probe: None,
-                    probe_capped: None,
-                    quiet: None,
+    let timeout_ms = settings.timeout_ms.max(3000);
+    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut results: Vec<LibtestResult> = Vec::new();
+    let mut counts = TestCounts::default();
+    let mut args: Vec<String> = vec!["--test-threads=1".into(), "--exact".into()];
+    loop {
+        let started = Instant::now();
+        let mut reader = LibtestReader::default();
+        let left = deadline.saturating_duration_since(started);
+        let execution = {
+            let reader = &mut reader;
+            supervisor::run(
+                executable,
+                &args,
+                RunOptions {
+                    cwd: session.root.join("src"),
+                    limits: ProcessLimits::new(
+                        u64::try_from(left.as_millis()).unwrap_or(timeout_ms).max(1),
+                        1024 * 1024,
+                        512 * 1024,
+                    ),
+                    cancel: cancel.clone(),
+                    probe_fd: false,
+                    env: Vec::new(),
+                    sandbox: session.program_sandbox(settings),
+                    callbacks: StreamCallbacks {
+                        stdout: Some(Box::new(move |chunk: &str| {
+                            reader.push(chunk, started.elapsed().as_secs_f64() * 1000.0);
+                        })),
+                        stderr: None,
+                        probe: None,
+                        probe_capped: None,
+                        quiet: None,
+                    },
                 },
-            },
-        )
-        .await
-    };
-    if execution.cancelled || cancel.is_cancelled() {
-        return None;
+            )
+            .await
+        };
+        if execution.cancelled || cancel.is_cancelled() {
+            return None;
+        }
+        counts.duration_ms += execution.duration_ms;
+        let (finished, open) = reader.end();
+        for test in reader.tests {
+            if test.status != TestStatus::Failed {
+                args.extend(["--skip".to_string(), test.name.clone()]);
+            }
+            match results.iter_mut().find(|known| known.name == test.name) {
+                // Failed before, and run again for its message.
+                Some(known) => known.message = known.message.take().or(test.message),
+                None => results.push(test),
+            }
+        }
+        if finished {
+            break;
+        }
+        counts.interrupted = Some(if execution.timed_out {
+            Interrupted::TimedOut
+        } else if let Some(limit) = execution.limit {
+            Interrupted::Limit(limit)
+        } else {
+            Interrupted::Ended(how_it_ended(&execution))
+        });
+        let (Some(name), Some(Interrupted::Ended(how))) = (open, &counts.interrupted) else { break };
+        let ended = format!("the process ended while this test ran ({how})");
+        let said = tail_chars(execution.stderr.trim(), 1200);
+        args.extend(["--skip".to_string(), name.clone()]);
+        let message = Some(if said.is_empty() { ended } else { format!("{said}\n{ended}") });
+        match results.iter_mut().find(|known| known.name == name) {
+            Some(known) => known.message = message,
+            None => results.push(LibtestResult {
+                name,
+                status: TestStatus::Failed,
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0 - reader.previous_ms,
+                message,
+            }),
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        counts.interrupted = None;
     }
-    let messages = extract_failure_messages(&full_stdout);
-    let mut previous = 0.0f64;
-    let mut counts = (0u32, 0u32, 0u32); // passed, failed, skipped
-    for (name, status, at) in arrivals.lock().expect("arrivals").iter() {
-        let matched = match_rust_test_name(catalog, name, library, reported);
+    for test in results {
+        match test.status {
+            TestStatus::Passed => counts.passed += 1,
+            TestStatus::Skipped => counts.skipped += 1,
+            _ => counts.failed += 1,
+        }
+        let matched = match_rust_test_name(catalog, &test.name, library, reported);
         if let Some(matched) = matched {
             reported.insert(matched.test_id.clone());
         }
-        let test_status = match status.as_str() {
-            "ok" => {
-                counts.0 += 1;
-                TestStatus::Passed
-            }
-            "ignored" => {
-                counts.2 += 1;
-                TestStatus::Skipped
-            }
-            _ => {
-                counts.1 += 1;
-                TestStatus::Failed
-            }
-        };
-        let message = if test_status == TestStatus::Failed {
-            messages.get(name).cloned()
-        } else {
-            None
-        };
         let _ = events.send(RunnerEvent::TestResult {
             test_id: matched.map(|m| m.test_id.clone()),
-            name: matched.map(|m| m.name.clone()).unwrap_or_else(|| name.clone()),
-            status: test_status,
-            duration_ms: (at - previous).max(0.0),
-            message,
+            name: matched.map_or(test.name, |m| m.name.clone()),
+            status: test.status,
+            duration_ms: test.duration_ms,
+            message: test.message,
         });
-        previous = *at;
     }
-    let summary = parse_libtest_summary(&full_stdout);
-    Some(TestCounts {
-        passed: summary.map(|s| s.0).unwrap_or(counts.0),
-        failed: match summary {
-            Some(s) if !execution.timed_out => s.1,
-            _ => counts.1,
-        },
-        skipped: summary.map(|s| s.2).unwrap_or(counts.2),
-        duration_ms: execution.duration_ms,
-        interrupted: if execution.timed_out {
-            Some(TestStatus::TimedOut)
-        } else {
-            execution.exit_code.is_none().then_some(TestStatus::Failed)
-        },
-    })
+    Some(counts)
 }
 
 #[cfg(test)]
@@ -1240,5 +1360,55 @@ mod panic_report_tests {
         assert!(super::panic_report(quoting).starts_with("thread 'main' panicked at src/main.rs:3:5"));
         // Nothing panicked: ordinary stderr is not a crash location.
         assert_eq!(super::panic_report("see src/main.rs:1:1\nAborted\n"), "");
+    }
+}
+
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::whole_run;
+    use crate::protocol::{Language, TestStatus};
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let source = r#"fn main() {}
+
+#[test]
+fn a_passes() {}
+#[test]
+fn b_fails() { assert_eq!(1, 2, "from b"); }
+#[test]
+fn c_has_a_child() { std::process::Command::new("echo").arg("of the child").status().unwrap(); }
+#[test]
+fn d_ends_it() { std::process::exit(0); }
+#[test]
+fn e_overflows() {
+    fn deep(n: u64) -> u64 { let a = [n; 64]; if n == u64::MAX { 0 } else { deep(n + 1) + a[3] } }
+    println!("{}", deep(0));
+}
+#[test]
+#[should_panic]
+fn f_panics() { panic!("as it must") }
+#[test]
+fn g_fails() { panic!("from g") }
+#[test]
+#[ignore]
+fn h_waits() {}
+"#;
+        let run = whole_run(Language::Rust, &[("main.rs", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((3, 4, 1)), "{:#?}", run.tests);
+        let (status, message) = run.test("b_fails");
+        assert!(status == TestStatus::Failed && message.contains("from b"), "{message}");
+        assert_eq!(run.test("c_has_a_child").0, TestStatus::Passed);
+        let (status, message) = run.test("d_ends_it");
+        assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
+        let (status, message) = run.test("e_overflows");
+        assert!(status == TestStatus::Failed && message.contains("overflowed its stack"), "{message}");
+        assert_eq!(run.test("f_panics").0, TestStatus::Passed);
+        let (status, message) = run.test("g_fails");
+        assert!(status == TestStatus::Failed && message.contains("from g"), "{message}");
+        assert_eq!(run.test("h_waits").0, TestStatus::Skipped);
     }
 }

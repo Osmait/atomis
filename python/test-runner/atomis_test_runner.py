@@ -4,7 +4,11 @@
 Imports every given test file, runs its `test_*` functions sequentially, and
 reports NDJSON events on fd 3 with the same schema as the Zig custom runner
 (`test_start`, `test_result`, `test_summary`), so the server reuses the same
-reader and stderr-correlation for failure messages.
+reader and the same way to find what each test wrote to stderr.
+
+`--start N` leaves out the first N tests: a test that ends the process
+(`os._exit`, a crash in C) takes the others with it, and the server starts
+the runner again after that one.
 """
 
 import asyncio
@@ -22,6 +26,22 @@ def emit(payload):
     try:
         os.write(3, (json.dumps(payload) + "\n").encode("utf-8"))
     except OSError:
+        pass
+
+
+# Results that are not a test (a tearDownClass that failed) have numbers from
+# here on: a test's number is its place in the list, which `--start` counts.
+NOT_A_TEST = 1 << 30
+
+
+def mark_stderr(what, index):
+    """What a test writes to stderr is between two marks in stderr itself:
+    the server reads the two pipes in the order it finds them, so an event
+    on fd 3 cannot say where in stderr a test begins."""
+    try:
+        sys.stderr.flush()
+        os.write(2, f"\x1eATOMIS_TEST:{what}:{index}\x1f".encode())
+    except (OSError, ValueError, AttributeError):
         pass
 
 
@@ -67,10 +87,15 @@ class _ClassFixtures:
         self.label = None
         self.error = None
 
+    def leave_before(self, case_class):
+        """What the class before this one has to clean is not of the test
+        that comes now."""
+        if case_class is not self.current:
+            self.leave()
+
     def enter(self, case_class, label):
         if case_class is self.current:
             return
-        self.leave()
         self.current = case_class
         self.label = label
         self.error = None
@@ -141,13 +166,19 @@ def _raise(error):
 
 
 def main(paths):
+    start = 0
+    if "--start" in paths:
+        at = paths.index("--start")
+        start = int(paths[at + 1])
+        paths = paths[:at] + paths[at + 2 :]
     if paths:
         sys.path.insert(0, os.path.dirname(os.path.abspath(paths[0])))
-    index = 0
+    place = 0
+    others = NOT_A_TEST
     passed = failed = skipped = 0
 
-    def run_reported(qualified, value):
-        nonlocal index, passed, failed, skipped
+    def run_reported(qualified, value, index):
+        nonlocal passed, failed, skipped
         emit(
             {
                 "protocolVersion": 1,
@@ -156,6 +187,7 @@ def main(paths):
                 "name": qualified,
             }
         )
+        mark_stderr("start", index)
         started = time.perf_counter()
         status = "passed"
         error_name = None
@@ -181,6 +213,7 @@ def main(paths):
             status = "failed"
             error_name = type(error).__name__
         duration_ns = int((time.perf_counter() - started) * 1_000_000_000)
+        mark_stderr("end", index)
         result = {
             "protocolVersion": 1,
             "kind": "test_result",
@@ -198,7 +231,11 @@ def main(paths):
             skipped += 1
         else:
             failed += 1
-        index += 1
+
+    def report_fixture(name, error):
+        nonlocal others
+        run_reported(name, _raise(error), others)
+        others += 1
 
     for path in paths:
         module_name = os.path.splitext(os.path.basename(path))[0]
@@ -214,13 +251,26 @@ def main(paths):
             continue
         # A class fixture's failure is reported under the class's name, in
         # the same result shape as a failing test, so it counts as one.
-        fixtures = _ClassFixtures(lambda name, error: run_reported(name, _raise(error)))
+        fixtures = _ClassFixtures(report_fixture)
+
+        def with_fixtures(value, case_class, label):
+            # Inside of the test, so that a setUpClass that ends the process
+            # does it in a test that the server knows.
+            def run():
+                fixtures.enter(case_class, label)
+                if fixtures.error is not None:
+                    raise fixtures.error
+                return value()
+
+            return run
+
         for name, value, case_class in list(collect_tests(module, module_name)):
+            place += 1
+            if place <= start:
+                continue
             qualified = f"{module_name}.{name}"
-            fixtures.enter(case_class, qualified.rsplit(".", 1)[0])
-            if fixtures.error is not None:
-                value = _raise(fixtures.error)
-            run_reported(qualified, value)
+            fixtures.leave_before(case_class)
+            run_reported(qualified, with_fixtures(value, case_class, qualified.rsplit(".", 1)[0]), place - 1)
         fixtures.leave()
     emit(
         {
