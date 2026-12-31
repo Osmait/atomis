@@ -619,6 +619,12 @@ pub async fn scaffold(language: Language, root: &Path) -> std::io::Result<()> {
             .await?;
         }
         Language::Cpp => {
+            // The one of C++ includes the one of C.
+            copy(
+                source.join("cfamily/runtime/atomis_runtime.h"),
+                root.join("generated/atomis_runtime.h"),
+            )
+            .await?;
             copy(
                 source.join("cfamily/runtime/atomis_runtime.hpp"),
                 root.join("generated/atomis_runtime.hpp"),

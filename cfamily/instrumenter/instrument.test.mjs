@@ -146,10 +146,9 @@ int main(void) {
 		const result = run(source, "c");
 		const generated = join(dir, "main.c");
 		writeFileSync(generated, result.generated);
-		const header = fileURLToPath(new URL("../runtime/atomis_runtime.h", import.meta.url));
 		const binary = join(dir, "main");
 		const compiled = spawnSync("clang", ["-std=c17", "-Wall", "-Wextra", "-Werror",
-			"-Wno-unused-function", "-include", header, generated, "-o", binary], { encoding: "utf8" });
+			"-include", RUNTIME.c, ...runtimeObjects("c"), generated, "-o", binary], { encoding: "utf8" });
 		assert.equal(compiled.status, 0, compiled.stderr);
 		const ran = spawnSync(binary, [], {
 			encoding: "utf8",
@@ -211,7 +210,7 @@ int main() {
 		const input = join(dir, "main.cpp");
 		writeFileSync(input, result.generated);
 		const output = spawnSync("clang++", [
-			"-std=c++20", "-fconstexpr-steps=20000000", "-fsyntax-only", "-include",
+			"-std=c++20", "-fsyntax-only", "-include",
 			fileURLToPath(new URL("../runtime/atomis_runtime.hpp", import.meta.url)), input,
 		], { encoding: "utf8" });
 		assert.equal(output.status, 0, output.stderr);
@@ -323,16 +322,42 @@ test("the per-session worker answers exactly what the CLI writes", async () => {
 	}
 });
 
-const RUNTIME = {
-	c: fileURLToPath(new URL("../runtime/atomis_runtime.h", import.meta.url)),
-	cpp: fileURLToPath(new URL("../runtime/atomis_runtime.hpp", import.meta.url)),
-};
+const runtimePath = (name) => fileURLToPath(new URL(`../runtime/${name}`, import.meta.url));
+const RUNTIME = { c: runtimePath("atomis_runtime.h"), cpp: runtimePath("atomis_runtime.hpp") };
+const STANDARD = { c: "-std=gnu17", cpp: "-std=c++20" };
+
+/** The code of the runtime as objects to link first, as the server does:
+ * compiled once for each set of flags. */
+const runtimeObjects = (() => {
+	const built = new Map();
+	let dir;
+	return (lang, flags = []) => {
+		const key = [lang, ...flags].join(" ");
+		if (built.has(key)) return built.get(key);
+		if (!dir) {
+			dir = mkdtempSync(join(tmpdir(), "clive-runtime-"));
+			process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+		}
+		const sources = [["clang", "-std=gnu17", "atomis_runtime.c"]];
+		if (lang === "cpp") sources.push(["clang++", "-std=c++20", "atomis_stream.cpp"]);
+		const objects = sources.map(([compiler, standard, name]) => {
+			const object = join(dir, `${built.size}-${name}.o`);
+			const compiled = spawnSync(compiler, [standard, "-O2", "-fno-builtin", "-Wall", "-Wextra",
+				"-Werror", ...flags, "-c", runtimePath(name), "-o", object], { encoding: "utf8" });
+			assert.equal(compiled.status, 0, compiled.stderr);
+			return object;
+		});
+		built.set(key, objects);
+		return objects;
+	};
+})();
 
 /** Instruments every file, compiles them into one program the way the
  * server does (one clang call, runtime `-include`d), and runs it.
  * `flags` go to the compiler as well (a sanitizer); a `timeout` (ms) fails
- * a run that hangs instead of waiting for it. */
-function buildAndRun(t, files, lang, flags = [], timeout = 0) {
+ * a run that hangs instead of waiting for it; `runtimeFlags` are only for
+ * the code of the runtime. */
+function buildAndRun(t, files, lang, flags = [], timeout = 0, runtimeFlags = []) {
 	const compiler = lang === "cpp" ? "clang++" : "clang";
 	if (spawnSync(compiler, ["--version"]).status !== 0) {
 		t.skip(`${compiler} is not installed`);
@@ -354,8 +379,9 @@ function buildAndRun(t, files, lang, flags = [], timeout = 0) {
 		}
 		const binary = join(dir, "main");
 		const compiled = spawnSync(compiler, [
-			...(lang === "cpp" ? ["-std=c++20", "-fconstexpr-steps=20000000"] : ["-std=c17"]), "-Wall", "-Wextra", "-Werror",
-			"-Wno-unused-function", ...flags, "-include", RUNTIME[lang], ...paths, "-o", binary,
+			STANDARD[lang], "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", ...flags,
+			"-include", RUNTIME[lang], ...runtimeObjects(lang, [...flags.filter((flag) => /^-(fsanitize|g)/.test(flag)), ...runtimeFlags]),
+			...paths, "-o", binary,
 		], { encoding: "utf8" });
 		const generated = Object.values(results).map((result) => result.generated).join("\n");
 		assert.equal(compiled.status, 0, `${compiled.stderr}\n${generated}`);
@@ -719,35 +745,23 @@ int main(void) {
 	});
 
 	test(`${label}: values past the first hits are sent on the way, not only at exit`, (t) => {
-		// C counts (<time.h> would collide with a program's own `time`);
-		// C++ already has <time.h> through <atomic>, and uses a clock.
-		const source = lang === "c" ? `#include <unistd.h>
+		const source = `#include <unistd.h>
 int main(void) {
-	for (int i = 0; i < 5000; i++) {
-		int tick = i;
-		(void)tick;
-	}
-	_exit(0);
-}
-` : `#include <unistd.h>
-int main() {
 	for (int i = 0; i < 250; i++) {
 		int tick = i;
 		(void)tick;
-		usleep(2000);
 	}
+	usleep(400000);
 	_exit(0);
 }
 `;
 		const built = buildAndRun(t, { [file]: source }, lang);
 		if (!built) return;
-		// _exit skips the exit flush: what came past the first hundred was
-		// sent on the way.
-		const ticks = built.probes.filter((probe) => probe.name === "tick").map((probe) => probe.hits);
-		if (lang === "c") assert.deepEqual(ticks.slice(100), [128, 256, 512, 1024, 2048, 4096]);
-		// A clock: how many ticks fit in the run depends on the machine;
-		// that one went out on the way does not.
-		else assert.ok(ticks.some((hits) => hits > 100), `${ticks.slice(100)}`);
+		// _exit skips the exit flush, and nothing is hit after the loop: the
+		// last value went out by itself.
+		const ticks = built.probes.filter((probe) => probe.name === "tick");
+		assert.deepEqual([ticks.at(-1).preview, ticks.at(-1).hits], ["249", 250]);
+		assert.ok(ticks.length < 110, `${ticks.length} records`);
 	});
 
 	test(`${label}: past the run-wide budget probes wait for the exit`, (t) => {
@@ -833,13 +847,12 @@ int main(void) {
 
 // A write to fd 3 that hits the probe again before it returns: what a
 // signal handler, or another thread, does while a value is being sent.
-// The program's own `write` stands in for libc's, and passes the bytes on
-// with `writev`, which does not call it. No local declarations in it:
-// they would be probed, and write to fd 3 themselves.
-const reentrantWrite = (trigger) => `#include <sys/uio.h>
-#include <unistd.h>
+// The runtime is built to send its records with this function of the test.
+// No local declarations in it: they would be probed, and write to fd 3
+// themselves.
+const REENTRANT = ["-D__ATOMIS_WRITE=test_write", "-include", join(import.meta.dirname, "test_write.h")];
+const reentrantWrite = (trigger) => `#include <unistd.h>
 static int reentered = 0;
-static struct iovec part;
 static void probe_value(int v);
 static int starts(const char *text, const char *needle) {
 	return !*needle || (*text == *needle && starts(text + 1, needle + 1));
@@ -850,15 +863,13 @@ static int contains(const char *text, size_t length, const char *needle) {
 #ifdef __cplusplus
 extern "C"
 #endif
-ssize_t write(int fd, const void *buffer, size_t length) {
+long test_write(int fd, const void *buffer, unsigned long length) {
 	if (fd == 3 && !reentered && contains((const char *)buffer, length, "\\"name\\":\\"value\\"") &&
 	    contains((const char *)buffer, length, "${trigger}")) {
 		reentered = 1;
 		probe_value(-1);
 	}
-	part.iov_base = (void *)buffer;
-	part.iov_len = length;
-	return writev(fd, &part, 1);
+	return write(fd, buffer, length);
 }
 static void probe_value(int v) {
 	int value = v;
@@ -866,36 +877,25 @@ static void probe_value(int v) {
 }
 `;
 
-test("C: a hit that arrives while a value is being sent is the one kept", (t) => {
-	// Hit 128 is sent on the way; hit 129 arrives during that write. It
-	// used to be dropped (the sender held the slot), and the last record
-	// paired hit 127's value with the count 129.
-	const source = `${reentrantWrite('\\"hits\\":128,')}int main(void) {
-	for (int i = 0; i < 128; i++) probe_value(i);
-	return 0;
-}
-`;
-	const built = buildAndRun(t, { "main.c": source }, "c");
-	if (!built) return;
-	const values = built.probes.filter((probe) => probe.name === "value");
-	assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 129]);
-});
-
-test("C++: a hit that arrives while a value is being sent is the one kept", (t) => {
-	// The first periodic send is at hit 101; hit 102 arrives during it.
-	const source = `${reentrantWrite('\\"hits\\":101,')}int main() {
-	for (int i = 0; i < 101; i++) probe_value(i);
-	return 0;
-}
-`;
-	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
-	if (!built) return;
-	const values = built.probes.filter((probe) => probe.name === "value");
-	assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 102]);
-});
-
 for (const lang of ["c", "cpp"]) {
 	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	test(`${label}: a hit that arrives while a value is being sent is the one kept`, (t) => {
+		// Hit 150 is sent on the way; hit 151 arrives during that write. It
+		// used to be dropped (the sender held the slot), and the last record
+		// paired an older hit's value with the new count.
+		const source = `${reentrantWrite('\\"hits\\":150,')}int main(void) {
+	for (int i = 0; i < 150; i++) probe_value(i);
+	usleep(400000);
+	_exit(0);
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang, [], 0, REENTRANT);
+		if (!built) return;
+		const values = built.probes.filter((probe) => probe.name === "value");
+		assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 151]);
+	});
+
 	test(`${label}: a hit that arrives while the exit flush sends is sent too`, (t) => {
 		// Hit 150 waits for the exit; hit 151 arrives while it is sent.
 		const source = `${reentrantWrite('\\"hits\\":150,')}int main(void) {
@@ -903,7 +903,7 @@ for (const lang of ["c", "cpp"]) {
 	return 0;
 }
 `;
-		const built = buildAndRun(t, { [lang === "c" ? "main.c" : "main.cpp"]: source }, lang);
+		const built = buildAndRun(t, { [file]: source }, lang, [], 0, REENTRANT);
 		if (!built) return;
 		const values = built.probes.filter((probe) => probe.name === "value");
 		assert.deepEqual([values.at(-1).preview, values.at(-1).hits], ["-1", 151]);
@@ -1215,80 +1215,79 @@ int main() {
 	assert.ok(built.stdout.endsWith(`number\n${marker("1:17:3:16:2:n:7")}`), JSON.stringify(built.stdout));
 });
 
-test("C++: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
+/** Builds and runs a program that is made on the code of the runtime
+ * itself, and gives back what it sent. */
+function runInsideRuntime(body) {
+	const dir = mkdtempSync(join(tmpdir(), "clive-inside-"));
+	try {
+		const source = join(dir, "inside.c");
+		writeFileSync(source, `#include "${runtimePath("atomis_runtime.c")}"\n${body}`);
+		const binary = join(dir, "inside");
+		const compiled = spawnSync("clang", ["-std=gnu17", source, "-o", binary], { encoding: "utf8" });
+		assert.equal(compiled.status, 0, compiled.stderr);
+		const ran = spawnSync(binary, [], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", "pipe"], timeout: 20_000 });
+		assert.equal(ran.status, 0, ran.signal ?? ran.stderr);
+		return String(ran.output[3]).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("C: a store a fork interrupted is not sent from the child as a whole hit", () => {
 	// The fork handler's view of a slot another thread was storing when the
 	// program forked: version odd, fields half replaced. Its waiting hit
 	// must not leave with those fields; a whole waiting one still does.
-	const source = `int main() {
-	__atomis::slot &torn = *__atomis::slot_of("torn");
-	__atomis::store(torn, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
-	torn.version.store(torn.version.load() + 1);
-	torn.hit.store(2);
-	torn.preview[0].store(0x6e726f74);
-	__atomis::slot &whole = *__atomis::slot_of("whole");
-	__atomis::store(whole, 1, 1, 1, "w", "int", "kept", false, 4, 4, 32);
-	__atomis::after_fork();
+	const sent = runInsideRuntime(`static struct value text(const char *id, const char *shown) {
+	return (struct value){.id = id, .name = "v", .type = "int", .type_length = -1, .text = shown, .length = length_of(shown)};
+}
+int main(void) {
+	struct value first = text("torn", "first"), kept = text("whole", "kept");
+	struct slot *torn = slot_of(first.id), *whole = slot_of(kept.id);
+	store(torn, 1, &first);
+	torn->version++;
+	torn->hit = 2;
+	torn->preview[0] = 0x6e726f74;
+	store(whole, 1, &kept);
+	after_fork();
 	return 0;
 }
-`;
-	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
-	if (!built) return;
-	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
-		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
-	assert.deepEqual(sent, [["whole", "kept", 1]]);
+`);
+	assert.deepEqual(sent.map((probe) => [probe.probeId, probe.preview, probe.hits]), [["whole", "kept", 1]]);
 });
 
-test("C: a store a fork interrupted is not sent from the child as a whole hit", (t) => {
-	const source = `int main(void) {
-	struct __atomis_slot *torn = __atomis_slot_of("torn");
-	__atomis_store(torn, 1, 1, 1, "v", "int", "first", 4, 4, 32);
-	__atomic_store_n(&torn->version, torn->version + 1, __ATOMIC_RELAXED);
-	__atomic_store_n(&torn->hit, 2, __ATOMIC_RELAXED);
-	__atomic_store_n(&torn->preview[0], 0x6e726f74ull, __ATOMIC_RELAXED);
-	struct __atomis_slot *whole = __atomis_slot_of("whole");
-	__atomis_store(whole, 1, 1, 1, "w", "int", "kept", 4, 4, 32);
-	__atomis_after_fork();
-	return 0;
-}
-`;
-	const built = buildAndRun(t, { "main.c": source }, "c");
-	if (!built) return;
-	const sent = built.probes.filter((probe) => probe.probeId === "torn" || probe.probeId === "whole")
-		.map((probe) => [probe.probeId, probe.preview, probe.hits]);
-	assert.deepEqual(sent, [["whole", "kept", 1]]);
-});
-
-test("C++: a record that cannot be built lets the slot's sender token go", (t) => {
-	// Building a record allocates; a bad_alloc there used to leave the
-	// slot's token taken, and none of its later hits was ever sent.
-	const source = `#include <cstdlib>
+test("C++: a value takes no memory with the program's own operator new", (t) => {
+	// A program that counts its allocations must count its own, and one that
+	// has none left must go on.
+	const source = `#include <cstdio>
+#include <cstdlib>
 #include <new>
-bool failing = false;
+#include <ostream>
+#include <string>
+static int allocations = 0;
 void *operator new(std::size_t size) {
-	if (failing) throw std::bad_alloc();
-	if (void *memory = std::malloc(size ? size : 1)) return memory;
-	throw std::bad_alloc();
+	allocations++;
+	return std::malloc(size ? size : 1);
 }
 void operator delete(void *memory) noexcept { std::free(memory); }
 void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
+struct Point { int x, y; };
+std::ostream &operator<<(std::ostream &out, const Point &point) { return out << point.x << ',' << point.y; }
 int main() {
-	__atomis::slot &site = *__atomis::slot_of("site");
-	__atomis::store(site, 1, 1, 1, "v", "int", "first", false, 4, 4, 32);
-	failing = true;
-	try {
-		__atomis::drain(site, true);
-	} catch (const std::bad_alloc &) {
+	allocations = 0;
+	for (int i = 0; i < 200; i++) {
+		int number = i;
+		double real = i / 2.0;
+		Point point = {i, number + (int)real};
+		std::string word = "short";
+		(void)point;
+		std::printf("%d\\n", number);
 	}
-	failing = false;
-	__atomis::store(site, 2, 1, 1, "v", "int", "second", false, 4, 4, 32);
-	return 0;
+	return allocations == 0 ? 0 : 1;
 }
 `;
 	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
 	if (!built) return;
-	const sent = built.probes.filter((probe) => probe.probeId === "site")
-		.map((probe) => [probe.preview, probe.hits]);
-	assert.deepEqual(sent, [["second", 2]]);
+	assert.deepEqual(lastOf(built.probes).point, ["199,298", 200]);
 });
 
 test("C and C++: probes and markers after a builtin macro in a function survive", () => {
@@ -1353,7 +1352,7 @@ int main(void) {
 	return errno == 7 && end && open && wild && !none && plain && accents && bytes && after ? 0 : 1;
 }
 `;
-	const built = buildAndRun(t, { "main.c": source }, "c", ["-std=gnu17"]);
+	const built = buildAndRun(t, { "main.c": source }, "c");
 	if (!built) return;
 	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, probe.preview]));
 	assert.equal(shown.text, `"${"a".repeat(500)}"`);
@@ -1586,3 +1585,126 @@ int main() {
 	const doubled = built.probes.filter((probe) => probe.name === "doubled");
 	assert.deepEqual([...new Set(doubled.map((probe) => probe.preview))], ["4"]);
 });
+
+test("C: a program may have the names that the runtime needs", (t) => {
+	// They are of the library only when their header is included. And a
+	// function that the linker finds first in the program is not one to
+	// send values with.
+	const source = `extern int printf(const char *, ...);
+struct timespec { int hours; };
+typedef int size_t_of_mine;
+enum { EINTR = 5, SIGNED, stdout_of_mine };
+int read(void) { int size = 1; return size; }
+void write(int n) { int doubled = n * 2; printf("write %d\\n", doubled); }
+int strlen(const char *text) { int length = 0; while (text[length]) length++; return length; }
+void *memcpy(void *to, const void *from, unsigned long size) { (void)from; (void)size; printf("memcpy\\n"); return to; }
+int send = 3, time = 4, store = 5, flush = 6, slots = 7;
+int main(void) {
+	int errno = strlen("four");
+	struct timespec spec = {2};
+	char *text = "abc";
+	double half = 0.5;
+	for (int i = 0; i < 300; i++) { int each = i; (void)each; }
+	write(errno + read() + send + time + store + flush + slots + EINTR + spec.hours);
+	return text && half ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c", ["-Wno-builtin-requires-header", "-Wno-incompatible-library-redeclaration", "-fno-builtin"]);
+	if (!built) return;
+	assert.equal(built.stdout.replace(/\u001E[^\u001F]*\u001F/g, ""), "write 74\n");
+	const last = lastOf(built.probes);
+	assert.deepEqual([last.errno, last.text, last.half, last.each], [["4", 1], ['"abc"', 1], ["0.5", 1], ["299", 300]]);
+});
+
+test("C++: a program may have the names of headers that it does not include", (t) => {
+	const source = `#include <iosfwd>
+extern "C" int printf(const char *, ...);
+using namespace std;
+int count = 1, sort = 2, move_ = 3, thread = 4, atomic = 5, chrono = 6, cout = 7, string_ = 8, read = 9;
+struct sstream { int size; };
+int main() {
+	int total = count + sort + move_ + thread + atomic + chrono + cout + string_ + read;
+	const char *text = "abc";
+	unsigned char byte = 200;
+	__int128 wide = -170141183460469231LL;
+	wide *= 1000;
+	__int128 wider = wide;
+	enum Colour { red = 3 } colour = red;
+	int list[] = {1, -2};
+	bool on = true;
+	printf("%d\\n", total);
+	return text && byte && wider && colour && list[0] && on ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.match(built.stdout, /^45\n/);
+	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, [probe.preview, probe.typeName]]));
+	assert.deepEqual(shown, {
+		total: ["45", "int"], text: ["abc", "const char *"], byte: ["200", "unsigned char"],
+		wide: ["-170141183460469231", "__int128"], wider: ["-170141183460469231000", "__int128"],
+		colour: ["3", "Colour"], list: ["{1, -2}", "int[2]"], on: ["1", "bool"],
+	});
+});
+
+for (const lang of ["c", "cpp"]) {
+	const label = lang === "c" ? "C" : "C++";
+	const file = lang === "c" ? "main.c" : "main.cpp";
+	test(`${label}: the thread that sends values does not disturb the program`, (t) => {
+		// It is started by a loop, and then the program forks, waits for a
+		// signal, has a handler with values, and leaves main without ending.
+		const source = `#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static volatile sig_atomic_t alarms = 0;
+static pthread_t main_thread;
+static int elsewhere = 0;
+static void on_alarm(int number) {
+	int seen = alarms + 1;
+	alarms = seen;
+	if (!pthread_equal(pthread_self(), main_thread)) elsewhere = number;
+}
+static double work(int from) {
+	double sum = 0;
+	for (int i = from; i < from + 3000; i++) {
+		double part = i / 7.0;
+		void *memory = malloc((size_t)i % 512 + 1);
+		free(memory);
+		sum += part;
+	}
+	return sum;
+}
+int main(void) {
+	main_thread = pthread_self();
+	signal(SIGALRM, on_alarm);
+	struct itimerval every = {{0, 500}, {0, 500}};
+	setitimer(ITIMER_REAL, &every, NULL);
+	double sum = work(0);
+	for (int round = 0; round < 40; round++) {
+		pid_t child = fork();
+		if (child == 0) {
+			alarm(5);
+			_exit(work(round) > 0 ? 0 : 1);
+		}
+		int status = 0;
+		while (waitpid(child, &status, 0) < 0) {
+		}
+		if (status != 0) return 3;
+		sum += work(round);
+	}
+	while (alarms < 300) pause();
+	struct itimerval never = {{0, 0}, {0, 0}};
+	setitimer(ITIMER_REAL, &never, NULL);
+	if (elsewhere || sum < 1) return 4;
+	pthread_exit(NULL);
+}
+`;
+		const built = buildAndRun(t, { [file]: source }, lang, [], 15_000);
+		if (!built) return;
+		assert.ok(built.probes.some((probe) => probe.name === "seen" && probe.hits >= 300));
+	});
+}

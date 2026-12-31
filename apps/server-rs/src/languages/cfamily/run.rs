@@ -118,12 +118,28 @@ fn lang_flag(config: &CFamilyConfig) -> &'static str {
     }
 }
 
+/// A file of the runtime, compiled once for a session.
+pub struct RuntimeCode {
+    compiler: &'static str,
+    std: &'static str,
+    file: &'static str,
+}
+
+/// Every file of the runtime: a change of any of them makes what was built
+/// from it stale.
+const RUNTIME_SOURCES: [&str; 4] =
+    ["atomis_runtime.h", "atomis_runtime.hpp", "atomis_runtime.c", "atomis_stream.cpp"];
+
 #[derive(Clone, Copy)]
 pub struct CFamilyConfig {
     pub language: Language,
     pub compiler: &'static str,
     pub std: &'static str,
     pub runtime_header: &'static str,
+    /// The code behind that header, in the order it is linked in: before
+    /// the program's, so it is ready before any of it runs and the last
+    /// values are sent after all of it.
+    pub runtime_code: &'static [RuntimeCode],
     /// What `-x` calls this header when precompiling it.
     pub header_language: &'static str,
     pub test_main_name: &'static str,
@@ -132,12 +148,11 @@ pub struct CFamilyConfig {
 pub const C_CONFIG: CFamilyConfig = CFamilyConfig {
     language: Language::C,
     compiler: "clang",
-    // gnu17, not c17: the runtime header is included before the program's
-    // first line, so libc's feature macros are settled before a
-    // `#define _GNU_SOURCE` in main.c could ask for strdup, getline or
-    // CLOCK_MONOTONIC. gnu17 has them on, as plain `clang` does.
+    // gnu17, not c17: strdup, getline and CLOCK_MONOTONIC are there without
+    // asking for them, as with plain `clang`.
     std: "gnu17",
     runtime_header: "atomis_runtime.h",
+    runtime_code: &[RuntimeCode { compiler: "clang", std: "gnu17", file: "atomis_runtime.c" }],
     header_language: "c-header",
     test_main_name: "__atomis_test_main.c",
 };
@@ -147,6 +162,10 @@ pub const CPP_CONFIG: CFamilyConfig = CFamilyConfig {
     compiler: "clang++",
     std: "c++20",
     runtime_header: "atomis_runtime.hpp",
+    runtime_code: &[
+        RuntimeCode { compiler: "clang", std: "gnu17", file: "atomis_runtime.c" },
+        RuntimeCode { compiler: "clang++", std: "c++20", file: "atomis_stream.cpp" },
+    ],
     header_language: "c++-header",
     test_main_name: "__atomis_test_main.cpp",
 };
@@ -217,17 +236,6 @@ fn compiled_lines(source: &str) -> Vec<bool> {
         .collect()
 }
 
-/// How the language is chosen, wherever the runtime header is compiled.
-fn language_args(config: &CFamilyConfig) -> Vec<String> {
-    let mut args = vec![format!("-std={}", config.std)];
-    if config.language == Language::Cpp {
-        // The slots of the C++ header are made while it compiles, and the
-        // atomics of Apple's library take more steps than clang allows.
-        args.push("-fconstexpr-steps=20000000".to_string());
-    }
-    args
-}
-
 pub fn discover_cfamily_tests(files: &[ProjectFile], config: &CFamilyConfig) -> Vec<TestCase> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE
@@ -254,12 +262,93 @@ pub fn discover_cfamily_tests(files: &[ProjectFile], config: &CFamilyConfig) -> 
     tests
 }
 
-/// Clang spends most of a small program's compile on the runtime header's
-/// standard includes — measured at ~200ms of ~320ms for the C++ scaffold.
-/// Precompiling that header once per session turns every later compile into
-/// ~127ms. Returns None when the PCH cannot be built, and the caller falls
-/// back to including the header the ordinary way: a slower run beats a
-/// broken one.
+/// Compiles the code of the runtime, once for a session, and gives back the
+/// objects in the order to link them; `Err` is a compile that failed, or was
+/// stopped.
+///
+/// It is not a part of the header that goes before the program: what it
+/// needs of the system (`read`, `write`, `struct timespec`, all of the
+/// streams of C++) would come with it, and a program may have those names.
+async fn runtime_objects(
+    session: &Session,
+    settings: &SessionSettings,
+    config: &CFamilyConfig,
+    cancel: &CancellationToken,
+) -> Result<(Vec<String>, f64), supervisor::ProcessResult> {
+    let sources = crate::languages::packs::project_root().join("cfamily/runtime");
+    let target = session.root.join("target");
+    let _ = crate::exec::beneath::create_dir_all(&session.root, &target).await;
+    let builds = config.runtime_code.iter().map(|code| {
+        let source = sources.join(code.file);
+        let object = target.join(format!("{}.o", code.file));
+        let stamp_path = target.join(format!("{}.o.toolchain", code.file));
+        async move {
+            let stamp = runtime_stamp(code.compiler, &source);
+            let stored = tokio::fs::read_to_string(&stamp_path).await.unwrap_or_default();
+            let path = object.to_string_lossy().into_owned();
+            if stored == stamp && tokio::fs::metadata(&object).await.is_ok() {
+                return Ok((path, 0.0));
+            }
+            let _ = crate::exec::beneath::remove_file(&session.root, &stamp_path).await;
+            let result = supervisor::run(
+                code.compiler,
+                &runtime_code_args(code, &source, &object),
+                RunOptions {
+                    cwd: session.root.clone(),
+                    limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
+                    cancel: cancel.clone(),
+                    probe_fd: false,
+                    env: Vec::new(),
+                    sandbox: session.sandbox(settings),
+                    callbacks: StreamCallbacks::default(),
+                },
+            )
+            .await;
+            if result.exit_code != Some(0) || result.cancelled {
+                return Err(result);
+            }
+            let _ = crate::exec::beneath::write(&session.root, &stamp_path, &stamp, None).await;
+            Ok((path, result.duration_ms))
+        }
+    });
+    let mut objects = Vec::new();
+    let mut duration_ms: f64 = 0.0;
+    for built in futures_util::future::join_all(builds).await {
+        let (object, took) = built?;
+        objects.push(object);
+        duration_ms = duration_ms.max(took);
+    }
+    Ok((objects, duration_ms))
+}
+
+fn runtime_code_args(code: &RuntimeCode, source: &std::path::Path, object: &std::path::Path) -> Vec<String> {
+    vec![
+        format!("-std={}", code.std),
+        "-O2".into(),
+        // A loop of ours that copies bytes stays a loop: a call of `memcpy`
+        // would go to the program's, when it has one.
+        "-fno-builtin".into(),
+        "-c".into(),
+        source.to_string_lossy().into_owned(),
+        "-o".into(),
+        object.to_string_lossy().into_owned(),
+    ]
+}
+
+/// What the runtime needs of the system. Before glibc 2.34 threads and
+/// `dlsym` were libraries of their own; on a Mac all is in the one of the
+/// system.
+fn runtime_libraries() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["-pthread", "-ldl", "-lm"]
+    } else {
+        &["-lm"]
+    }
+}
+
+/// Precompiles the runtime header, once for a session. Returns None when
+/// the PCH cannot be built, and the caller falls back to including the
+/// header the ordinary way: a slower run beats a broken one.
 async fn runtime_pch(
     session: &Session,
     settings: &SessionSettings,
@@ -284,7 +373,7 @@ async fn runtime_pch(
     // workspace outlives clang upgrades, and clang refuses a foreign PCH
     // with an error the diagnostics regex cannot map to any source line.
     let stamp_path = target.join(format!("{}-runtime.pch.toolchain", config.runtime_header));
-    let stamp = runtime_pch_stamp(config.compiler, &header);
+    let stamp = runtime_stamp(config.compiler, &header);
     if runtime_pch_is_fresh(&pch, &header, &stamp_path, &stamp).await {
         return (Some(pch), 0.0);
     }
@@ -298,18 +387,15 @@ async fn runtime_pch(
     let result = supervisor::run(
         config.compiler,
         &[
-            language_args(config),
-            vec![
-                "-g".into(),
-                "-O0".into(),
-                "-x".into(),
-                config.header_language.into(),
-                header.to_string_lossy().into_owned(),
-                "-o".into(),
-                pch.to_string_lossy().into_owned(),
-            ],
-        ]
-        .concat(),
+            format!("-std={}", config.std),
+            "-g".into(),
+            "-O0".into(),
+            "-x".into(),
+            config.header_language.into(),
+            header.to_string_lossy().into_owned(),
+            "-o".into(),
+            pch.to_string_lossy().into_owned(),
+        ],
         RunOptions {
             cwd: session.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
@@ -394,13 +480,24 @@ fn compiler_stamp(compiler: &str) -> String {
     }
 }
 
-/// The PCH records the path of the header it was built from. Persistent
-/// workspaces can outlive that path when Atomis moves between an AppImage and
-/// a repository/service install, so the header identity belongs in the cache
-/// stamp alongside the compiler identity.
-fn runtime_pch_stamp(compiler: &str, header: &std::path::Path) -> String {
-    let header = std::fs::canonicalize(header).unwrap_or_else(|_| header.to_path_buf());
-    format!("{}\n{}", compiler_stamp(compiler), header.display())
+/// What a file built from the runtime depends on. The PCH records the path
+/// of its header, and a persistent workspace can outlive that path when
+/// Atomis moves between an AppImage and a repository/service install, so the
+/// path belongs in the stamp alongside the compiler's identity; and so does
+/// every file of the runtime, for they include each other.
+fn runtime_stamp(compiler: &str, file: &std::path::Path) -> String {
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let mut stamp = format!("{}\n{}", compiler_stamp(compiler), file.display());
+    for name in RUNTIME_SOURCES {
+        let meta = std::fs::metadata(file.with_file_name(name)).ok();
+        let modified = meta
+            .as_ref()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_nanos());
+        stamp.push_str(&format!("\n{name}:{}:{modified}", meta.map_or(0, |meta| meta.len())));
+    }
+    stamp
 }
 
 /// What clang reported, read against the project.
@@ -711,10 +808,30 @@ pub async fn run(
         .join("target")
         .join(format!("{lang_flag}-bin"));
     let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
-    let (pch, pch_ms) = runtime_pch(session, settings, &config, &cancel).await;
+    let ((pch, pch_ms), objects) = tokio::join!(
+        runtime_pch(session, settings, &config, &cancel),
+        runtime_objects(session, settings, &config, &cancel),
+    );
+    let (objects, objects_ms) = match objects {
+        Ok(built) => built,
+        Err(failed) if failed.cancelled || cancel.is_cancelled() => return cancelled_outcome(metrics, "superseded"),
+        Err(failed) => {
+            emit(RunnerEvent::Output {
+                stream: Stream::Stderr,
+                chunk: format!("Atomis could not compile its own runtime with this {}:\n{}", config.compiler, failed.stderr),
+                category: OutputCategory::Error,
+                source_location: None,
+            });
+            metrics.compilation_ms = failed.duration_ms;
+            metrics.exit_code = failed.exit_code;
+            metrics.signal = failed.signal.clone();
+            metrics.timed_out = failed.timed_out;
+            metrics.reason = Some(compile_failure_reason(&failed));
+            return RunnerOutcome { result: metrics, terminal_state: TerminalState::CompileError };
+        }
+    };
     let compile_with = |pch: Option<&std::path::Path>| {
-        let mut compile_args = language_args(&config);
-        compile_args.extend(["-g".into(), "-O0".into()]);
+        let mut compile_args = vec![format!("-std={}", config.std), "-g".into(), "-O0".into()];
         match pch {
             Some(pch) => {
                 compile_args.push("-include-pch".into());
@@ -732,6 +849,7 @@ pub async fn run(
                 );
             }
         }
+        compile_args.extend(objects.iter().cloned());
         for file in &code_files {
             compile_args.push(
                 session
@@ -745,7 +863,7 @@ pub async fn run(
         compile_args.extend(linker_args().iter().map(|arg| arg.to_string()));
         compile_args.push("-o".into());
         compile_args.push(executable.to_string_lossy().into_owned());
-        compile_args.push("-lm".into());
+        compile_args.extend(runtime_libraries().iter().map(|arg| arg.to_string()));
         let options = RunOptions {
             cwd: session.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 512 * 1024, 1024 * 1024),
@@ -771,7 +889,7 @@ pub async fn run(
         compile = supervisor::ProcessResult { duration_ms: compile.duration_ms + retry.duration_ms, ..retry };
     }
     // Building the header counts as compiling: it is time the person waits.
-    metrics.compilation_ms = compile.duration_ms + pch_ms;
+    metrics.compilation_ms = compile.duration_ms + pch_ms.max(objects_ms);
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
@@ -1226,8 +1344,8 @@ In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../i
 #[cfg(test)]
 mod tests {
     use super::{
-        build_test_main, compile_objects, compiler_stamp, discover_cfamily_tests, language_args, pch_is_stale,
-        runtime_pch_is_fresh, runtime_pch_stamp, tests_not_built, CFamilyConfig, ObjectBuild, ObjectsBuilt, C_CONFIG,
+        build_test_main, compile_objects, compiler_stamp, discover_cfamily_tests, pch_is_stale,
+        runtime_code_args, runtime_libraries, runtime_pch_is_fresh, runtime_stamp, tests_not_built, CFamilyConfig, ObjectBuild, ObjectsBuilt, C_CONFIG,
         CPP_CONFIG,
     };
     use crate::protocol::ProjectFile;
@@ -1445,8 +1563,8 @@ mod tests {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         };
         build(&old_header);
-        let old_stamp = runtime_pch_stamp(config.compiler, &old_header);
-        let new_stamp = runtime_pch_stamp(config.compiler, &new_header);
+        let old_stamp = runtime_stamp(config.compiler, &old_header);
+        let new_stamp = runtime_stamp(config.compiler, &new_header);
         std::fs::write(&stamp_path, &old_stamp).unwrap();
         assert!(runtime_pch_is_fresh(&pch, &old_header, &stamp_path, &old_stamp).await);
 
@@ -1503,7 +1621,7 @@ mod tests {
             let binary = dir.join("tests").to_string_lossy().into_owned();
             let compile = |args: &[&str]| {
                 let output = std::process::Command::new(config.compiler)
-                    .args(language_args(&config))
+                    .arg(format!("-std={}", config.std))
                     .args(args)
                     .output()
                     .expect("clang");
@@ -1511,6 +1629,22 @@ mod tests {
             };
             compile(&["-fsyntax-only", "-x", config.header_language, &header]);
             compile(&[&tests[0], &tests[1], "-o", &binary, "-lm"]);
+            let mut program = vec!["-include".to_string(), header.clone()];
+            for code in config.runtime_code {
+                let object = dir.join(format!("{}.o", code.file));
+                let output = std::process::Command::new(code.compiler)
+                    .args(runtime_code_args(code, &runtime.join(code.file), &object))
+                    .output()
+                    .expect("clang");
+                assert!(output.status.success(), "{}: {}", code.file, String::from_utf8_lossy(&output.stderr));
+                program.push(object.to_string_lossy().into_owned());
+            }
+            let source = dir.join(format!("own-{entry}"));
+            std::fs::write(&source, "int read(void) { int count = 1; __atomis_probe(\"id\", 1, 1, \"count\", count); return count; }\nint main(void) { return read() - 1; }\n").unwrap();
+            program.extend([source.to_string_lossy().into_owned(), "-o".into(), binary.clone()]);
+            program.extend(runtime_libraries().iter().map(|arg| arg.to_string()));
+            compile(&program.iter().map(String::as_str).collect::<Vec<_>>());
+            assert!(std::process::Command::new(&binary).status().unwrap().success());
         }
     }
 
@@ -1569,17 +1703,154 @@ mod tests {
 
     #[test]
     fn pch_stamp_changes_when_the_runtime_header_moves() {
-        let appimage = runtime_pch_stamp(
+        let appimage = runtime_stamp(
             "compiler-that-does-not-exist",
             Path::new(
                 "/tmp/.mount_atomis/usr/lib/atomis/resources/cfamily/runtime/atomis_runtime.hpp",
             ),
         );
-        let service = runtime_pch_stamp(
+        let service = runtime_stamp(
             "compiler-that-does-not-exist",
             Path::new("/home/user/atomis/cfamily/runtime/atomis_runtime.hpp"),
         );
 
         assert_ne!(appimage, service);
+    }
+}
+
+/// Whole runs, as a session makes them: instrumented, built, run, tested.
+#[cfg(test)]
+mod session_tests {
+    use super::{run, CFamilyConfig, RunnerOutcome, C_CONFIG, CPP_CONFIG};
+    use crate::domain::session::{Session, SessionSettings, Snapshot};
+    use crate::languages::runtime::{RunnerEvent, TerminalState};
+    use crate::protocol::ProjectFile;
+    use std::sync::Arc;
+
+    struct Workspace {
+        session: Arc<Session>,
+        config: CFamilyConfig,
+        settings: SessionSettings,
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.session.root);
+        }
+    }
+
+    struct Ran {
+        outcome: RunnerOutcome,
+        events: Vec<RunnerEvent>,
+    }
+
+    impl Workspace {
+        async fn new(config: CFamilyConfig) -> Workspace {
+            let root = std::env::temp_dir().join(format!("atomis-cfamily-{}", crate::util::random_hex(8)));
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            let settings = SessionSettings { timeout_ms: 10_000, ..SessionSettings::default() };
+            let session =
+                crate::domain::scheduler::tests::test_session_for(config.language, settings.clone(), root.clone());
+            crate::languages::packs::scaffold(config.language, &root).await.expect("scaffold");
+            Workspace { session, config, settings }
+        }
+
+        async fn run(&self, files: &[(&str, &str)]) -> Ran {
+            let files: Vec<ProjectFile> = files
+                .iter()
+                .map(|(path, source)| {
+                    let full = self.session.root.join("src").join(path);
+                    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                    std::fs::write(&full, source).unwrap();
+                    ProjectFile {
+                        path: path.to_string(),
+                        uri: format!("file://{}", full.display()),
+                        source: source.to_string(),
+                    }
+                })
+                .collect();
+            let snapshot = Snapshot {
+                version: 1,
+                uri: files[0].uri.clone(),
+                source: files[0].source.clone(),
+                files,
+                updated_at: 0,
+            };
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let outcome = run(&self.session, &snapshot, &self.settings, cancel, sender, self.config).await;
+            let mut events = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                events.push(event);
+            }
+            Ran { outcome, events }
+        }
+    }
+
+    impl Ran {
+        fn output(&self) -> String {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    RunnerEvent::Output { chunk, .. } => Some(chunk.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The last value of a variable, and how many it had.
+        fn value(&self, name: &str) -> Option<(String, u32)> {
+            self.events.iter().rev().find_map(|event| match event {
+                RunnerEvent::Probe { raw, count, .. } if raw.name == name => Some((raw.preview.clone(), *count)),
+                _ => None,
+            })
+        }
+
+        #[track_caller]
+        fn assert_state(&self, state: TerminalState) {
+            let problems: Vec<_> = self
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    RunnerEvent::Diagnostic { diagnostics, .. } => Some(diagnostics.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .map(|one| format!("{}:{} {}", one.path.as_deref().unwrap_or("?"), one.line, one.message))
+                .collect();
+            assert_eq!(self.outcome.terminal_state, state, "{problems:#?}\n{}", self.output());
+        }
+    }
+
+    /// The program's own `read` and `count`, which the runtime header used
+    /// to bring from the system's; and what is built of the runtime is
+    /// built once.
+    #[tokio::test]
+    async fn a_program_with_names_of_the_system_runs() {
+        let c = "#include <stdio.h>\nint read(void) { return 20; }\nint write(int count) { return count * 2; }\nint main(void) {\n\tint total = write(read()) + 2;\n\tprintf(\"%d\\n\", total);\n\treturn 0;\n}\n";
+        let cpp = "#include <iostream>\nusing namespace std;\nint thread = 21;\nint main() {\n\tint total = thread * 2;\n\tcout << total << endl;\n}\n";
+        for (config, name, source) in [(C_CONFIG, "main.c", c), (CPP_CONFIG, "main.cpp", cpp)] {
+            let workspace = Workspace::new(config).await;
+            let objects = || -> Vec<_> {
+                config
+                    .runtime_code
+                    .iter()
+                    .map(|code| workspace.session.root.join("target").join(format!("{}.o", code.file)))
+                    .map(|object| std::fs::metadata(object).unwrap().modified().unwrap())
+                    .collect()
+            };
+            let first = workspace.run(&[(name, source)]).await;
+            first.assert_state(TerminalState::Succeeded);
+            let built = objects();
+            assert_eq!((first.output(), first.value("total")), ("42\n".to_string(), Some(("42".to_string(), 1))));
+            let second = workspace.run(&[(name, source)]).await;
+            second.assert_state(TerminalState::Succeeded);
+            assert_eq!(second.output(), "42\n");
+            assert_eq!(objects(), built, "the runtime was compiled again");
+            println!(
+                "{name}: {:.0} ms to compile at first, {:.0} ms later, {:.0} ms to instrument",
+                first.outcome.result.compilation_ms, second.outcome.result.compilation_ms, second.outcome.result.instrumentation_ms,
+            );
+        }
     }
 }
