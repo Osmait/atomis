@@ -335,7 +335,8 @@ fn runtime_code_args(code: &RuntimeCode, source: &std::path::Path, object: &std:
     ]
 }
 
-/// How everything that goes into a program is compiled. `-pthread` also
+/// How everything that goes into a program is compiled, and read by the
+/// instrumenter (`THREAD_ARGS` there). `-pthread` also
 /// changes what the compiler defines, and clang refuses a precompiled
 /// header that was built without it for a program that is built with it.
 fn thread_args() -> &'static [&'static str] {
@@ -2178,13 +2179,18 @@ mod session_tests {
 
         workspace.settings.timeout_ms = 3000;
         let slow = "#include <stdlib.h>\n#include <unistd.h>\nvoid test_a(void) { sleep(2); abort(); }\nvoid test_b(void) { sleep(2); }\nvoid test_c(void) {}\n";
-        let started = std::time::Instant::now();
         let ran = workspace.run(&[("main.c", main), ("a_test.c", slow)]).await;
         let (results, summary) = ran.tests();
         let states: Vec<_> = results.iter().map(|(name, status, _)| (name.as_str(), *status)).collect();
         assert_eq!(states, [("test_a", "failed"), ("test_b", "timed out"), ("test_c", "timed out")]);
         assert_eq!(summary, (0, 3));
-        assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
+        // The time of the tests and not of the compiler, which a busy machine
+        // makes as long as it likes.
+        let took = ran.events.iter().find_map(|event| match event {
+            RunnerEvent::TestSummary { duration_ms, .. } => Some(*duration_ms),
+            _ => None,
+        });
+        assert!(took.is_some_and(|ms| ms < 5000.0), "{took:?}");
     }
 
     /// The types of the library are known, in every file; and what a run

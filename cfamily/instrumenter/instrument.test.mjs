@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { charArrayType, instrument, scalarArrayType } from "./clive-instrument.mjs";
+import { charArrayType, instrument, scalarArrayType, THREAD_ARGS } from "./clive-instrument.mjs";
 
 const STANDARD = { c: "-std=gnu17", cpp: "-std=c++20" };
 
@@ -31,7 +31,7 @@ const headersOf = (() => {
 		const pch = `${header}.pch`;
 		writeFileSync(header, text);
 		const [compiler, language] = lang === "cpp" ? ["clang++", "c++-header"] : ["clang", "c-header"];
-		const compiled = spawnSync(compiler, [STANDARD[lang], "-g", "-O0", "-x", language, header, "-o", pch], { encoding: "utf8" });
+		const compiled = spawnSync(compiler, [STANDARD[lang], ...THREAD_ARGS, "-g", "-O0", "-x", language, header, "-o", pch], { encoding: "utf8" });
 		assert.equal(compiled.status ?? 0, 0, compiled.stderr);
 		built.set(key, pch);
 		return pch;
@@ -1935,7 +1935,7 @@ test("C: a precompiled header that clang refuses is made again, and the program 
 		const header = join(dir, "h.h");
 		const pch = join(dir, "h.pch");
 		writeFileSync(header, "#include <stddef.h>\n");
-		assert.equal(spawnSync("clang", [STANDARD.c, "-x", "c-header", header, "-o", pch]).status, 0);
+		assert.equal(spawnSync("clang", [STANDARD.c, ...THREAD_ARGS, "-x", "c-header", header, "-o", pch]).status, 0);
 		writeFileSync(`${pch}.toolchain`, "stamp");
 		writeFileSync(header, "#include <stddef.h>\n#include <stdint.h>\n");
 		const inputPath = join(dir, "main.c");

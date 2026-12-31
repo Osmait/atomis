@@ -120,6 +120,10 @@ function makeStubs(source) {
 	return stubDir;
 }
 
+/** How the server compiles every program: clang refuses a precompiled
+ * header that was built with another one. As `thread_args` of run.rs. */
+export const THREAD_ARGS = process.platform === "linux" ? ["-pthread"] : [];
+
 /** clang's tree of a file, or undefined when it gave none. */
 function dumpTree(inputPath, lang, headers) {
 	const cpp = lang === "cpp";
@@ -153,11 +157,11 @@ function dumpTree(inputPath, lang, headers) {
 /** The tree with the real headers of `pch`, or with stubs: `real` tells. */
 function parse(source, { inputPath, lang, pch }) {
 	if (pch && existsSync(pch)) {
-		const { dump, stderr } = dumpTree(inputPath, lang, ["-include-pch", pch]);
+		const { dump, stderr } = dumpTree(inputPath, lang, [...THREAD_ARGS, "-include-pch", pch]);
 		if (dump) return { dump, real: true };
 		// A header of the system changed under it. Without its stamp the
 		// server makes it again for the next run.
-		if (/PCH file|precompiled header/.test(stderr))
+		if (/PCH file|precompiled (header|file)/.test(stderr))
 			rmSync(`${pch}.toolchain`, { force: true });
 	}
 	const stubDir = makeStubs(source);
