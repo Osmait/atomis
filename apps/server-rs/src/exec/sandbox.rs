@@ -721,7 +721,8 @@ mod tests {
         let install = |dir: &Path| {
             std::fs::create_dir_all(dir).expect("bin dir");
             let program = dir.join("lang");
-            std::fs::copy("/bin/true", &program).expect("copy");
+            // Any program: it is not run. A Mac has no `/bin/true`.
+            std::fs::copy("/bin/sh", &program).expect("copy");
             program
         };
 

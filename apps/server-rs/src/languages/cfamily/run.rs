@@ -57,9 +57,9 @@ fn object_jobs() -> usize {
 async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
     use futures_util::StreamExt;
     let _ = tokio::fs::create_dir_all(&build.object_dir).await;
-    // Futures of this one, not spawned tasks: every compile has ended
-    // (cancelled ones included, through the token) before this returns,
-    // and dropping it drops them with their process groups.
+    // Futures of this one, not spawned tasks: dropping it drops them with
+    // their process groups.
+    let stop = build.cancel.child_token();
     let compiles: Vec<_> = build.sources.iter().enumerate().map(|(index, source)| {
         let object = build.object_dir.join(format!("{index}.o"));
         let mut args = vec![
@@ -76,14 +76,14 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
         let options = RunOptions {
             cwd: build.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
-            cancel: build.cancel.clone(),
+            cancel: stop.clone(),
             probe_fd: false,
             env: Vec::new(),
             sandbox: build.sandbox.clone(),
             callbacks: StreamCallbacks::default(),
         };
         let compiler = build.compiler.clone();
-        let cancel = build.cancel.clone();
+        let cancel = stop.clone();
         async move {
             // A queued compile that comes up after the run was stopped is
             // never started: the token only reaches a child once it runs.
@@ -95,20 +95,27 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
         }
     }).collect();
     // Taken in source order as they finish. The first failure (or a stop)
-    // ends the build there: returning drops the stream, so compiles still
-    // running are killed with it and queued ones never start.
+    // decides, stops those that run and keeps the queued ones from starting.
+    // They are still waited for: the next build writes the same objects, so
+    // each of these has ended before this returns.
     let mut built = futures_util::stream::iter(compiles).buffered(object_jobs());
     let mut objects = Vec::with_capacity(build.sources.len());
+    let mut ended = None;
     while let Some((object, compile)) = built.next().await {
+        if ended.is_some() {
+            continue;
+        }
         if compile.cancelled || build.cancel.is_cancelled() {
-            return ObjectsBuilt::Cancelled;
+            ended = Some(ObjectsBuilt::Cancelled);
+        } else if compile.exit_code != Some(0) {
+            ended = Some(ObjectsBuilt::Failed(compile));
+        } else {
+            objects.push(object.to_string_lossy().into_owned());
+            continue;
         }
-        if compile.exit_code != Some(0) {
-            return ObjectsBuilt::Failed(compile);
-        }
-        objects.push(object.to_string_lossy().into_owned());
+        stop.cancel();
     }
-    ObjectsBuilt::Ready(objects)
+    ended.unwrap_or(ObjectsBuilt::Ready(objects))
 }
 
 fn lang_flag(config: &CFamilyConfig) -> &'static str {
@@ -1642,7 +1649,21 @@ mod tests {
         let fixture = PchFixture(std::env::temp_dir().join(format!("atomis-objects-{}", crate::util::random_hex(8))));
         std::fs::create_dir_all(&fixture.0).unwrap();
         let script = fixture.0.join("cc.sh");
-        std::fs::write(&script, "#!/bin/sh\necho $$ > \"$8.pid\"\nexec sleep 30\n").unwrap();
+        // The second one takes a moment to end, and says that it did: the
+        // build must wait for it, and not only for the first.
+        let compiler = r#"#!/bin/sh
+case $8 in
+*/1.o)
+    trap 'sleep 0.1; echo ended > "$8.end"; exit 1' TERM
+    sleep 30 &
+    echo $$ > "$8.pid"
+    wait ;;
+*)
+    echo $$ > "$8.pid"
+    exec sleep 30 ;;
+esac
+"#;
+        std::fs::write(&script, compiler).unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let build = object_build(&fixture.0, script.to_string_lossy().into_owned(), &["a.c", "b.c"]);
         let cancel = build.cancel.clone();
@@ -1668,6 +1689,7 @@ mod tests {
         let (built, started) = tokio::join!(compile_objects(build), stop);
         assert!(matches!(built, ObjectsBuilt::Cancelled));
         assert_eq!(started.len(), 2, "both compiles ran side by side");
+        assert!(object_dir.join("1.o.end").exists(), "the build returned before its second compiler ended");
         for (pid, start) in started {
             // Each has had its SIGKILL. The kernel ends it a moment after,
             // and who reaps the ones that the build dropped is tokio, later.
