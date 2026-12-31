@@ -400,6 +400,21 @@ fn typecheck_diagnostics(result: &supervisor::ProcessResult, root: &std::path::P
     }]
 }
 
+/// The compiler that checks the types: the one of the repository, or else the
+/// one that the instrumenter reads the programs with, which every package has.
+fn tsc_entry(root: &std::path::Path) -> std::path::PathBuf {
+    const PLACES: [&str; 3] = [
+        "node_modules/typescript/bin/tsc",
+        "ts/instrumenter/node_modules/typescript-ast/bin/tsc",
+        "node_modules/typescript-ast/bin/tsc",
+    ];
+    PLACES
+        .iter()
+        .map(|place| root.join(place))
+        .find(|entry| entry.is_file())
+        .unwrap_or_else(|| root.join(PLACES[0]))
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -467,7 +482,7 @@ pub async fn run(
     // arrive when tsc is done, not when the program is: a server runs for
     // up to an hour, and its type errors were hidden all that time.
     emit(RunnerEvent::State(RunState::Running));
-    let tsc_entry = packs::project_root().join("node_modules/typescript/bin/tsc");
+    let tsc_entry = tsc_entry(&packs::project_root());
     let tsc_args: [String; 5] = [
         tsc_entry.to_string_lossy().into_owned(),
         "-p".into(),

@@ -211,7 +211,7 @@ int main() {
 		const input = join(dir, "main.cpp");
 		writeFileSync(input, result.generated);
 		const output = spawnSync("clang++", [
-			"-std=c++20", "-fsyntax-only", "-include",
+			"-std=c++20", "-fconstexpr-steps=20000000", "-fsyntax-only", "-include",
 			fileURLToPath(new URL("../runtime/atomis_runtime.hpp", import.meta.url)), input,
 		], { encoding: "utf8" });
 		assert.equal(output.status, 0, output.stderr);
@@ -354,7 +354,7 @@ function buildAndRun(t, files, lang, flags = [], timeout = 0) {
 		}
 		const binary = join(dir, "main");
 		const compiled = spawnSync(compiler, [
-			lang === "cpp" ? "-std=c++20" : "-std=c17", "-Wall", "-Wextra", "-Werror",
+			...(lang === "cpp" ? ["-std=c++20", "-fconstexpr-steps=20000000"] : ["-std=c17"]), "-Wall", "-Wextra", "-Werror",
 			"-Wno-unused-function", ...flags, "-include", RUNTIME[lang], ...paths, "-o", binary,
 		], { encoding: "utf8" });
 		const generated = Object.values(results).map((result) => result.generated).join("\n");

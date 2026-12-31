@@ -167,6 +167,67 @@ impl CFamilyConfig {
     }
 }
 
+/// Which lines the compiler reads: not the ones inside of a block comment,
+/// nor of an `#if 0`. A test there does not exist, and naming it in the test
+/// main breaks the build of all the others.
+fn compiled_lines(source: &str) -> Vec<bool> {
+    let mut in_comment = false;
+    // For each `#if` that is open: whether it was `#if 0` and is still off.
+    let mut conditions: Vec<bool> = Vec::new();
+    source
+        .split('\n')
+        .map(|line| {
+            let starts_in_comment = in_comment;
+            let mut rest = line;
+            loop {
+                if in_comment {
+                    let Some(end) = rest.find("*/") else { break };
+                    in_comment = false;
+                    rest = &rest[end + 2..];
+                } else {
+                    let Some(start) = rest.find("/*") else { break };
+                    if rest.find("//").is_some_and(|line_comment| line_comment < start) {
+                        break;
+                    }
+                    in_comment = true;
+                    rest = &rest[start + 2..];
+                }
+            }
+            if starts_in_comment {
+                return false;
+            }
+            if let Some(directive) = line.trim_start().strip_prefix('#') {
+                let mut words = directive.split_whitespace();
+                match words.next() {
+                    Some("if") => conditions.push(words.next() == Some("0")),
+                    Some("ifdef" | "ifndef") => conditions.push(false),
+                    Some("else" | "elif" | "elifdef" | "elifndef") => {
+                        if let Some(last) = conditions.last_mut() {
+                            *last = false;
+                        }
+                    }
+                    Some("endif") => {
+                        conditions.pop();
+                    }
+                    _ => {}
+                }
+            }
+            !conditions.contains(&true)
+        })
+        .collect()
+}
+
+/// How the language is chosen, wherever the runtime header is compiled.
+fn language_args(config: &CFamilyConfig) -> Vec<String> {
+    let mut args = vec![format!("-std={}", config.std)];
+    if config.language == Language::Cpp {
+        // The slots of the C++ header are made while it compiles, and the
+        // atomics of Apple's library take more steps than clang allows.
+        args.push("-fconstexpr-steps=20000000".to_string());
+    }
+    args
+}
+
 pub fn discover_cfamily_tests(files: &[ProjectFile], config: &CFamilyConfig) -> Vec<TestCase> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE
@@ -176,8 +237,9 @@ pub fn discover_cfamily_tests(files: &[ProjectFile], config: &CFamilyConfig) -> 
         if !config.is_test(&file.path) {
             continue;
         }
+        let compiled = compiled_lines(&file.source);
         for (index, line) in file.source.split('\n').enumerate() {
-            let Some(capture) = re.captures(line) else {
+            let Some(capture) = re.captures(line).filter(|_| compiled[index]) else {
                 continue;
             };
             tests.push(TestCase {
@@ -236,15 +298,18 @@ async fn runtime_pch(
     let result = supervisor::run(
         config.compiler,
         &[
-            format!("-std={}", config.std),
-            "-g".into(),
-            "-O0".into(),
-            "-x".into(),
-            config.header_language.into(),
-            header.to_string_lossy().into_owned(),
-            "-o".into(),
-            pch.to_string_lossy().into_owned(),
-        ],
+            language_args(config),
+            vec![
+                "-g".into(),
+                "-O0".into(),
+                "-x".into(),
+                config.header_language.into(),
+                header.to_string_lossy().into_owned(),
+                "-o".into(),
+                pch.to_string_lossy().into_owned(),
+            ],
+        ]
+        .concat(),
         RunOptions {
             cwd: session.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
@@ -470,6 +535,30 @@ pub fn parse_clang_diagnostics(stderr: &str, root: &std::path::Path, files: &[Pr
     }
 }
 
+/// The tests did not build, so none ran: that is always a problem of some
+/// line, or a summary of 0 passed and 0 failed looks as if all was well.
+fn tests_not_built(mut diagnostics: Vec<AppDiagnostic>, stderr: &str, catalog: &[TestCase]) -> RunnerEvent {
+    if !diagnostics.iter().any(|one| matches!(one.severity, Severity::Error)) {
+        let lines = || stderr.lines().map(str::trim).filter(|line| !line.is_empty());
+        let reason = lines()
+            .find(|line| line.contains("error:"))
+            .or_else(|| lines().next())
+            .unwrap_or("the compiler did not say why");
+        diagnostics.push(AppDiagnostic {
+            message: format!("The tests did not build, so none ran: {}", reason.chars().take(400).collect::<String>()),
+            path: catalog.first().map(|test| test.path.clone()),
+            severity: Severity::Error,
+            line: catalog.first().map_or(1, |test| test.line),
+            column: 1,
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("clang".to_string()),
+        });
+    }
+    RunnerEvent::Diagnostic { owner: "compiler".to_string(), diagnostics }
+}
+
 /// Generates the test main translation unit (byte parity with
 /// buildCFamilyTestMain in CFamilyDiscovery.ts).
 pub fn build_test_main(tests: &[TestCase], config: &CFamilyConfig) -> String {
@@ -490,7 +579,7 @@ pub fn build_test_main(tests: &[TestCase], config: &CFamilyConfig) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        r#"#define _POSIX_C_SOURCE 199309L
+        r#"#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -624,11 +713,8 @@ pub async fn run(
     let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
     let (pch, pch_ms) = runtime_pch(session, settings, &config, &cancel).await;
     let compile_with = |pch: Option<&std::path::Path>| {
-        let mut compile_args: Vec<String> = vec![
-            format!("-std={}", config.std),
-            "-g".into(),
-            "-O0".into(),
-        ];
+        let mut compile_args = language_args(&config);
+        compile_args.extend(["-g".into(), "-O0".into()]);
         match pch {
             Some(pch) => {
                 compile_args.push("-include-pch".into());
@@ -832,12 +918,7 @@ async fn run_tests(
                     source_location: None,
                 });
             }
-            if !parsed.diagnostics.is_empty() {
-                let _ = events.send(RunnerEvent::Diagnostic {
-                    owner: "compiler".to_string(),
-                    diagnostics: parsed.diagnostics,
-                });
-            }
+            let _ = events.send(tests_not_built(parsed.diagnostics, &compile.stderr, catalog));
             let _ = events.send(empty_summary(compile.duration_ms));
             return;
         }
@@ -895,12 +976,7 @@ async fn run_tests(
                 source_location: None,
             });
         }
-        if !parsed.diagnostics.is_empty() {
-            let _ = events.send(RunnerEvent::Diagnostic {
-                owner: "compiler".to_string(),
-                diagnostics: parsed.diagnostics,
-            });
-        }
+        let _ = events.send(tests_not_built(parsed.diagnostics, &link.stderr, catalog));
         let _ = events.send(empty_summary(link.duration_ms));
         return;
     }
@@ -1150,9 +1226,11 @@ In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../i
 #[cfg(test)]
 mod tests {
     use super::{
-        compile_objects, compiler_stamp, pch_is_stale, runtime_pch_is_fresh, runtime_pch_stamp, CFamilyConfig,
-        ObjectBuild, ObjectsBuilt, C_CONFIG, CPP_CONFIG,
+        build_test_main, compile_objects, compiler_stamp, discover_cfamily_tests, language_args, pch_is_stale,
+        runtime_pch_is_fresh, runtime_pch_stamp, tests_not_built, CFamilyConfig, ObjectBuild, ObjectsBuilt, C_CONFIG,
+        CPP_CONFIG,
     };
+    use crate::protocol::ProjectFile;
     use std::path::Path;
 
     /// A compiler that only finishes once every source has started: run
@@ -1404,6 +1482,58 @@ mod tests {
     #[tokio::test]
     async fn cpp_pch_rejects_previous_mount_and_legacy_cache() {
         check_pch_relocation(CPP_CONFIG).await;
+    }
+
+    /// What a run compiles of ours, with the compiler of this machine: with
+    /// the one of Apple no C++ program built, and no test of C did.
+    #[test]
+    fn the_runtime_header_and_the_test_main_compile_here() {
+        let dir = std::env::temp_dir().join(format!("atomis-ours-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _fixture = PchFixture(dir.clone());
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cfamily/runtime");
+        for (config, entry, test) in [(C_CONFIG, "main.c", "a_test.c"), (CPP_CONFIG, "main.cpp", "a_test.cpp")] {
+            let files = [ProjectFile { path: test.to_string(), uri: String::new(), source: "void test_one(void) {}\n".to_string() }];
+            let main = dir.join(entry);
+            std::fs::write(&main, build_test_main(&discover_cfamily_tests(&files, &config), &config)).unwrap();
+            let source = dir.join(test);
+            std::fs::write(&source, &files[0].source).unwrap();
+            let header = runtime.join(config.runtime_header).to_string_lossy().into_owned();
+            let tests = [&main, &source].map(|path| path.to_string_lossy().into_owned());
+            let binary = dir.join("tests").to_string_lossy().into_owned();
+            let compile = |args: &[&str]| {
+                let output = std::process::Command::new(config.compiler)
+                    .args(language_args(&config))
+                    .args(args)
+                    .output()
+                    .expect("clang");
+                assert!(output.status.success(), "{entry}: {}", String::from_utf8_lossy(&output.stderr));
+            };
+            compile(&["-fsyntax-only", "-x", config.header_language, &header]);
+            compile(&[&tests[0], &tests[1], "-o", &binary, "-lm"]);
+        }
+    }
+
+    #[test]
+    fn a_test_that_is_not_compiled_is_not_named() {
+        let source = "void test_a(void) {}\n#if 0\nvoid test_off(void) {}\n#ifdef X\n#endif\nvoid test_off_too(void) {}\n#else\nvoid test_b(void) {}\n#endif\n/* old:\nvoid test_old(void) {}\n*/\nvoid test_c(void) {} // not /* a start\nvoid test_d(void) {}\n";
+        let files = [ProjectFile { path: "a_test.c".to_string(), uri: String::new(), source: source.to_string() }];
+        let names: Vec<_> = discover_cfamily_tests(&files, &C_CONFIG).into_iter().map(|test| (test.name, test.line)).collect();
+        assert_eq!(names, [("test_a".into(), 1), ("test_b".into(), 8), ("test_c".into(), 13), ("test_d".into(), 14)]);
+    }
+
+    #[test]
+    fn tests_that_do_not_build_are_a_problem_of_a_line() {
+        let files = [ProjectFile { path: "a_test.c".to_string(), uri: String::new(), source: "\nvoid test_one(void);\n".to_string() }];
+        let catalog = discover_cfamily_tests(&files, &C_CONFIG);
+        let crate::languages::runtime::RunnerEvent::Diagnostic { diagnostics, .. } =
+            tests_not_built(Vec::new(), "ld: warning: x\nmain.c:3:1: error: no such thing\n", &catalog)
+        else {
+            panic!("not a diagnostic");
+        };
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!((diagnostics[0].path.as_deref(), diagnostics[0].line), (Some("src/a_test.c"), 2));
+        assert!(diagnostics[0].message.contains("no such thing"), "{}", diagnostics[0].message);
     }
 
     /// The runtime header comes first, as the server compiles: a program's
