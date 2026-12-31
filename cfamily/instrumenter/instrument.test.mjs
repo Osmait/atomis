@@ -1,11 +1,42 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { charArrayType, instrument, scalarArrayType } from "./clive-instrument.mjs";
+
+const STANDARD = { c: "-std=gnu17", cpp: "-std=c++20" };
+
+/** The tests run twice: with the real headers, as the server does when it
+ * can, and from `stubs.test.mjs` with stubs. */
+const STUBS = Boolean(process.env.ATOMIS_TEST_STUBS);
+
+/** The headers that a program includes, precompiled; once for each list. */
+const headersOf = (() => {
+	const built = new Map();
+	let dir;
+	return (source, lang) => {
+		const includes = [...source.matchAll(/^[ \t]*#[ \t]*include[ \t]*<([^>]+)>/gm)]
+			.map(([, header]) => `#if __has_include(<${header}>)\n#include <${header}>\n#endif\n`);
+		const text = [...new Set(includes)].join("");
+		const key = `${lang}\n${text}`;
+		if (built.has(key)) return built.get(key);
+		if (!dir) {
+			dir = mkdtempSync(join(tmpdir(), "clive-headers-"));
+			process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+		}
+		const header = join(dir, `${built.size}.h`);
+		const pch = `${header}.pch`;
+		writeFileSync(header, text);
+		const [compiler, language] = lang === "cpp" ? ["clang++", "c++-header"] : ["clang", "c-header"];
+		const compiled = spawnSync(compiler, [STANDARD[lang], "-g", "-O0", "-x", language, header, "-o", pch], { encoding: "utf8" });
+		assert.equal(compiled.status ?? 0, 0, compiled.stderr);
+		built.set(key, pch);
+		return pch;
+	};
+})();
 
 function run(source, lang, name = lang === "cpp" ? "main.cpp" : "main.c") {
 	const dir = mkdtempSync(join(tmpdir(), "clive-test-"));
@@ -14,7 +45,7 @@ function run(source, lang, name = lang === "cpp" ? "main.cpp" : "main.c") {
 	try {
 		return instrument(source, {
 			inputPath,
-			inputName: inputPath.split("/").at(-1),
+			pch: STUBS ? undefined : headersOf(source, lang),
 			uri: `file://${inputPath}`,
 			lang,
 			autoInspect: true,
@@ -82,8 +113,8 @@ test("C: arrays of numbers get the array probe; char arrays stay strings", () =>
 	);
 });
 
-test("C: an array of a type from a system header keeps the ordinary probe", () => {
-	// The stubbed headers leave these types unknown; clang recovers them as
+test("C: an array of a type from a system header is never taken for one of int", () => {
+	// Stubbed headers leave these types unknown; clang recovers them as
 	// `int[2]` and `const int[2]` and marks the declarations invalid.
 	const source = `#include <pthread.h>
 #include <stddef.h>
@@ -95,9 +126,14 @@ int main(void) {
 }
 `;
 	const result = run(source, "c");
-	assert.match(result.generated, /"locks", locks\);/);
-	assert.match(result.generated, /"sizes", sizes\);/);
-	assert.ok(!/"(locks|sizes)", "/.test(result.generated), result.generated);
+	if (STUBS) {
+		assert.match(result.generated, /"locks", locks\);/);
+		assert.match(result.generated, /"sizes", sizes\);/);
+		assert.ok(!/"(locks|sizes)", "/.test(result.generated), result.generated);
+	} else {
+		assert.match(result.generated, /"locks", "pthread_mutex_t\[2\]", locks\);/);
+		assert.match(result.generated, /"sizes", "const size_t\[2\]", sizes\);/);
+	}
 	assert.match(result.generated, /"counts", "int\[2\]", counts\);/);
 });
 
@@ -324,7 +360,6 @@ test("the per-session worker answers exactly what the CLI writes", async () => {
 
 const runtimePath = (name) => fileURLToPath(new URL(`../runtime/${name}`, import.meta.url));
 const RUNTIME = { c: runtimePath("atomis_runtime.h"), cpp: runtimePath("atomis_runtime.hpp") };
-const STANDARD = { c: "-std=gnu17", cpp: "-std=c++20" };
 
 /** The code of the runtime as objects to link first, as the server does:
  * compiled once for each set of flags. */
@@ -1084,10 +1119,12 @@ int main() {
 	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
 	if (!built) return;
 	const generated = built.results["main.cpp"].generated;
-	assert.match(generated, /\n\tstd::printf\("s\\n"\);\n/);
+	// With stubs nobody knows what `std::printf` is.
+	const line = STUBS ? "" : ", __atomis_log(1, 1, 3, 2)";
+	assert.ok(generated.includes(`\n\tstd::printf("s\\n")${line};\n`), generated);
 	assert.match(generated, /\n\t__atomis_printf_held\("p %d\\n", 1\), __atomis_log_held\(1, 1, 4, 2\);\n/);
 	assert.match(generated, /\{ __atomis_puts_held\("l"\), __atomis_log_held\(1, 1, 5, 18\); \}/);
-	assert.equal(built.stdout, `s\np 1\n${marker("1:4:2")}l\n${marker("1:5:18")}`);
+	assert.equal(built.stdout, `s\n${STUBS ? "" : marker("1:3:2")}p 1\n${marker("1:4:2")}l\n${marker("1:5:18")}`);
 });
 
 const THREADED_PRINTS = {
@@ -1764,4 +1801,150 @@ int main() {
 		[last.r, last.special, last.h, last.d, last.e, last.inner],
 		[["3", 3], ["21", 1], ["4.5", 2], ["3.5", 2], ["5", 1], ["5", 1]],
 	);
+});
+
+const REAL_HEADERS = { skip: STUBS && "only with the real headers" };
+
+test("C: values and loops of the types of the library", REAL_HEADERS, (t) => {
+	const source = `#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+struct Pair { size_t a, b; };
+int main(void) {
+	size_t n = 3;
+	uint32_t wide = 4000000000u;
+	bool on = true;
+	uint8_t bytes[4] = {1, 2, 250};
+	struct Pair pairs[2] = {{1, 2}};
+	FILE *out = stdout;
+	struct timespec spec = {1, 2};
+	register uint8_t quick[2] = {1, 2};
+	for (size_t i = 0; i < n; i++) {
+		printf("%zu\\n", i);
+	}
+	for (uint32_t j = 7; j < 9; j++) printf("%u\\n", j);
+	if (on) puts("on");
+	else puts("off");
+	int value = ({ int inner = 2; printf("in\\n"); inner * 2; });
+	(void)({ int last = 3; printf("%d\\n", last); });
+	int written = ({ printf("four"); });
+	switch (written) {
+	case 4: puts("case");
+		break;
+	default: puts("other");
+	}
+	(void)sizeof quick;
+	return out && spec.tv_nsec && pairs[0].a && wide && value ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c", ["-Wno-gnu-statement-expression"]);
+	if (!built) return;
+	const last = lastOf(built.probes);
+	const shown = Object.fromEntries(Object.entries(last).map(([name, [preview]]) => [name, preview]));
+	assert.deepEqual(shown, {
+		n: "3", wide: "4000000000", on: "1", bytes: "{1, 2, 250, 0}", pairs: "<no preview>", out: "<no preview>",
+		spec: "<no preview>", inner: "2", value: "4", last: "3", written: "4",
+	});
+	assert.equal(
+		built.stdout,
+		`0\n${marker("1:16:3:15:2:i:0")}1\n${marker("1:16:3:15:2:i:1")}2\n${marker("1:16:3:15:2:i:2")}` +
+			`7\n${marker("1:18:35:18:2:j:7")}8\n${marker("1:18:35:18:2:j:8")}on\n${marker("1:19:10")}` +
+			`in\n${marker("1:21:32")}3\n${marker("1:22:2")}fourcase\n${marker("1:25:10")}`,
+	);
+});
+
+test("C++: values and loops of the types of the library", REAL_HEADERS, (t) => {
+	const source = `#include <algorithm>
+#include <array>
+#include <atomic>
+#include <deque>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+struct Point { int x, y; };
+template <class T> std::ostream &operator<<(std::ostream &out, const std::vector<T> &all) {
+	for (const auto &one : all) out << one << ' ';
+	return out;
+}
+int main() {
+	size_t n = 3;
+	std::vector<int> v = {1, 2};
+	std::vector<Point> points(4);
+	std::vector<std::string> words = {"a", "b c"};
+	std::vector<bool> bits = {true, false};
+	std::vector<std::vector<int>> rows = {{1}, {2, 3}};
+	std::vector<int> many(1000, 12345);
+	std::map<std::string, int> ages = {{"ann", 30}, {"bob", 41}};
+	std::set<char> letters = {'a'};
+	std::array<double, 2> pair = {0.5, 2};
+	std::deque<int> none;
+	std::optional<int> some = 5;
+	std::optional<int> empty;
+	std::pair<int, std::string> both = {1, "x"};
+	std::atomic<int> count = 9;
+	std::mutex mutex;
+	std::lock_guard<std::mutex> lock(mutex);
+	auto &alias = v;
+	std::string text = "whole";
+	std::string_view view = text;
+	for (size_t i = 0; i < n; i++) std::cout << i << std::string("!") << '\\n';
+	for (int x : v) {
+		int twice = x * 2;
+		std::cout << twice << '\\n';
+	}
+	for (int round = 0; round < 1; round++) {
+		std::for_each(v.begin(), v.end(), [](int x) { std::cout << x; });
+	}
+	if (n > 5) int unused = 5;
+	std::cout << v << '\\n';
+	std::cout.flush();
+	return empty || none.size() ? 1 : 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", ["-Wno-unused-variable", "-Wno-unused-but-set-variable"]);
+	if (!built) return;
+	const last = lastOf(built.probes);
+	const shown = Object.fromEntries(Object.entries(last).map(([name, [preview]]) => [name, preview]));
+	assert.match(shown.many, /^\{(?:12345, ){60,}(?:12345)?…\}$/);
+	assert.ok(shown.many.length <= 512);
+	assert.equal(built.probes.find((probe) => probe.name === "many").truncated, true);
+	delete shown.many;
+	assert.deepEqual(shown, {
+		n: "3", v: "{1, 2}", points: "<4 items>", words: '{"a", "b c"}', bits: "{1, 0}", rows: "{{1}, {2, 3}}",
+		ages: '{{"ann", 30}, {"bob", 41}}', letters: "{97}", pair: "{0.5, 2}", none: "{}", some: "5",
+		empty: "nullopt", both: '{1, "x"}', count: "9", alias: "<2 items>", text: "whole", view: "whole", twice: "4",
+	});
+	assert.equal(
+		built.stdout,
+		`0!\n${marker("1:40:33:40:2:i:0")}1!\n${marker("1:40:33:40:2:i:1")}2!\n${marker("1:40:33:40:2:i:2")}` +
+			`2\n${marker("1:43:3:41:2:x:1")}4\n${marker("1:43:3:41:2:x:2")}1${marker("1:46:49")}2${marker("1:46:49")}` +
+			`${marker("1:46:3:45:2:round:0")}1 2 \n${marker("1:49:2")}`,
+	);
+});
+
+test("C: a precompiled header that clang refuses is made again, and the program is read without it", REAL_HEADERS, () => {
+	const dir = mkdtempSync(join(tmpdir(), "clive-stale-"));
+	try {
+		const header = join(dir, "h.h");
+		const pch = join(dir, "h.pch");
+		writeFileSync(header, "#include <stddef.h>\n");
+		assert.equal(spawnSync("clang", [STANDARD.c, "-x", "c-header", header, "-o", pch]).status, 0);
+		writeFileSync(`${pch}.toolchain`, "stamp");
+		writeFileSync(header, "#include <stddef.h>\n#include <stdint.h>\n");
+		const inputPath = join(dir, "main.c");
+		const source = "#include <stddef.h>\nint main(void) {\n\tint n = 1;\n\treturn n;\n}\n";
+		writeFileSync(inputPath, source);
+		const result = instrument(source, { inputPath, pch, uri: "file:///main.c", lang: "c", autoInspect: true, manualIds: [], fileId: 1 });
+		assert.deepEqual(result.probes.map((probe) => probe.name), ["n"]);
+		assert.equal(existsSync(`${pch}.toolchain`), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

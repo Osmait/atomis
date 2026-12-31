@@ -122,6 +122,13 @@ static int copy_from(char *to, uintptr_t from, size_t size) {
 
 #define MAX_STRING 500
 
+int __atomis_text_copy(char *out, const void *from, __atomis_size size) {
+	const int number = errno;
+	const int copied = size == 0 || copy_from(out, (uintptr_t)from, size);
+	errno = number;
+	return copied;
+}
+
 int __atomis_text_string(char *out, const void *value, int *cut) {
 	const uintptr_t start = (uintptr_t)value;
 	size_t used = 0;
@@ -746,6 +753,10 @@ void __atomis_put_chars(__ATOMIS_SITE, const void *value) {
 }
 
 void __atomis_put_array(__ATOMIS_SITE, const volatile void *items, int kind, int item_size) {
+	if (kind == 0) {
+		__atomis_put_other(id, line, col, name, type, type_length, size, align, bits);
+		return;
+	}
 	char text[__ATOMIS_PREVIEW_ROOM];
 	int cut = 0;
 	const int length = __atomis_text_array(text, items, kind, item_size, size, &cut);

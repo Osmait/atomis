@@ -1,13 +1,19 @@
 // clive-instrument: the Atomis source instrumenter for C and C++. Parses
-// the file with clang's JSON AST dump using EMPTY STUBS for system includes
-// (only the syntactic shape is needed, and clang's recovery keeps VarDecls
-// with names and byte offsets even when types are unknown), then splices
-// probe/log calls into the ORIGINAL text preserving the newline count. The
+// the file with clang's JSON AST dump, then splices probe/log calls into the
+// ORIGINAL text preserving the newline count.
+//
+// The system headers come from a precompiled header that the server makes
+// (`--pch`): clang writes only what is not in it, so the dump stays small
+// and every type is known. Without one they are EMPTY STUBS. Then clang's
+// recovery keeps many VarDecls with their names and byte offsets, but not
+// `size_t n = 3;` nor a `for` over a std::vector, and prints to std::cout
+// are found in the text. The
 // probe runtime is injected at compile time with `-include`, so user files
 // never gain imports. Parse diagnostics are left to the real compile step,
 // which sees the true headers.
 import { spawnSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -114,12 +120,90 @@ function makeStubs(source) {
 	return stubDir;
 }
 
+/** clang's tree of a file, or undefined when it gave none. */
+function dumpTree(inputPath, lang, headers) {
+	const cpp = lang === "cpp";
+	const result = spawnSync(
+		cpp ? "clang++" : "clang",
+		[
+			"-x",
+			cpp ? "c++" : "c",
+			`-std=${cpp ? "c++20" : "gnu17"}`,
+			...headers,
+			"-Wno-everything",
+			"-ferror-limit=0",
+			"-fsyntax-only",
+			"-Xclang",
+			"-ast-dump=json",
+			inputPath,
+		],
+		{
+			cwd: dirname(inputPath),
+			encoding: "utf8",
+			maxBuffer: 128 * 1024 * 1024,
+		},
+	);
+	try {
+		return { dump: JSON.parse(result.stdout), stderr: result.stderr };
+	} catch {
+		return { stderr: result.stderr ?? "" };
+	}
+}
+
+/** The tree with the real headers of `pch`, or with stubs: `real` tells. */
+function parse(source, { inputPath, lang, pch }) {
+	if (pch && existsSync(pch)) {
+		const { dump, stderr } = dumpTree(inputPath, lang, ["-include-pch", pch]);
+		if (dump) return { dump, real: true };
+		// A header of the system changed under it. Without its stamp the
+		// server makes it again for the next run.
+		if (/PCH file|precompiled header/.test(stderr))
+			rmSync(`${pch}.toolchain`, { force: true });
+	}
+	const stubDir = makeStubs(source);
+	try {
+		const stubs = ["-nostdinc", "-nostdinc++", "-isystem", stubDir];
+		return { dump: dumpTree(inputPath, lang, stubs).dump, real: false };
+	} finally {
+		rmSync(stubDir, { recursive: true, force: true });
+	}
+}
+
+/** The children of a node that are statements of their own, with a `;` of
+ * their own at the end: the ones of a block, and the body of an `if`, a
+ * loop or a label that has no block. */
+function ownStatements(node) {
+	const children = node.inner ?? [];
+	switch (node.kind) {
+		case "CompoundStmt":
+			return children;
+		case "IfStmt":
+			return children.slice(1 + Number(node.hasInit ?? false) + Number(node.hasVar ?? false));
+		case "DoStmt":
+			return children.slice(0, 1);
+		case "ForStmt":
+		case "WhileStmt":
+		case "CXXForRangeStmt":
+		case "CaseStmt":
+		case "DefaultStmt":
+		case "LabelStmt":
+		case "AttributedStmt":
+			return children.slice(-1);
+		default:
+			return [];
+	}
+}
+
+/** The nodes in which a declaration is still there after its statement. */
+const DECLARING_KINDS = new Set(["CompoundStmt", "CaseStmt", "DefaultStmt", "LabelStmt"]);
+
 export function instrument(source, options) {
 	const { inputPath, uri, lang, autoInspect, manualIds, fileId } = options;
 	// Exact generated forms only: merely mentioning the runtime in a comment
 	// must not silently turn instrumentation off.
 	if (
 		source.includes(' __atomis_probe("') ||
+		source.includes(' __atomis_probe_ref("') ||
 		source.includes(' __atomis_probe_array("') ||
 		source.includes(' __atomis_probe_chars("') ||
 		source.includes(", __atomis_log(") ||
@@ -135,46 +219,14 @@ export function instrument(source, options) {
 	const byteSlice = (begin, end) =>
 		sourceBytes.subarray(begin, end).toString("utf8");
 
-	const stubDir = makeStubs(source);
-	let dump;
-	try {
-		const clang = lang === "cpp" ? "clang++" : "clang";
-		const result = spawnSync(
-			clang,
-			[
-				"-x",
-				lang === "cpp" ? "c++" : "c",
-				`-std=${lang === "cpp" ? "c++20" : "gnu17"}`,
-				"-nostdinc",
-				"-nostdinc++",
-				"-isystem",
-				stubDir,
-				"-Wno-everything",
-				"-fsyntax-only",
-				"-Xclang",
-				"-ast-dump=json",
-				inputPath,
-			],
-			{
-				cwd: dirname(inputPath),
-				encoding: "utf8",
-				maxBuffer: 128 * 1024 * 1024,
-			},
-		);
-		try {
-			dump = JSON.parse(result.stdout);
-		} catch {
-			// Unparseable source: run without probes; the real compile reports.
-			return { generated: source, probes: [] };
-		}
-	} finally {
-		rmSync(stubDir, { recursive: true, force: true });
-	}
+	const { dump, real } = parse(source, options);
+	// Unparseable source: run without probes; the real compile reports.
+	if (!dump) return { generated: source, probes: [] };
 	resolveLocations(dump);
 
 	// Names the program gives its own meaning to: a print rewritten to the
-	// runtime's must be the library's. System headers are empty stubs here,
-	// so every declaration clang reports came from the program.
+	// runtime's must be the library's. System headers are precompiled or
+	// empty stubs, so every declaration clang reports came from the program.
 	const programNames = programDeclaredNames(dump);
 	for (const match of source.matchAll(/^[ \t]*#[ \t]*define[ \t]+(\w+)/gm))
 		programNames.add(match[1]);
@@ -199,8 +251,7 @@ export function instrument(source, options) {
 		if (typeof spot.line === "number") state.line = spot.line;
 		return spot;
 	};
-	const inInput = () =>
-		state.file === inputPath || state.file.endsWith(`/${options.inputName}`);
+	const inInput = () => state.file === inputPath;
 
 	const sourceLineOf = () => state.line;
 
@@ -215,15 +266,22 @@ export function instrument(source, options) {
 		const name = varDecl.name;
 		const endByte = startByte + name.length;
 		const id = probeId(uri, startByte, endByte, name);
-		const active =
-			!reason && (autoInspect || manualIds.includes(id));
 		// A type from a stubbed header is unknown to this pass: clang marks
 		// the declaration invalid and recovers its type as `int`, so a
 		// `pthread_mutex_t[2]` would look like an `int[2]`.
 		const typed = lang === "c" && !varDecl.isInvalid;
-		const arrayType = typed
-			? scalarArrayType(varDecl.type?.qualType)
-			: undefined;
+		const written = varDecl.type?.qualType;
+		// With the real headers a `uint8_t[4]` is one too. Not in a register:
+		// such an array has no address.
+		const arrayType =
+			typed && varDecl.storageClass !== "register"
+				? (scalarArrayType(written) ??
+					(real && /^[^()*[\]]+\[\d+\]$/.test(written) ? written : undefined))
+				: undefined;
+		if (typed && !arrayType && varDecl.storageClass === "register" && /\]$/.test(written))
+			reason ??= "no address";
+		const active = !reason && (autoInspect || manualIds.includes(id));
+		const probe = lang === "cpp" && /&$/.test(written ?? "") ? "__atomis_probe_ref" : "__atomis_probe";
 		// A typedef'd buffer (`typedef char name_t[8]`) is still a char
 		// array; it keeps its own name in the preview.
 		const charsType =
@@ -234,11 +292,11 @@ export function instrument(source, options) {
 		if (active)
 			insertions.push({
 				offset: statementEnd,
-				text: arrayType
-					? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
-					: charsType
-						? ` __atomis_probe_chars("${id}", ${line}, ${column}, "${name}", "${charsType}", ${name});`
-						: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
+				text: charsType
+					? ` __atomis_probe_chars("${id}", ${line}, ${column}, "${name}", "${charsType}", ${name});`
+					: arrayType
+						? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
+						: ` ${probe}("${id}", ${line}, ${column}, "${name}", ${name});`,
 			});
 		probes.push({
 			probeId: id,
@@ -318,6 +376,10 @@ export function instrument(source, options) {
 		);
 	};
 
+	// The last statement of `({ … })` is its value, and a marker after it
+	// would be the value then.
+	const valueStatements = new Set();
+
 	const visit = (node, parent) => {
 		if (!node || typeof node !== "object" || !node.kind) {
 			track(node?.loc);
@@ -327,6 +389,11 @@ export function instrument(source, options) {
 		const range = rangeOf(node);
 		track(node.loc);
 		const inMain = inInput();
+
+		if (node.kind === "StmtExpr") {
+			const value = node.inner?.[0]?.inner?.at(-1);
+			if (value) valueStatements.add(value);
+		}
 
 		if (node.kind === "IfStmt" || node.kind === "SwitchStmt") {
 			// C++17 `if (init; cond)` / `switch (init; cond)`: the DeclStmt
@@ -436,22 +503,27 @@ export function instrument(source, options) {
 			node.kind === "DeclStmt" &&
 			inMain &&
 			range &&
-			!range.macro &&
+			// Its type may be a macro (`bool` of <stdbool.h>): only the
+			// name and the end have to be written here.
+			!node.range.end.expansionLoc &&
+			DECLARING_KINDS.has(parent?.kind) &&
+			// Where clang only guesses what a statement is, its end may be
+			// in the middle of it.
+			byteSlice(range.end - 1, range.end) === ";" &&
 			!skipDeclStmts.has(node)
 		) {
 			const varDecls = (node.inner ?? []).filter(
 				(child) => child?.kind === "VarDecl",
 			);
-			if (varDecls.length === 1 && varDecls[0].name) {
+			if (varDecls.some((decl) => decl.loc?.expansionLoc)) {
+				// `DECL(count);`
+			} else if (varDecls.length === 1 && varDecls[0].name) {
 				// clang ≤18 drops the recovered initializer of an unknown-type
 				// VarDecl from the JSON dump entirely (newer clangs keep a
 				// RecoveryExpr and the init marker), so fall back to the
 				// statement text to tell `T x = …;` from `T x;` — including
 				// C++ direct-initialization `Foo x(5);`.
-				const statementText = byteSlice(range.begin, range.end);
-				const afterName = statementText.slice(
-					statementText.indexOf(varDecls[0].name),
-				);
+				const afterName = byteSlice(varDecls[0].loc?.offset ?? range.begin, range.end);
 				const initialized =
 					varDecls[0].init !== undefined || /[={(]/.test(afterName);
 				if (constDepth > 0)
@@ -468,10 +540,12 @@ export function instrument(source, options) {
 		}
 
 		if (
-			parent?.kind === "CompoundStmt" &&
+			parent &&
+			ownStatements(parent).includes(node) &&
+			!valueStatements.has(node) &&
 			// A comma marker can only extend an expression, never a control
 			// statement (e.g. a try/catch containing cout/cerr further inside).
-			(node.kind.endsWith("Expr") || node.kind.endsWith("Operator")) &&
+			/(?:Expr|Operator|ExprWithCleanups)$/.test(node.kind) &&
 			inMain &&
 			range &&
 			!range.macro &&
@@ -484,6 +558,9 @@ export function instrument(source, options) {
 			else if (/\bcout\b|\bprintf\s*\(|\bputs\s*\(/.test(text)) fd = 1;
 			const held = heldPrint(text, programNames);
 			if (held) fd = held.fd;
+			// `std::cout.rdbuf(…)` prints nothing, and what a marker does to
+			// the stream may not be done before the next such call.
+			else if (/^(?:std\s*::\s*)?c(?:out|err)\s*\.\s*(?!(?:write|put)\b)/.test(text)) fd = 0;
 			if (fd && !markedStatements.has(range.begin)) {
 				markedStatements.add(range.begin);
 				const enclosing = loops.at(-1);
@@ -513,7 +590,7 @@ export function instrument(source, options) {
 	// and get their marker via the same comma operator, before the semicolon
 	// that ends them.
 	const byteAt = byteOffsets(source);
-	for (const found of streamStatements(source)) {
+	for (const found of real ? [] : streamStatements(source)) {
 		if (!found.qualified && programNames.has(found.name)) continue;
 		const { byte: begin, line, column } = byteAt(found.begin);
 		if (markedStatements.has(begin)) continue;
@@ -541,15 +618,15 @@ export function instrument(source, options) {
 			right.offset - left.offset ||
 			Number(right.first ?? false) - Number(left.first ?? false),
 	);
-	let generatedBytes = sourceBytes;
-	for (const item of insertions)
-		if (item.offset <= generatedBytes.length)
-			generatedBytes = Buffer.concat([
-				generatedBytes.subarray(0, item.offset),
-				Buffer.from(item.text, "utf8"),
-				generatedBytes.subarray(item.offset),
-			]);
-	const generated = generatedBytes.toString("utf8");
+	const pieces = [];
+	let at = 0;
+	for (const item of insertions.reverse()) {
+		if (item.offset > sourceBytes.length) continue;
+		pieces.push(sourceBytes.subarray(at, item.offset), Buffer.from(item.text, "utf8"));
+		at = item.offset;
+	}
+	pieces.push(sourceBytes.subarray(at));
+	const generated = Buffer.concat(pieces).toString("utf8");
 	if (newlines(source) !== newlines(generated))
 		return { generated: source, probes: [] };
 	return { generated, probes };
@@ -830,6 +907,7 @@ export function runCli(argv) {
 		else if (arg === "--uri") options.uri = next() ?? options.uri;
 		else if (arg === "--version") options.version = Number(next() ?? 1);
 		else if (arg === "--file-id") options.fileId = Number(next() ?? 0);
+		else if (arg === "--pch") options.pch = next();
 		else if (arg === "--manual") options.manual.push(next() ?? "");
 		else {
 			process.stderr.write(`clive-instrument: invalid argument: ${arg}\n`);
@@ -851,7 +929,7 @@ export function runCli(argv) {
 	const source = readFileSync(options.input, "utf8");
 	const result = instrument(source, {
 		inputPath: options.input,
-		inputName: options.input.split("/").at(-1) ?? options.input,
+		pch: options.pch,
 		uri: options.uri,
 		lang: options.lang,
 		autoInspect: options.autoInspect,

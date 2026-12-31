@@ -115,6 +115,9 @@ pub struct Request<'a> {
     pub manual: &'a [String],
     pub output: &'a str,
     pub source_map: &'a str,
+    /// What the CLI gets as `extra_args`.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub args: &'a [String],
 }
 
 pub struct Answer {
@@ -347,6 +350,7 @@ mod tests {
             manual: &[],
             output: "",
             source_map: "",
+            args: &[],
         }
     }
 

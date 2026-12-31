@@ -32,7 +32,7 @@
     "go:test": "node scripts/go-test.mjs",
     "ts:test": "node --test ts/instrumenter/instrument.test.mjs",
     "py:test": "python3 -m unittest discover -s python/instrumenter -p 'instrument_test.py'",
-    "cfamily:test": "node --test cfamily/instrumenter/instrument.test.mjs",
+    "cfamily:test": "node --test cfamily/instrumenter/instrument.test.mjs cfamily/instrumenter/stubs.test.mjs",
     "scripts:test": "node --test scripts/*.test.mjs",
     "desktop:build": "pnpm build && node scripts/desktop-build.mjs",
     "desktop:bundle": "pnpm desktop:build && pnpm --filter @atomis/desktop bundle:linux",

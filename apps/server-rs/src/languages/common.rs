@@ -30,8 +30,8 @@ pub struct InstrumentConfig<'a> {
     pub extra_args: &'a (dyn Fn(&str) -> Vec<String> + Sync),
     pub timeout_ms: u64,
     /// A long-lived worker for this instrumenter, tried before spawning
-    /// `command` per file (see `instrument_worker`). Only for instrumenters
-    /// that take no `extra_args`.
+    /// `command` per file (see `instrument_worker`). It gets the
+    /// `extra_args` as a list.
     pub worker: Option<crate::languages::instrument_worker::WorkerSpec>,
 }
 
@@ -131,6 +131,7 @@ pub async fn instrument_files(
                 file_id,
                 snapshot.version,
                 settings,
+                &(config.extra_args)(&file.path),
             )
             .await
             {
@@ -321,6 +322,7 @@ async fn instrument_with_worker(
     file_id: u32,
     version: u64,
     settings: &SessionSettings,
+    args: &[String],
 ) -> Result<String, crate::languages::instrument_worker::CliFallback> {
     use crate::languages::instrument_worker::CliFallback;
     // The CLI refuses anything over 1 MiB with a message; let it.
@@ -347,6 +349,7 @@ async fn instrument_with_worker(
             manual: &settings.manual_probe_ids,
             output: &output,
             source_map: &source_map,
+            args,
         },
     )
     .await?;

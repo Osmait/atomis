@@ -17,6 +17,7 @@ namespace __atomis {
 // The text of a value.
 struct preview {
 	char text[__ATOMIS_PREVIEW_ROOM];
+	// Less than 0 when there is nothing to show.
 	int length = 0;
 	int cut = 0;
 };
@@ -27,6 +28,12 @@ struct preview {
 void stream(preview &into, void (*write)(std::ostream &, const void *), const void *value);
 // `text`, cut at the length of a preview.
 void copy(preview &into, const char *text, __atomis_size length);
+// The same for text that may not be there any more.
+void copy_view(preview &into, const char *text, __atomis_size length);
+// Adds to a text, with room left for its end; false once it is full.
+bool add(preview &into, const char *text, __atomis_size length);
+// The end of a list that is full.
+void add_cut(preview &into);
 void log(int fd, int file_id, int line, int col);
 void log_loop(int fd, int file_id, int line, int col, int loop_line, int loop_col,
               const char *variable, const char *value);
@@ -96,6 +103,18 @@ template <class T> void show_pointer(preview &into, T *value) {
 		    into.text, const_cast<const void *>(static_cast<const volatile void *>(value)));
 }
 
+template <class T> constexpr bool name_begins(const char *with) {
+	const type_text name = type_name<T>();
+	int at = 0;
+	while (with[at] != '\0' && at < name.length && name.text[at] == with[at]) ++at;
+	return with[at] == '\0';
+}
+
+// A class of the library. Its values are shown from here: an `operator<<`
+// that the program has for `std::vector<T>` may not compile for the `T` of
+// this one, and nobody asked for it.
+template <class T> constexpr bool is_std = __is_class(T) && name_begins<T>("std::");
+
 // Text that knows its length: std::string and std::string_view.
 template <class T>
 concept text_like = requires(const T &value) {
@@ -103,6 +122,38 @@ concept text_like = requires(const T &value) {
 	static_cast<const char *>(value.data());
 	static_cast<__atomis_size>(value.size());
 };
+
+// One that has its items for itself: a `std::span` may outlive them.
+template <class T>
+concept container = is_std<T> && !text_like<T> && requires(const T &value) {
+	typename T::value_type;
+	value.begin();
+	value.end();
+	value.size();
+} && (requires { typename T::allocator_type; } ||
+      requires(T &value, const typename T::value_type &item) { value.fill(item); });
+
+template <class T>
+concept pair_like = is_std<T> && requires(const T &value) {
+	value.first;
+	value.second;
+};
+
+template <class T> constexpr bool is_optional = is_std<T> && name_begins<T>("std::optional<");
+
+// Whether an item of a container has a text that no code of the program
+// makes.
+template <class T> constexpr bool is_item() {
+	using U = plain<T>;
+	if constexpr (__is_integral(U) || __is_floating_point(U) || __is_enum(U)) return true;
+	else if constexpr (!is_std<U>) return false;
+	else if constexpr (text_like<U>) return requires(const U &value) { value.capacity(); };
+	else if constexpr (container<U>) return is_item<typename U::value_type>();
+	else if constexpr (pair_like<U>)
+		return is_item<decltype(U::first)>() && is_item<decltype(U::second)>();
+	else if constexpr (is_optional<U>) return is_item<typename U::value_type>();
+	else return false;
+}
 
 // What a smart pointer streams is the pointer that it holds.
 template <class T>
@@ -115,12 +166,46 @@ concept smart_pointer = requires(const T &value) {
 template <class T> constexpr bool is_streamed() {
 	using U = plain<T>;
 	if constexpr (__is_integral(U) || __is_floating_point(U) || pointer<U>::is ||
-	              array<T>::is || text_like<T> || smart_pointer<T>)
+	              array<T>::is || text_like<U> || smart_pointer<U>)
+		return false;
+	else if constexpr (is_std<U> && !name_begins<U>("std::complex<") &&
+	                   !name_begins<U>("std::bitset<") && !name_begins<U>("std::filesystem::"))
 		return false;
 	else return requires(std::ostream &out, const T &value) { out << value; };
 }
 
-template <class T> void show(preview &into, const T &value) {
+template <class T> void show(preview &into, const T &value, bool owned = false);
+
+template <class T> bool add_item(preview &into, const T &value) {
+	using U = plain<T>;
+	if constexpr (container<U>) {
+		if (!add(into, "{", 1)) return false;
+		bool first = true;
+		for (const auto &item : value) {
+			if (!first && !add(into, ", ", 2)) return false;
+			first = false;
+			if (!add_item<typename U::value_type>(into, item)) return false;
+		}
+		return add(into, "}", 1);
+	} else if constexpr (pair_like<U>)
+		return add(into, "{", 1) && add_item(into, value.first) && add(into, ", ", 2) &&
+		       add_item(into, value.second) && add(into, "}", 1);
+	else if constexpr (is_optional<U>)
+		return value.has_value() ? add_item(into, *value) : add(into, "nullopt", 7);
+	else if constexpr (text_like<U>)
+		return add(into, "\"", 1) && add(into, value.data(), value.size()) &&
+		       add(into, "\"", 1);
+	else {
+		preview item;
+		show(item, value);
+		return add(into, item.text, __atomis_size(item.length));
+	}
+}
+
+// `owned` is for the variable that is the value, and not a reference to
+// it: what a reference names may be another thread's to change, and then
+// there is no going over its items.
+template <class T> void show(preview &into, const T &value, bool owned) {
 	using U = plain<T>;
 	if constexpr (is_integer<U>) {
 		if constexpr (is_signed<U>) into.length = __atomis_text_signed(into.text, value);
@@ -158,17 +243,31 @@ template <class T> void show(preview &into, const T &value) {
 		} else show_pointer(into, &value[0]);
 	} else if constexpr (is_streamed<T>())
 		stream(into, write<T>, __builtin_addressof(value));
-	else if constexpr (text_like<T>)
-		copy(into, value.data(), value.size());
-	else if constexpr (smart_pointer<T>)
+	else if constexpr (text_like<U> && !is_volatile<T>) {
+		if constexpr (requires { value.capacity(); }) copy(into, value.data(), value.size());
+		else copy_view(into, value.data(), value.size());
+	} else if constexpr (smart_pointer<U> && !is_volatile<T>)
 		show_pointer(into, value.get());
+	else if constexpr (is_std<U> && !is_volatile<T>) {
+		if constexpr (is_item<U>())
+			if (owned) {
+				if (!add_item(into, value)) add_cut(into);
+				return;
+			}
+		if constexpr (container<U>) {
+			add(into, "<", 1);
+			add_item(into, value.size());
+			add(into, " items>", 7);
+		} else if constexpr (requires { value.load(); }) show(into, value.load());
+		else into.length = -1;
+	}
 	else if constexpr (requires { +value; } && __is_enum(U))
 		into.length = __atomis_text_signed(into.text, (long long)+value);
 	else copy(into, "<no operator<<>", 15);
 }
 
 template <class T>
-void probe(const char *id, int line, int col, const char *name, const T &value) {
+void probe(const char *id, int line, int col, const char *name, const T &value, bool owned) {
 	using U = plain<T>;
 	static constexpr type_text type = type_name<T>();
 	constexpr int size = int(sizeof(T)), align = int(alignof(T));
@@ -184,7 +283,9 @@ void probe(const char *id, int line, int col, const char *name, const T &value) 
 		                    double(value));
 	else {
 		preview text;
-		show(text, value);
+		show(text, value, owned);
+		// Nothing to say of a std::mutex.
+		if (text.length < 0) return;
 		__atomis_put_text(id, line, col, name, type.text, type.length, size, align,
 		                  __is_integral(U) || __is_enum(U) ? size * 8 : 0, text.text,
 		                  __atomis_size(text.length), text.cut);
@@ -196,7 +297,8 @@ void loop(int fd, int file_id, int line, int col, int loop_line, int loop_col,
           const char *variable, const T &value) {
 	preview text;
 	show(text, value);
-	log_loop(fd, file_id, line, col, loop_line, loop_col, variable, text.text);
+	log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
+	         text.length < 0 ? "?" : text.text);
 }
 
 // The program's own operator<< must not run under the lock: it could wait
@@ -212,7 +314,8 @@ void loop_held(int fd, int file_id, int line, int col, int loop_line, int loop_c
 	} else {
 		preview text;
 		show(text, value);
-		log_held(fd, file_id, line, col, loop_line, loop_col, variable, text.text);
+		log_held(fd, file_id, line, col, loop_line, loop_col, variable,
+		         text.length < 0 ? "?" : text.text);
 	}
 }
 
@@ -226,7 +329,14 @@ void loop_held(int fd, int file_id, int line, int col, int loop_line, int loop_c
 template <class T>
 static constexpr void __atomis_probe(const char *id, int line, int col, const char *name,
                                      const T &value) {
-	if (!__builtin_is_constant_evaluated()) __atomis::probe(id, line, col, name, value);
+	if (!__builtin_is_constant_evaluated()) __atomis::probe(id, line, col, name, value, true);
+}
+
+// The same for a variable that is a reference.
+template <class T>
+static constexpr void __atomis_probe_ref(const char *id, int line, int col, const char *name,
+                                         const T &value) {
+	if (!__builtin_is_constant_evaluated()) __atomis::probe(id, line, col, name, value, false);
 }
 
 constexpr void __atomis_log(int fd, int file_id, int line, int col) {

@@ -8,7 +8,8 @@
 // on every run; clang's own AST dump still runs per file.
 //
 // Request:  {"id", "inputPath", "lang", "uri", "version", "fileId",
-//            "autoInspect", "manual", "output", "sourceMap"}
+//            "autoInspect", "manual", "output", "sourceMap",
+//            "args": ["--pch", path], as on the CLI, when there is one}
 // Answer:   {"id", "json", "generated"} or {"id", "error"}. The server
 //           writes the files; `json` is exactly what the CLI prints.
 import { readFileSync, statSync } from "node:fs";
@@ -26,7 +27,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 			throw new Error(`${request.inputPath} exceeds 1 MiB`);
 		const result = instrument(readFileSync(request.inputPath, "utf8"), {
 			inputPath: request.inputPath,
-			inputName: request.inputPath.split("/").at(-1) ?? request.inputPath,
+			pch: request.args?.[0] === "--pch" ? request.args[1] : undefined,
 			uri: request.uri,
 			lang: request.lang === "cpp" ? "cpp" : "c",
 			autoInspect: request.autoInspect,

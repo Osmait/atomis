@@ -67,6 +67,29 @@ void copy(preview &into, const char *text, __atomis_size length) {
 	into.text[into.length] = '\0';
 }
 
+void copy_view(preview &into, const char *text, __atomis_size length) {
+	char kept[__ATOMIS_MAX_PREVIEW + 1];
+	if (length > sizeof kept) length = sizeof kept;
+	if (__atomis_text_copy(kept, text, length)) copy(into, kept, length);
+	else into.length = __atomis_text_pointer(into.text, text);
+}
+
+bool add(preview &into, const char *text, __atomis_size length) {
+	const __atomis_size room = __ATOMIS_MAX_PREVIEW - 8 - __atomis_size(into.length);
+	// Half of a number is another number.
+	if (length > room && length < 64) return false;
+	const __atomis_size end = __atomis_text_end(text, length, room);
+	for (__atomis_size at = 0; at < end; ++at) into.text[into.length++] = text[at];
+	into.text[into.length] = '\0';
+	return end == length;
+}
+
+void add_cut(preview &into) {
+	for (const char *mark = "…}"; *mark != '\0'; ++mark) into.text[into.length++] = *mark;
+	into.text[into.length] = '\0';
+	into.cut = 1;
+}
+
 void stream(preview &into, void (*write)(std::ostream &, const void *), const void *value) {
 	const KeepErrno keep;
 	bounded_buffer buffer;

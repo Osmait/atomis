@@ -285,9 +285,8 @@ async fn runtime_objects(
         let stamp_path = target.join(format!("{}.o.toolchain", code.file));
         async move {
             let stamp = runtime_stamp(code.compiler, &source);
-            let stored = tokio::fs::read_to_string(&stamp_path).await.unwrap_or_default();
             let path = object.to_string_lossy().into_owned();
-            if stored == stamp && tokio::fs::metadata(&object).await.is_ok() {
+            if is_fresh(&object, &stamp_path, &stamp).await {
                 return Ok((path, 0.0));
             }
             let _ = crate::exec::beneath::remove_file(&session.root, &stamp_path).await;
@@ -358,43 +357,195 @@ fn runtime_libraries() -> &'static [&'static str] {
     }
 }
 
-/// Precompiles the runtime header, once for a session. Returns None when
-/// the PCH cannot be built, and the caller falls back to including the
-/// header the ordinary way: a slower run beats a broken one.
-async fn runtime_pch(
+/// The directives that a file starts with, up to its last `#include <…>`:
+/// what its precompiled header is made of. The first line that is anything
+/// else but a comment or a one-line `#define` ends them, a file of the
+/// project included too: what comes after it may depend on it.
+///
+/// The compiler reads these lines again after the precompiled header. By
+/// then the headers are there, and a `#define` with the same text is no
+/// redefinition.
+fn leading_directives(source: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut in_comment = false;
+    for line in source.lines() {
+        let mut line = line.trim();
+        if in_comment {
+            let Some(end) = line.find("*/") else { continue };
+            in_comment = false;
+            line = line[end + 2..].trim_start();
+        }
+        if line.starts_with("/*") {
+            match line.find("*/") {
+                // Something after a comment is read as anything else.
+                Some(end) => line = line[end + 2..].trim_start(),
+                None => {
+                    in_comment = true;
+                    continue;
+                }
+            }
+        }
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let Some(directive) = line.strip_prefix('#').map(str::trim_start) else { break };
+        if let Some(header) = system_header(directive) {
+            lines.push(format!("#include <{header}>"));
+        } else if directive.starts_with("define ") && !line.ends_with('\\') && !line.contains("/*") {
+            lines.push(line.to_string());
+        } else {
+            break;
+        }
+    }
+    let last = lines.iter().rposition(|line| line.starts_with("#include"));
+    lines.truncate(last.map_or(0, |last| last + 1));
+    lines
+}
+
+/// The header of an `include <…>` with nothing after it but a comment.
+fn system_header(directive: &str) -> Option<&str> {
+    let (header, rest) = directive.strip_prefix("include")?.trim_start().strip_prefix('<')?.split_once('>')?;
+    let rest = rest.trim();
+    let plain = !header.is_empty() && !header.contains(['"', '\\']);
+    (plain && (rest.is_empty() || rest.starts_with("//"))).then_some(header)
+}
+
+/// Every system header that the files name, wherever they do.
+fn system_headers<'a>(files: impl Iterator<Item = &'a ProjectFile>) -> Vec<&'a str> {
+    let mut headers: Vec<&str> = Vec::new();
+    for file in files {
+        for line in file.source.lines() {
+            let Some(directive) = line.trim_start().strip_prefix('#') else { continue };
+            let Some((header, _)) = directive
+                .trim_start()
+                .strip_prefix("include")
+                .and_then(|rest| rest.trim_start().strip_prefix('<'))
+                .and_then(|rest| rest.split_once('>'))
+            else {
+                continue;
+            };
+            if !header.is_empty() && !header.contains(['"', '\\']) && !headers.contains(&header) {
+                headers.push(header);
+            }
+        }
+    }
+    headers
+}
+
+/// The precompiled headers of a run.
+#[derive(Default)]
+struct Precompiled {
+    /// To compile with: exactly what the files start with, after the
+    /// runtime's header. None when they start in different ways, for one
+    /// compiler takes all of them.
+    program: Option<std::path::PathBuf>,
+    /// To read the program with, for its instrumenter: only the types have
+    /// to be there, so it may have more headers than a file names.
+    reading: Option<std::path::PathBuf>,
+    duration_ms: f64,
+}
+
+/// Makes the precompiled headers of the program, or takes the ones of the
+/// run before. The headers of the library are most of the work of a small
+/// program: <iostream> takes 0.4 s, for the compiler and then again for the
+/// instrumenter, on each run.
+///
+/// One that cannot be made is not there, and the caller includes the header
+/// the ordinary way: a slower run beats a broken one.
+async fn precompile(
+    session: &Session,
+    snapshot: &Snapshot,
+    settings: &SessionSettings,
+    config: &CFamilyConfig,
+    cancel: &CancellationToken,
+) -> Precompiled {
+    let mut made = Precompiled::default();
+    let mut starts = snapshot
+        .files
+        .iter()
+        .filter(|file| config.is_code(&file.path) && !config.is_test(&file.path))
+        .map(|file| leading_directives(&file.source));
+    let first = starts.next().unwrap_or_default();
+    let common = !first.is_empty() && starts.all(|other| other == first);
+    let program = common.then(|| {
+        // The program's own `#define`s before its first header come before
+        // ours too: they may set how all of the library is read.
+        let (before, after) = first.split_at(first.iter().position(|line| line.starts_with("#include")).unwrap_or(0));
+        format!("{}#include \"{}\"\n{}", lines(before), runtime_header(config).display(), lines(after))
+    });
+    let headers = system_headers(snapshot.files.iter().filter(|file| !config.is_test(&file.path)));
+    if let Some(text) = &program {
+        let (pch, took) = precompiled_header(session, settings, config, cancel, text).await;
+        made.program = pch;
+        made.duration_ms += took;
+        if headers.iter().all(|header| first.contains(&format!("#include <{header}>"))) {
+            made.reading = made.program.clone();
+        }
+    }
+    if made.reading.is_none() && !headers.is_empty() && !cancel.is_cancelled() {
+        let text: String = headers
+            .iter()
+            .map(|header| format!("#if __has_include(<{header}>)\n#include <{header}>\n#endif\n"))
+            .collect();
+        let (pch, took) = precompiled_header(session, settings, config, cancel, &text).await;
+        made.reading = pch;
+        made.duration_ms += took;
+    }
+    made
+}
+
+fn lines(lines: &[String]) -> String {
+    lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect()
+}
+
+/// The repository's copy, not the session's: `generated/` is written again
+/// for each session, and clang refuses a precompiled header with a newer
+/// file under it.
+fn runtime_header(config: &CFamilyConfig) -> std::path::PathBuf {
+    crate::languages::packs::project_root().join("cfamily/runtime").join(config.runtime_header)
+}
+
+/// How many precompiled headers a session keeps. One of C++ takes 20 MB; a
+/// line of includes that is being written makes one for each pause.
+const KEPT_HEADERS: usize = 4;
+
+/// The precompiled header of `text`, from the session's `target/` when it
+/// is there, and how long it took to make.
+async fn precompiled_header(
     session: &Session,
     settings: &SessionSettings,
     config: &CFamilyConfig,
     cancel: &CancellationToken,
+    text: &str,
 ) -> (Option<std::path::PathBuf>, f64) {
-    // The repository's copy, not the session's: `generated/` is rewritten on
-    // every run, so its mtime always looks newer than the PCH and the header
-    // would be recompiled every time — which measured slower than not
-    // precompiling at all. The two files have identical content; the session
-    // copy is scaffolded from this one.
-    let header = crate::languages::packs::project_root()
-        .join("cfamily/runtime")
-        .join(config.runtime_header);
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (config.compiler, config.std, text).hash(&mut hasher);
     let target = session.root.join("target");
     if crate::exec::beneath::create_dir_all(&session.root, &target).await.is_err() {
         return (None, 0.0);
     }
-    let pch = target.join(format!("{}-runtime.pch", config.runtime_header));
-    // Reuse it while it is at least as new as the header it was built from
-    // AND the compiler is still the binary that built it. A persistent
-    // workspace outlives clang upgrades, and clang refuses a foreign PCH
-    // with an error the diagnostics regex cannot map to any source line.
-    let stamp_path = target.join(format!("{}-runtime.pch.toolchain", config.runtime_header));
-    let stamp = runtime_stamp(config.compiler, &header);
-    if runtime_pch_is_fresh(&pch, &header, &stamp_path, &stamp).await {
+    let header = target.join(format!("headers-{:016x}.h", hasher.finish()));
+    let pch = header.with_extension("h.pch");
+    let stamp_path = header.with_extension("h.pch.toolchain");
+    // A persistent workspace outlives upgrades of clang, which refuses the
+    // PCH of another one with an error that names no line of the program.
+    let stamp = format!("{}\n{text}", runtime_stamp(config.compiler, &runtime_header(config)));
+    if is_fresh(&pch, &stamp_path, &stamp).await {
+        let touched = stamp_path.clone();
+        // The ones used last are the ones to keep.
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::File::options().append(true).open(touched)?.set_modified(std::time::SystemTime::now())
+        })
+        .await;
         return (Some(pch), 0.0);
     }
-    // A cancelled/failed rebuild can leave a partial PCH. Never leave an old
-    // success stamp alongside that file, even when the header path is unchanged.
-    if let Err(error) = tokio::fs::remove_file(&stamp_path).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return (None, 0.0);
-        }
+    // A cancelled or failed build can leave a partial PCH: never with the
+    // stamp of an old success next to it.
+    let _ = crate::exec::beneath::remove_file(&session.root, &stamp_path).await;
+    drop_old_headers(&session.root, &target).await;
+    if crate::exec::beneath::write(&session.root, &header, text, None).await.is_err() {
+        return (None, 0.0);
     }
     let mut args = vec![
         format!("-std={}", config.std),
@@ -421,11 +572,39 @@ async fn runtime_pch(
         },
     )
     .await;
-    if result.exit_code == Some(0) {
-        let _ = crate::exec::beneath::write(&session.root, &stamp_path, &stamp, None).await;
-        (Some(pch), result.duration_ms)
-    } else {
-        (None, result.duration_ms)
+    if result.exit_code != Some(0) || result.cancelled {
+        return (None, result.duration_ms);
+    }
+    let _ = crate::exec::beneath::write(&session.root, &stamp_path, &stamp, None).await;
+    (Some(pch), result.duration_ms)
+}
+
+/// Makes room for one more precompiled header, and takes away what older
+/// versions of Atomis left. Only files with the names of ours.
+async fn drop_old_headers(root: &std::path::Path, target: &std::path::Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(target).await else { return };
+    let mut kept = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("atomis_runtime.h") && name.contains("-runtime.pch") {
+            let _ = crate::exec::beneath::remove_file(root, &entry.path()).await;
+        } else if name.starts_with("headers-") && name.ends_with(".h") {
+            let stamp = entry.path().with_extension("h.pch.toolchain");
+            let used = tokio::fs::metadata(&stamp).await.and_then(|meta| meta.modified()).ok();
+            kept.push((used, entry.path()));
+        }
+    }
+    kept.sort();
+    let extra = (kept.len() + 1).saturating_sub(KEPT_HEADERS);
+    for (_, header) in kept.into_iter().take(extra) {
+        drop_header(root, &header.with_extension("h.pch")).await;
+    }
+}
+
+/// Takes a precompiled header away, its stamp first.
+async fn drop_header(root: &std::path::Path, pch: &std::path::Path) {
+    for path in [pch.with_extension("pch.toolchain"), pch.to_path_buf(), pch.with_extension("")] {
+        let _ = crate::exec::beneath::remove_file(root, &path).await;
     }
 }
 
@@ -454,22 +633,10 @@ fn pch_is_stale(stderr: &str) -> bool {
         || stderr.contains("in precompiled file")
 }
 
-async fn runtime_pch_is_fresh(
-    pch: &std::path::Path,
-    header: &std::path::Path,
-    stamp_path: &std::path::Path,
-    stamp: &str,
-) -> bool {
-    let fresh = match (tokio::fs::metadata(pch).await, tokio::fs::metadata(header).await) {
-        (Ok(built), Ok(source)) => match (built.modified(), source.modified()) {
-            (Ok(built), Ok(source)) => built >= source,
-            _ => false,
-        },
-        _ => false,
-    };
-    fresh && tokio::fs::read_to_string(stamp_path)
-        .await
-        .is_ok_and(|stored| stored == stamp)
+/// Whether what was built is there, and from what `stamp` says.
+async fn is_fresh(built: &std::path::Path, stamp_path: &std::path::Path, stamp: &str) -> bool {
+    tokio::fs::metadata(built).await.is_ok()
+        && tokio::fs::read_to_string(stamp_path).await.is_ok_and(|stored| stored == stamp)
 }
 
 /// Identity of the compiler binary itself (size + mtime of what PATH
@@ -767,6 +934,13 @@ pub async fn run(
     let test_catalog = discover_cfamily_tests(&snapshot.files, &config);
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
     let _ = reset_generated(&session.root).await;
+    let (headers, objects) = tokio::join!(
+        precompile(session, snapshot, settings, &config, &cancel),
+        runtime_objects(session, settings, &config, &cancel),
+    );
+    if cancel.is_cancelled() {
+        return cancelled_outcome(metrics, "superseded");
+    }
     let instrumenter = packs::instrumenter_path(config.language);
     let lang_flag = lang_flag(&config);
     let outcome = instrument_files(
@@ -784,7 +958,10 @@ pub async fn run(
                 "--lang".to_string(),
                 lang_flag.to_string(),
             ],
-            extra_args: &|_| Vec::new(),
+            extra_args: &|_| match &headers.reading {
+                Some(pch) => vec!["--pch".to_string(), pch.to_string_lossy().into_owned()],
+                None => Vec::new(),
+            },
             timeout_ms: 15_000,
             // Its own worker per session, inside the session's sandbox:
             // the instrumenter runs clang on the user's file.
@@ -825,11 +1002,6 @@ pub async fn run(
         .root
         .join("target")
         .join(format!("{lang_flag}-bin"));
-    let _ = tokio::fs::create_dir_all(session.root.join("target")).await;
-    let ((pch, pch_ms), objects) = tokio::join!(
-        runtime_pch(session, settings, &config, &cancel),
-        runtime_objects(session, settings, &config, &cancel),
-    );
     let (objects, objects_ms) = match objects {
         Ok(built) => built,
         Err(failed) if failed.cancelled || cancel.is_cancelled() => return cancelled_outcome(metrics, "superseded"),
@@ -893,21 +1065,18 @@ pub async fn run(
         };
         async move { supervisor::run(config.compiler, &compile_args, options).await }
     };
-    let mut compile = compile_with(pch.as_deref()).await;
+    let mut compile = compile_with(headers.program.as_deref()).await;
     // A system header updated under a persistent workspace (a libc or
     // libstdc++ upgrade without a clang one) makes clang refuse the PCH;
     // its stamp only knows the compiler. Drop it and compile with the
     // header itself — the next run rebuilds it.
-    if let Some(stale) = pch.as_deref().filter(|_| compile.exit_code != Some(0) && pch_is_stale(&compile.stderr)) {
-        let _ = crate::exec::beneath::remove_file(&session.root, stale).await;
-        let mut stamp = stale.as_os_str().to_owned();
-        stamp.push(".toolchain");
-        let _ = crate::exec::beneath::remove_file(&session.root, std::path::Path::new(&stamp)).await;
+    if let Some(stale) = headers.program.as_deref().filter(|_| compile.exit_code != Some(0) && pch_is_stale(&compile.stderr)) {
+        drop_header(&session.root, stale).await;
         let retry = compile_with(None).await;
         compile = supervisor::ProcessResult { duration_ms: compile.duration_ms + retry.duration_ms, ..retry };
     }
-    // Building the header counts as compiling: it is time the person waits.
-    metrics.compilation_ms = compile.duration_ms + pch_ms.max(objects_ms);
+    // Building the headers counts as compiling: it is time the person waits.
+    metrics.compilation_ms = compile.duration_ms + headers.duration_ms.max(objects_ms);
     if compile.cancelled || cancel.is_cancelled() {
         return cancelled_outcome(metrics, "superseded");
     }
@@ -1401,7 +1570,7 @@ In file included from /usr/bin/../lib64/gcc/x86_64-pc-linux-gnu/16/../../../../i
 mod tests {
     use super::{
         build_test_main, compile_objects, compiler_stamp, discover_cfamily_tests, pch_is_stale,
-        runtime_code_args, runtime_libraries, runtime_pch_is_fresh, runtime_stamp, tests_not_built, CFamilyConfig, ObjectBuild, ObjectsBuilt, C_CONFIG,
+        runtime_code_args, runtime_libraries, is_fresh, leading_directives, runtime_stamp, system_headers, tests_not_built, CFamilyConfig, ObjectBuild, ObjectsBuilt, C_CONFIG,
         CPP_CONFIG,
     };
     use crate::protocol::ProjectFile;
@@ -1628,18 +1797,18 @@ mod tests {
         let old_stamp = runtime_stamp(config.compiler, &old_header);
         let new_stamp = runtime_stamp(config.compiler, &new_header);
         std::fs::write(&stamp_path, &old_stamp).unwrap();
-        assert!(runtime_pch_is_fresh(&pch, &old_header, &stamp_path, &old_stamp).await);
+        assert!(is_fresh(&pch, &stamp_path, &old_stamp).await);
 
         std::fs::remove_dir_all(&old_dir).unwrap();
-        assert!(!runtime_pch_is_fresh(&pch, &new_header, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
 
         // Older desktop builds only stamped the compiler, not the header path.
         std::fs::write(&stamp_path, compiler_stamp(config.compiler)).unwrap();
-        assert!(!runtime_pch_is_fresh(&pch, &new_header, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
 
         build(&new_header);
         std::fs::write(&stamp_path, &new_stamp).unwrap();
-        assert!(runtime_pch_is_fresh(&pch, &new_header, &stamp_path, &new_stamp).await);
+        assert!(is_fresh(&pch, &stamp_path, &new_stamp).await);
         let source = fixture.0.join(if config.compiler == "clang" { "main.c" } else { "main.cpp" });
         std::fs::write(&source, "int main(void) { return ATOMIS_PCH_TEST == 42 ? 0 : 1; }\n").unwrap();
         let output = std::process::Command::new(config.compiler)
@@ -1651,7 +1820,7 @@ mod tests {
         // An interrupted rebuild must not make a newer, partial file reusable.
         std::fs::remove_file(&stamp_path).unwrap();
         std::fs::write(&pch, "partial PCH").unwrap();
-        assert!(!runtime_pch_is_fresh(&pch, &new_header, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
     }
 
     #[tokio::test]
@@ -1708,6 +1877,26 @@ mod tests {
             compile(&program.iter().map(String::as_str).collect::<Vec<_>>());
             assert!(std::process::Command::new(&binary).status().unwrap().success());
         }
+    }
+
+    /// Only what is sure to be read the same way before the program as at
+    /// its own place.
+    #[test]
+    fn a_precompiled_header_has_the_lines_a_file_starts_with() {
+        let start = |source: &str| leading_directives(source);
+        assert_eq!(
+            start("// A program\r\n/* of\n two */\n\n#define _GNU_SOURCE\r\n# include <stdio.h> // printf\r\n#define N 5\n#include<time.h>\n#define LAST 1\nint main(void) {}\n#include <late.h>\n"),
+            ["#define _GNU_SOURCE", "#include <stdio.h>", "#define N 5", "#include <time.h>"],
+        );
+        let nothing: [&str; 0] = [];
+        for ends in ["int x;", "#include \"own.h\"", "#ifdef X", "#pragma once", "#undef A", "#define A \\", "#define A /*", "/* a */ int x;", "#include <vec"] {
+            assert_eq!(start(&format!("{ends}\n#include <stdio.h>\n")), nothing, "{ends}");
+            assert_eq!(start(&format!("#include <a.h>\n{ends}\n#include <stdio.h>\n")), ["#include <a.h>"], "{ends}");
+        }
+        assert_eq!(start("#define ONLY 1\nint x;\n"), nothing);
+        let files = ["#include <a>\nint x;\n # include <b>\n#include \"c\"\n", "#include <b>\n#include <d\n#include <e>\n"]
+            .map(|source| ProjectFile { path: String::new(), uri: String::new(), source: source.to_string() });
+        assert_eq!(system_headers(files.iter()), ["a", "b", "e"]);
     }
 
     #[test]
@@ -1993,5 +2182,50 @@ mod session_tests {
         assert_eq!(states, [("test_a", "failed"), ("test_b", "timed out"), ("test_c", "timed out")]);
         assert_eq!(summary, (0, 3));
         assert!(started.elapsed().as_secs_f64() < 5.0, "{:?}", started.elapsed());
+    }
+
+    /// The types of the library are known, in every file; and what a run
+    /// makes of the headers serves the next ones.
+    #[tokio::test]
+    async fn the_types_of_the_library_have_values() {
+        let main = "#define NDEBUG\n#include <cassert>\n#include <iostream>\n#include <vector>\n#include \"list.hpp\"\nint main() {\n\tassert(false);\n\tstd::vector<int> v = {1, 2};\n\tfor (size_t i = 0; i < v.size(); i++) std::cout << v[i];\n\treturn sum(v) - 3;\n}\n";
+        let list = "#pragma once\n#include <vector>\nint sum(const std::vector<int> &);\n";
+        let other = "#include \"list.hpp\"\n#include <numeric>\nint sum(const std::vector<int> &all) {\n\tstd::vector<int> copy = all;\n\tint total = std::accumulate(copy.begin(), copy.end(), 0);\n\treturn total;\n}\n";
+        let workspace = Workspace::new(CPP_CONFIG).await;
+        let made = || {
+            std::fs::read_dir(workspace.session.root.join("target"))
+                .unwrap()
+                .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().ends_with(".pch"))
+                .count()
+        };
+        for run in 0..2 {
+            let ran = workspace.run(&[("main.cpp", main), ("list.hpp", list), ("list.cpp", other)]).await;
+            ran.assert_state(TerminalState::Succeeded);
+            assert_eq!(ran.output(), "12");
+            assert_eq!(ran.value("v"), Some(("{1, 2}".to_string(), 1)));
+            assert_eq!(ran.value("copy"), Some(("{1, 2}".to_string(), 1)));
+            assert_eq!(ran.value("total"), Some(("3".to_string(), 1)));
+            assert_eq!(made(), 1, "files that start in different ways share the one to read with");
+            println!("two files, run {run}: {:.0} ms to compile", ran.outcome.result.compilation_ms);
+        }
+        let single = main.replace("#include \"list.hpp\"\n", "").replace("sum(v) - 3", "0");
+        for run in 0..2 {
+            let ran = workspace.run(&[("main.cpp", &single)]).await;
+            ran.assert_state(TerminalState::Succeeded);
+            assert_eq!((ran.output(), ran.value("v")), ("12".to_string(), Some(("{1, 2}".to_string(), 1))));
+            assert_eq!(made(), 2);
+            println!("main.cpp, run {run}: {:.0} ms to compile", ran.outcome.result.compilation_ms);
+        }
+        // One header more each time, as when somebody writes.
+        for header in ["array", "deque", "list", "map"] {
+            let ran = workspace.run(&[("main.cpp", &format!("#include <{header}>\n{single}"))]).await;
+            ran.assert_state(TerminalState::Succeeded);
+        }
+        assert_eq!(made(), super::KEPT_HEADERS);
+        // A header that is not there is the program's error, on its line.
+        let ran = workspace.run(&[("main.cpp", &format!("#include <vecto>\n{single}"))]).await;
+        ran.assert_state(TerminalState::CompileError);
+        assert!(ran.events.iter().any(|event| matches!(event, RunnerEvent::Diagnostic { diagnostics, .. }
+            if diagnostics.iter().any(|one| one.line == 1 && one.message.contains("'vecto' file not found")))));
     }
 }

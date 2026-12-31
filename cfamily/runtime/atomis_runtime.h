@@ -61,6 +61,8 @@ int __atomis_text_double(char *out, double value);
 int __atomis_text_pointer(char *out, const void *value);
 int __atomis_text_array(char *out, const volatile void *items, int kind, int item_size,
 	int size, int *cut);
+/* Copies bytes that may not be there; 0 when they are not. */
+int __atomis_text_copy(char *out, const void *from, __atomis_size size);
 /* -1 when what is there cannot be read, or is not text. */
 int __atomis_text_string(char *out, const void *value, int *cut);
 /* The end of the last whole character within `limit` bytes. */
@@ -82,7 +84,7 @@ void __atomis_mark(int fd, int file_id, int line, int col, int loop_line, int lo
 }
 #endif
 
-/* The kinds of the numbers in an array. */
+/* The kinds of the numbers in an array; 0 for what is no number. */
 #define __ATOMIS_SIGNED 1
 #define __ATOMIS_UNSIGNED 2
 #define __ATOMIS_FLOATING 3
@@ -138,9 +140,10 @@ void __atomis_mark(int fd, int file_id, int line, int col, int loop_line, int lo
 	__atomis_put_chars(id, line, col, name, type, -1, (int)sizeof(v), \
 		(int)_Alignof(__typeof__(v)), 0, (v))
 
-/* A fixed-size array of numbers, which `_Generic` would see as a bare
- * pointer. The instrumenter only emits this for such arrays and passes the
- * declared type, which the value no longer carries. */
+/* A fixed-size array, which `_Generic` would see as a bare pointer. The
+ * instrumenter only emits this for such arrays and passes the declared
+ * type, which the value no longer carries. What its items are is asked
+ * here, for the instrumenter may only know the name of their type. */
 #define __atomis_probe_array(id, line, col, name, type, v) \
 	__atomis_put_array(id, line, col, name, type, -1, (int)sizeof(v), \
 		(int)_Alignof(__typeof__(v)), 0, (v), \
