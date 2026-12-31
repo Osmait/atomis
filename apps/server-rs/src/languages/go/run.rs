@@ -865,14 +865,22 @@ func TestLast(t *testing.T) { t.Skip("later") }
         let source = "package main\n\nimport \"fmt\"\n\nfunc compute() int { return 2 }\n\nfunc main() {\n\tused := 1\n\tx := used; y := compute()\n\ty = 3\n\tfor i := range 2 {\n\t\tfmt.Println(\"a\")\n\t}\n}\n";
         let run = whole_run(Language::Go, &[("main.go", source)]).await;
         assert_eq!(run.state, TerminalState::CompileError, "{}", run.output);
-        let said: Vec<_> = run.diagnostics.iter().map(|d| (d.path.as_deref(), d.line, d.column, d.message.as_str())).collect();
+        // Go 1.22 says "x declared and not used", and the ones after it the
+        // name at the end.
+        let said: Vec<_> = run
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.contains("declared and not used"))
+            .map(|d| (d.path.as_deref(), d.line, d.column, d.message.replace("declared and not used", "").trim_matches([' ', ':']).to_string()))
+            .collect();
+        assert_eq!(said.len(), run.diagnostics.len(), "{:?}", run.diagnostics);
         let path = Some("src/main.go");
         assert_eq!(
             said,
             [
-                (path, 9, 2, "declared and not used: x"),
-                (path, 9, column(source, 9, "y :="), "declared and not used: y"),
-                (path, 11, 6, "declared and not used: i"),
+                (path, 9, 2, "x".to_string()),
+                (path, 9, column(source, 9, "y :="), "y".to_string()),
+                (path, 11, 6, "i".to_string()),
             ]
         );
     }
