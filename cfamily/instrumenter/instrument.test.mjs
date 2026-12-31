@@ -1415,3 +1415,140 @@ int main() {
 	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, probe.preview]));
 	for (const name of ["buffer", "owned", "tail"]) assert.match(shown[name], /^0x[0-9a-f]+$/, name);
 });
+
+test("C: a loop's marker takes the variable its condition is about, or none", (t) => {
+	const source = `#include <stdio.h>
+static int next(int *n) { return ++*n < 3; }
+struct Pair { int left; };
+int main(void) {
+	int k = 0, n = 0;
+	struct Pair pair = {1};
+	do {
+		for (int j = 0; j < 1; j++) k++;
+		printf("a\\n");
+	} while (k < 2);
+	do {
+		printf("b\\n");
+	} while (next(&n));
+	while (next(&n) || n < 5) {
+		printf("c\\n");
+	}
+	while (!(k > 2)) {
+		printf("d\\n");
+		k++;
+	}
+	while (pair.left > 0) {
+		printf("e\\n");
+		pair.left--;
+	}
+	for (n = 8; n < 9; n++) {
+		printf("f\\n");
+	}
+	for (; n < 10; n++) {
+		{
+			const char *n = "inner";
+			printf("g %s\\n", n);
+		}
+		printf("h\\n");
+	}
+	for (int i = 0; i < 1; i++) {
+		int i = 5;
+		printf("i %d\\n", i);
+	}
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c", ["-Wno-shadow"]);
+	if (!built) return;
+	const seen = built.stdout.split("\u001F").filter(Boolean).map((text) => {
+		const [line, body] = text.split("\n\u001EATOMIS_LOG:");
+		const fields = body.split(":");
+		return `${line[0]} ${fields.length > 3 ? fields.slice(5).join("=") : "-"}`;
+	});
+	assert.deepEqual(seen, [
+		"a k=1", "a k=2", "b -", "b -", "b -", "c -", "d k=2", "e pair=?", "f n=8", "g -", "h n=9", "i -",
+	]);
+});
+
+test("C++: a loop's marker never names a function or something of a namespace", (t) => {
+	const source = `#include <cstdio>
+#include <sstream>
+int step(int n) { return n; }
+double step(double n) { return n; }
+namespace shared { int left = 2; }
+struct Queue {
+	int left = 2;
+	void drain() {
+		while (left > 0) {
+			printf("q\\n");
+			left--;
+		}
+	}
+};
+int main() {
+	int n = 2;
+	while (step(n) > 0) {
+		printf("a\\n");
+		n--;
+	}
+	while (shared::left > 0) {
+		printf("b\\n");
+		shared::left--;
+	}
+	while (int more = step(shared::left + 1)) {
+		printf("c\\n");
+		shared::left -= more;
+	}
+	Queue queue;
+	queue.drain();
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.equal((built.stdout.match(/\u001E/g) ?? []).length, 7);
+	assert.match(built.stdout, /c\n\u001EATOMIS_LOG:1:26:3:25:2:more:1\u001F/);
+	assert.equal((built.stdout.match(/:(step|left|shared|n):/g) ?? []).length, 0);
+});
+
+test("C++: a stream statement gets its marker before its own semicolon", (t) => {
+	const source = `#include <iostream>
+#include <vector>
+int main(int argc, char **) {
+	for (int i = 0; i < 3; i++) {
+		std::cout << "a;" << ';' << i << [] { int n = 1; return n; }(); if (i == 0) continue;
+		std::cerr << "b\\n"; break;
+	}
+	std::cout << 1; std::cout << 2; // both; here
+	std::vector<int> v = {7};
+	for (int round = 0; round < 1; round++) {
+		auto show = [](int x) {
+			std::cout << x;
+		};
+		show(v[0]);
+		struct Local {
+			void show() {
+				std::cout << 8;
+			}
+		} local;
+		local.show();
+		if (round == 0) {
+			std::cout << 9;
+		}
+	}
+	if (argc > 0) {
+		std::cerr << "usage\\n"; return 0;
+	}
+	return 1;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp", ["-Wno-comma"]);
+	if (!built) return;
+	assert.equal(
+		built.stdout,
+		`a;;01${marker("1:5:3:4:2:i:0")}a;;11${marker("1:5:3:4:2:i:1")}` +
+			`1${marker("1:8:2")}2${marker("1:8:18")}7${marker("1:12:4")}8${marker("1:17:5")}` +
+			`9${marker("1:22:4:10:2:round:0")}`,
+	);
+	assert.match(built.results["main.cpp"].generated, /"usage\\n", __atomis_log\(2, 1, 26, 3\); return 0;/);
+});

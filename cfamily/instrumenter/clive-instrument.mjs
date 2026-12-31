@@ -62,6 +62,25 @@ export function charArrayType(qualType) {
 		: undefined;
 }
 
+const newlines = (text) => (text.match(/\n/g) ?? []).length;
+
+/** What a name can be to have a value that a marker can show. */
+const VARIABLE_KINDS = new Set(["VarDecl", "ParmVarDecl", "BindingDecl"]);
+
+/** The nodes whose first child is their leftmost operand. */
+const LEFTMOST_KINDS = new Set([
+	"ParenExpr",
+	"ImplicitCastExpr",
+	"CStyleCastExpr",
+	"UnaryOperator",
+	"BinaryOperator",
+	"CompoundAssignOperator",
+	"MemberExpr",
+	"ArraySubscriptExpr",
+	"ExprWithCleanups",
+	"MaterializeTemporaryExpr",
+]);
+
 function makeStubs(source) {
 	const stubDir = mkdtempSync(join(tmpdir(), "atomis-stubs-"));
 	for (const match of source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)) {
@@ -143,9 +162,9 @@ export function instrument(source, options) {
 	const insertions = [];
 	const loops = [];
 	const loopRanges = [];
-	const markedLines = new Set();
 	const markedStatements = new Set();
 	const skipDeclStmts = new Set();
+	const headerDecls = new Set();
 	const state = { file: "", line: 0 };
 	// Inside a constexpr/consteval function (or a lambda declared so): the
 	// runtime does I/O, and a call to it there turns a valid constant
@@ -239,14 +258,40 @@ export function instrument(source, options) {
 		};
 	};
 
-	const firstDeclRefName = (node) => {
-		if (node?.kind === "DeclRefExpr" && node.referencedDecl?.name)
-			return node.referencedDecl.name;
-		for (const child of node?.inner ?? []) {
-			const found = firstDeclRefName(child);
-			if (found) return found;
+	// The variable a loop's header is about: the leftmost operand, through
+	// casts, unary operators, members and indexing down to a plain name —
+	// `queue` in `queue.left > 0`, as in the other languages. The first name
+	// anywhere used to be taken: the `j` of a loop inside a `do` body, which
+	// is not in scope at the print, or a function, which has no value. A
+	// call gives none, nor does a name the header writes with its namespace,
+	// which on its own is no name at all.
+	const conditionVariable = (expression) => {
+		let node = expression;
+		while (node?.kind && node.kind !== "DeclRefExpr") {
+			if (node.kind === "CXXOperatorCallExpr") node = node.inner?.[1];
+			else if (LEFTMOST_KINDS.has(node.kind)) node = node.inner?.[0];
+			else return "";
 		}
-		return "";
+		const { kind, name } = node?.referencedDecl ?? {};
+		const { begin, end } = node?.range ?? {};
+		if (!name || !VARIABLE_KINDS.has(kind)) return "";
+		if (begin?.expansionLoc || typeof begin?.offset !== "number") return "";
+		return byteSlice(begin.offset, end.offset + (end.tokLen ?? 0)) === name ? name : "";
+	};
+
+	// Where each loop keeps what its passes change. clang writes `{}` for a
+	// part that is not there.
+	const headerVariable = (node) => {
+		const parts = node.inner ?? [];
+		if (node.kind === "DoStmt") return conditionVariable(parts[1]);
+		if (node.kind === "WhileStmt") return conditionVariable(parts[0]);
+		if (node.kind !== "ForStmt") return "";
+		const [init, , condition, increment] = parts;
+		return (
+			conditionVariable(init) ||
+			conditionVariable(condition) ||
+			conditionVariable(increment)
+		);
 	};
 
 	const visit = (node, parent) => {
@@ -313,6 +358,7 @@ export function instrument(source, options) {
 			for (const child of node.inner ?? []) {
 				if (child?.kind !== "DeclStmt") continue;
 				skipDeclStmts.add(child);
+				for (const inner of child.inner ?? []) headerDecls.add(inner);
 				// clang's implicit __range1/__begin1/__end1 are not names the
 				// user can write: referencing one does not compile.
 				const decl = (child.inner ?? []).find(
@@ -329,10 +375,9 @@ export function instrument(source, options) {
 			}
 			// A range-for's own variable is declared after any init-statement
 			// (`for (int i = 0; auto x : v)`); it is the one each pass changes.
-			let variable =
-				(node.kind === "CXXForRangeStmt" ? names.at(-1) : names[0]) ?? "";
-			if (!variable && node.kind !== "CXXForRangeStmt")
-				variable = firstDeclRefName(node.inner?.[0]);
+			const variable =
+				(node.kind === "CXXForRangeStmt" ? names.at(-1) : names[0]) ??
+				headerVariable(node);
 			const meta = {
 				line: range?.beginLine ?? sourceLineOf(),
 				column: range?.beginCol ?? 1,
@@ -340,15 +385,29 @@ export function instrument(source, options) {
 			};
 			loops.push(meta);
 			if (inMain && range)
-				loopRanges.push({
-					...meta,
-					beginLine: meta.line,
-					endLine: sourceLineOf(),
-				});
+				loopRanges.push({ ...meta, begin: range.begin, end: range.end });
 			for (const child of node.inner ?? []) visit(child, node);
 			loops.pop();
 			return;
 		}
+
+		// A name declared again inside the loop is not the loop's any more,
+		// up to the end of its block.
+		if (node.kind === "CompoundStmt") {
+			const loop = loops.at(-1);
+			const variable = loop?.variable;
+			for (const child of node.inner ?? []) visit(child, node);
+			if (loop) loop.variable = variable;
+			return;
+		}
+		if (
+			node.kind.endsWith("Decl") &&
+			node.name &&
+			node.name === loops.at(-1)?.variable &&
+			!headerDecls.has(node) &&
+			!headerDecls.has(parent)
+		)
+			loops.at(-1).variable = "";
 
 		if (
 			node.kind === "DeclStmt" &&
@@ -407,7 +466,6 @@ export function instrument(source, options) {
 			// print's lock released once.
 			if (fd && !markedStatements.has(range.begin)) {
 				markedStatements.add(range.begin);
-				markedLines.add(range.beginLine);
 				const enclosing = loops.at(-1);
 				const suffix = held ? "_held" : "";
 				const marker =
@@ -431,40 +489,29 @@ export function instrument(source, options) {
 	visit(dump, undefined);
 
 	// Statements built on stream objects from stubbed headers (std::cout,
-	// std::cerr) vanish from the recovered AST, so single-line stream
-	// statements are matched textually and get their marker via the same
-	// comma-operator insertion before the closing semicolon. Byte offsets,
-	// like everything else, and never inside a raw string or a comment —
-	// splicing there rewrites the user's DATA, not their code.
-	{
-		const unsafe = linesInsideStringsOrComments(source);
-		const lines = source.split("\n");
-		let byteOffset = 0;
-		for (const [index, lineText] of lines.entries()) {
-			const lineNumber = index + 1;
-			const lineBytes = Buffer.byteLength(lineText, "utf8");
-			const match =
-				/^(\s*)(?:std\s*::\s*)?(cout|cerr)\s*<<.*;\s*$/.exec(lineText);
-			if (match && !markedLines.has(lineNumber) && !unsafe.has(lineNumber)) {
-				const fd = match[2] === "cerr" ? 2 : 1;
-				const semicolon = lineText.lastIndexOf(";");
-				const semicolonByte = Buffer.byteLength(
-					lineText.slice(0, semicolon),
-					"utf8",
-				);
-				const enclosing = loopRanges
-					.filter(
-						(loop) =>
-							loop.beginLine <= lineNumber && loop.endLine >= lineNumber,
-					)
-					.at(-1);
-				const marker = enclosing?.variable
-					? `, __atomis_log_loop(${fd}, ${fileId}, ${lineNumber}, ${(match[1]?.length ?? 0) + 1}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
-					: `, __atomis_log(${fd}, ${fileId}, ${lineNumber}, ${(match[1]?.length ?? 0) + 1})`;
-				insertions.push({ offset: byteOffset + semicolonByte, text: marker });
-			}
-			byteOffset += lineBytes + 1;
-		}
+	// std::cerr) vanish from the recovered AST, so they are found in the text
+	// and get their marker via the same comma operator, before the semicolon
+	// that ends them.
+	const byteAt = byteOffsets(source);
+	for (const found of streamStatements(source)) {
+		if (!found.qualified && programNames.has(found.name)) continue;
+		const { byte: begin, line, column } = byteAt(found.begin);
+		if (markedStatements.has(begin)) continue;
+		const end = begin + Buffer.byteLength(source.slice(found.begin, found.end), "utf8");
+		// The loop's variable is only a name here when the loop is in the
+		// same function: a lambda or a local class between the two has not
+		// captured it.
+		const inScope = begin - Buffer.byteLength(source.slice(found.scope, found.begin), "utf8");
+		const enclosing = loopRanges
+			.filter((loop) => loop.begin <= begin && loop.end >= end && loop.begin >= inScope)
+			.at(-1);
+		const fd = found.name === "cerr" ? 2 : 1;
+		insertions.push({
+			offset: end,
+			text: enclosing?.variable
+				? `, __atomis_log_loop(${fd}, ${fileId}, ${line}, ${column}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
+				: `, __atomis_log(${fd}, ${fileId}, ${line}, ${column})`,
+		});
 	}
 
 	// From the end back; at one offset the later text is spliced first and
@@ -483,7 +530,6 @@ export function instrument(source, options) {
 				generatedBytes.subarray(item.offset),
 			]);
 	const generated = generatedBytes.toString("utf8");
-	const newlines = (text) => (text.match(/\n/g) ?? []).length;
 	if (newlines(source) !== newlines(generated))
 		return { generated: source, probes: [] };
 	return { generated, probes };
@@ -572,113 +618,164 @@ export function heldPrint(text, programNames = new Set()) {
 	return { name: match[1], fd: HELD_STREAMS[stream[1]] };
 }
 
-/** The index of the parenthesis closing the one at `open`, skipping string
- * and character literals (raw strings too) and comments; -1 if none. */
+/** The index of the last character of the literal (raw strings too) or the
+ * comment that starts at `index`; `index` itself when none does, and -1 when
+ * it never ends. The `'` of `1'000` separates digits and starts nothing. */
+function skipLiteral(text, index) {
+	const char = text[index];
+	if (char === "/" && text[index + 1] === "/") {
+		const end = text.indexOf("\n", index);
+		return end < 0 ? text.length - 1 : end;
+	}
+	if (char === "/" && text[index + 1] === "*") {
+		const end = text.indexOf("*/", index + 2);
+		return end < 0 ? -1 : end + 1;
+	}
+	if (char !== '"' && char !== "'") return index;
+	if (char === "'" && /(?:^|[^\w'])\d[\w.']*$/.test(text.slice(Math.max(0, index - 64), index)))
+		return index;
+	const raw =
+		char === '"' && text[index - 1] === "R"
+			? /^"([^ ()\\\t\v\f\n]{0,16})\(/.exec(text.slice(index, index + 20))
+			: null;
+	if (raw) {
+		const end = text.indexOf(`)${raw[1]}"`, index + raw[0].length);
+		return end < 0 ? -1 : end + raw[1].length + 1;
+	}
+	for (let at = index + 1; at < text.length; at++) {
+		if (text[at] === "\\") at += 1;
+		else if (text[at] === char) return at;
+	}
+	return -1;
+}
+
+/** The index of the parenthesis closing the one at `open`; -1 if none. */
 function closingParen(text, open) {
 	let depth = 0;
 	for (let index = open; index < text.length; index++) {
-		const char = text[index];
-		if (char === "(") depth += 1;
-		else if (char === ")") {
+		if (text[index] === "(") depth += 1;
+		else if (text[index] === ")") {
 			depth -= 1;
 			if (depth === 0) return index;
-		} else if (text.startsWith("//", index)) {
-			const end = text.indexOf("\n", index);
-			if (end < 0) return -1;
-			index = end;
-		} else if (text.startsWith("/*", index)) {
-			const end = text.indexOf("*/", index + 2);
-			if (end < 0) return -1;
-			index = end + 1;
-		} else if (char === '"' || char === "'") {
-			const raw =
-				char === '"' && text[index - 1] === "R"
-					? /^"([^ ()\\\t\v\f\n]{0,16})\(/.exec(text.slice(index))
-					: null;
-			if (raw) {
-				const end = text.indexOf(`)${raw[1]}"`, index + raw[0].length);
-				if (end < 0) return -1;
-				index = end + raw[1].length + 1;
-				continue;
-			}
-			index += 1;
-			while (index < text.length && text[index] !== char) {
-				if (text[index] === "\\") index += 1;
-				index += 1;
-			}
-			if (index >= text.length) return -1;
+		} else {
+			index = skipLiteral(text, index);
+			if (index < 0) return -1;
 		}
 	}
 	return -1;
 }
 
-// Which lines BEGIN inside a raw string, a regular string that a line
-// continuation carried over, a block comment, or a `#define` continued from
-// the line before. The textual cout pass must not touch those: `std::cout <<
-// x;` inside R"( … )" is content, and inside a macro body it would be
-// spliced into every expansion.
-function linesInsideStringsOrComments(source) {
-	const unsafe = new Set();
-	let line = 1;
-	let mode = "code"; // code | block_comment | line_comment | string | char | raw
-	let rawDelimiter = "";
+/** The index of the semicolon that ends the statement at `begin`; -1 when a
+ * bracket it did not open closes first. */
+function statementEnd(text, begin) {
+	let depth = 0;
+	for (let index = begin; index < text.length; index++) {
+		const char = text[index];
+		if (char === ";" && depth === 0) return index;
+		if ("([{".includes(char)) depth += 1;
+		else if (")]}".includes(char)) {
+			depth -= 1;
+			if (depth < 0) return -1;
+		} else {
+			index = skipLiteral(text, index);
+			if (index < 0) return -1;
+		}
+	}
+	return -1;
+}
+
+/** Turns indexes of the text, each past the one before, into clang's terms:
+ * the byte of the file, the line, and the column in bytes. */
+function byteOffsets(source) {
+	let [at, byte, line, lineByte] = [0, 0, 1, 0];
+	return (index) => {
+		const between = source.slice(at, index);
+		const newline = between.lastIndexOf("\n");
+		if (newline >= 0) {
+			line += newlines(between);
+			lineByte = byte + Buffer.byteLength(between.slice(0, newline + 1), "utf8");
+		}
+		byte += Buffer.byteLength(between, "utf8");
+		at = index;
+		return { byte, line, column: byte - lineByte + 1 };
+	};
+}
+
+/** What may come before a statement: another one, a block, a label or the
+ * header of an `if` or a loop. After anything else (`return`, `=`, `,`) the
+ * text is a part of a statement. */
+const BEFORE_STATEMENT = new Set(["", ";", "{", "}", ")", ":", "else", "do"]);
+const BEFORE_BLOCK = new Set(["", ";", "{", "}", ":", "else", "do", "try"]);
+
+/** The statements of the text that begin with `cout <<` or `cerr <<`. One in
+ * a string, a comment or a `#define` is the program's data, not its code.
+ * `scope` is where the innermost lambda or class around it opens, or 0. */
+export function streamStatements(source) {
+	const found = [];
+	const scopes = [];
+	const parens = [];
+	let previous = "";
+	let beforeParen = "";
 	let lineStart = true;
-	let directive = false;
 	for (let index = 0; index < source.length; index++) {
 		const char = source[index];
 		if (char === "\n") {
-			line += 1;
-			const continued = /\\\r?$/.test(source.slice(Math.max(0, index - 2), index));
-			if (mode === "line_comment") mode = "code";
-			else if (mode === "string" || mode === "char") mode = "code"; // unterminated: clang would reject anyway
-			directive &&= continued;
-			if (mode !== "code" || directive) unsafe.add(line);
 			lineStart = true;
 			continue;
 		}
-		if (lineStart && mode === "code" && char === "#") directive = true;
-		if (char !== " " && char !== "\t") lineStart = false;
-		switch (mode) {
-			case "code": {
-				const pair = source.slice(index, index + 2);
-				if (pair === "//") mode = "line_comment";
-				else if (pair === "/*") mode = "block_comment";
-				else if (char === '"') {
-					const raw = /^R"([^ ()\\\t\v\f\n]{0,16})\(/.exec(
-						source.slice(index - 1, index + 20),
-					);
-					if (source[index - 1] === "R" && raw) {
-						mode = "raw";
-						rawDelimiter = `)${raw[1]}"`;
-						index += raw[1].length + 1;
-					} else mode = "string";
-				} else if (char === "'") mode = "char";
-				break;
+		if (/\s/.test(char)) continue;
+		if (lineStart && char === "#") {
+			// To the end of the directive, over the lines it goes on in.
+			do {
+				index = source.indexOf("\n", index + 1);
+				if (index < 0) return found;
+			} while (/\\\r?$/.test(source.slice(index - 2, index)));
+			continue;
+		}
+		lineStart = false;
+		const literalEnd = skipLiteral(source, index);
+		if (literalEnd < 0) return found;
+		if (literalEnd > index) {
+			if (char !== "/") previous = "literal";
+			index = literalEnd;
+			// The newline of a `//` comment ends it.
+			lineStart = source[index] === "\n";
+			continue;
+		}
+		const word = /^\w+/.exec(source.slice(index, index + 128))?.[0];
+		if (word) {
+			if (BEFORE_STATEMENT.has(previous)) {
+				const stream = /^(std\s*::\s*)?(cout|cerr)\s*<</.exec(source.slice(index, index + 64));
+				const end = stream ? statementEnd(source, index) : -1;
+				if (end >= 0)
+					found.push({
+						begin: index,
+						end,
+						name: stream[2],
+						qualified: Boolean(stream[1]),
+						scope: scopes.findLast((scope) => scope.own)?.begin ?? 0,
+					});
 			}
-			case "block_comment":
-				if (source.slice(index, index + 2) === "*/") {
-					mode = "code";
-					index += 1;
-				}
-				break;
-			case "string":
-			case "char": {
-				if (char === "\\") index += 1;
-				else if (char === '"' && mode === "string") mode = "code";
-				else if (char === "'" && mode === "char") mode = "code";
-				break;
-			}
-			case "raw":
-				if (source.startsWith(rawDelimiter, index)) {
-					mode = "code";
-					index += rawDelimiter.length - 1;
-				}
-				break;
-			default:
-				break;
+			previous = word;
+			index += word.length - 1;
+			continue;
+		}
+		if (char === "(") parens.push(previous);
+		else if (char === ")") beforeParen = parens.pop() ?? "";
+		else if (char === "{") {
+			// A plain block follows a statement or a header; `[…](…) {`,
+			// `-> int {` and `struct Name {` open a scope of their own.
+			const plain =
+				previous === ")" ? beforeParen !== "]" : BEFORE_BLOCK.has(previous);
+			scopes.push({ begin: index, own: !plain });
+		} else if (char === "}") scopes.pop();
+		previous = char;
+		if (source.startsWith("::", index)) {
+			previous = "::";
+			index += 1;
 		}
 	}
-	return unsafe;
+	return found;
 }
 
 export function render(result, output, sourceMap, version) {
