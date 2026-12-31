@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::common::compile_failure_reason;
+use crate::languages::common::{compile_failure_reason, truncate_chars};
 use crate::languages::markers::MarkerParser;
 use crate::languages::packs;
 use crate::languages::test_run::{self, TestRun};
@@ -618,6 +618,8 @@ async fn run_tests(
             args: Vec::new(),
             env: Vec::new(),
             matching: match_runner_name,
+            // A panic says what happened first, and then where.
+            shorten: truncate_chars,
         },
         cancel,
         events,

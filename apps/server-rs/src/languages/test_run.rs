@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::domain::session::{Session, SessionSettings};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
-use crate::languages::common::{how_it_ended, report_limit_remainder, report_not_run, report_timed_out_remainder, truncate_chars};
+use crate::languages::common::{how_it_ended, report_limit_remainder, report_not_run, report_timed_out_remainder};
 use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
 use crate::languages::runtime::{Events, RunnerEvent};
 use crate::protocol::{OutputCategory, RunState, Stream, TestCase, TestStatus};
@@ -34,6 +34,9 @@ pub struct TestRun<'a> {
     pub env: Vec<(String, String)>,
     /// The entry of the catalog that a name of the runner is.
     pub matching: for<'c> fn(&'c [TestCase], &str) -> Option<&'c TestCase>,
+    /// Which part of a long message stays: `truncate_chars`, or `tail_chars`
+    /// where the error is the last line.
+    pub shorten: fn(&str, usize) -> String,
 }
 
 /// What each test wrote to stderr, cut by the marks of the runner:
@@ -131,6 +134,7 @@ struct Process {
 struct Report<'a> {
     catalog: &'a [TestCase],
     matching: for<'c> fn(&'c [TestCase], &str) -> Option<&'c TestCase>,
+    shorten: fn(&str, usize) -> String,
     events: Events,
     reported: HashSet<String>,
     /// Passed, failed, skipped and leaked.
@@ -139,15 +143,22 @@ struct Report<'a> {
 
 impl Report<'_> {
     fn send(&mut self, name: String, status: TestStatus, duration_ms: f64, message: Option<String>) {
+        let of_file: Vec<TestCase> = self.catalog.iter().filter(|test| test.path.strip_prefix("src/") == Some(&name)).cloned().collect();
+        if !of_file.is_empty() {
+            // A file that could not be read: none of its tests ran.
+            let why = format!("not run: this file could not be imported\n{}", message.unwrap_or_default());
+            self.counts.1 += report_not_run(&of_file, &mut self.reported, &self.events, status, why.trim_end());
+            return;
+        }
+        let matched = (self.matching)(self.catalog, &name);
+        if let Some(matched) = matched {
+            self.reported.insert(matched.test_id.clone());
+        }
         match status {
             TestStatus::Passed => self.counts.0 += 1,
             TestStatus::Failed | TestStatus::TimedOut => self.counts.1 += 1,
             TestStatus::Skipped => self.counts.2 += 1,
             TestStatus::Leaked => self.counts.3 += 1,
-        }
-        let matched = (self.matching)(self.catalog, &name);
-        if let Some(matched) = matched {
-            self.reported.insert(matched.test_id.clone());
         }
         let _ = self.events.send(RunnerEvent::TestResult {
             test_id: matched.map(|m| m.test_id.clone()),
@@ -166,7 +177,7 @@ impl Report<'_> {
             }
             let Some(outcome) = process.waiting.pop_front() else { return };
             let text = process.stderr.text_of(outcome.index);
-            let message = failing.then(|| text.map(|text| truncate_chars(&text, 1200)).or(outcome.error)).flatten();
+            let message = failing.then(|| text.map(|text| (self.shorten)(&text, 1200)).or(outcome.error)).flatten();
             self.send(outcome.name, outcome.status, outcome.duration_ms, message);
         }
     }
@@ -217,6 +228,7 @@ pub async fn run(run: TestRun<'_>, cancel: &CancellationToken, events: &Events) 
     let mut report = Report {
         catalog: run.catalog,
         matching: run.matching,
+        shorten: run.shorten,
         events: events.clone(),
         reported: HashSet::new(),
         counts: (0, 0, 0, 0),
@@ -283,11 +295,11 @@ pub async fn run(run: TestRun<'_>, cancel: &CancellationToken, events: &Events) 
         for (index, name) in std::mem::take(&mut process.started) {
             let text = process.stderr.text_of(index);
             if execution.timed_out {
-                report.send(name, TestStatus::TimedOut, 0.0, text.map(|text| truncate_chars(&text, 1200)));
+                report.send(name, TestStatus::TimedOut, 0.0, text.map(|text| (run.shorten)(&text, 1200)));
                 continue;
             }
             let ended = format!("the process ended while this test ran ({})", how_it_ended(&execution));
-            let message = text.map_or_else(|| ended.clone(), |text| format!("{}\n{ended}", truncate_chars(&text, 1200)));
+            let message = text.map_or_else(|| ended.clone(), |text| format!("{}\n{ended}", (run.shorten)(&text, 1200)));
             report.send(name, TestStatus::Failed, 0.0, Some(message));
         }
         if let Some(message) = &read_error {
