@@ -137,7 +137,10 @@ fn writeAllFd3(bytes: []const u8) void {
     writeAllFd(3, bytes);
 }
 
-pub inline fn logSource(comptime meta: LogMeta) void {
+// None of the functions that the instrumenter calls is `inline`: with
+// `-fincremental` on Linux, Zig 0.17 takes what comes after an inlined call
+// for lines of this file, so a panic was told at the wrong place.
+pub fn logSource(comptime meta: LogMeta) void {
     // A function instrumented here may be evaluated at comptime through
     // its call site; emitting there is a compile error injected into valid
     // code. Comptime evaluation simply observes nothing.
@@ -238,7 +241,7 @@ fn IntCarrier(comptime value: comptime_int) ?type {
 // formatting lives in ordinary functions, so their buffers (~70 KB) take
 // stack once, at the innermost call, instead of in every frame of the
 // user's function: a 200-deep recursion with two probes overflowed.
-pub inline fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
+pub fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
         // `const limit = 1 << 200;` named by a loop condition is valid
@@ -286,7 +289,7 @@ fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void {
     writeAllFd(2, marker_writer.buffered());
 }
 
-pub inline fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
+pub fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
         .comptime_int => if (comptime IntCarrier(value)) |Carrier| {

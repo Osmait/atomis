@@ -595,10 +595,7 @@ mod probe_limit_tests {
         let file = ProjectFile { path: "test_many.py".into(), uri: "file:///x/test_many.py".into(), source };
         let catalog = super::discover_py_tests(std::slice::from_ref(&file));
         assert_eq!(catalog.len(), 4000);
-        let mut session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
-        // The runner script lives in the repository, as it does when served.
-        std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
-            std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        let session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
         let settings = SessionSettings::default();
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         super::run_tests(&session, &settings, &catalog, &tokio_util::sync::CancellationToken::new(), &events).await;
@@ -647,9 +644,7 @@ def test_never():\n    pass\n"
         let file = ProjectFile { path: "test_twice.py".into(), uri: "file:///x/test_twice.py".into(), source };
         let catalog = super::discover_py_tests(std::slice::from_ref(&file));
         assert_eq!(catalog.len(), 2);
-        let mut session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
-        std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
-            std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        let session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
         let settings = SessionSettings { timeout_ms: 1000, ..SessionSettings::default() };
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         super::run_tests(&session, &settings, &catalog, &tokio_util::sync::CancellationToken::new(), &events).await;

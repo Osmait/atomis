@@ -62,7 +62,7 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
     // and dropping it drops them with their process groups.
     let compiles: Vec<_> = build.sources.iter().enumerate().map(|(index, source)| {
         let object = build.object_dir.join(format!("{index}.o"));
-        let args = vec![
+        let mut args = vec![
             format!("-std={}", build.std),
             "-g".into(),
             "-O0".into(),
@@ -72,6 +72,7 @@ async fn compile_objects(build: ObjectBuild) -> ObjectsBuilt {
             "-o".into(),
             object.to_string_lossy().into_owned(),
         ];
+        args.extend(thread_args().iter().map(|arg| arg.to_string()));
         let options = RunOptions {
             cwd: build.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
@@ -335,6 +336,17 @@ fn runtime_code_args(code: &RuntimeCode, source: &std::path::Path, object: &std:
     ]
 }
 
+/// How everything that goes into a program is compiled. `-pthread` also
+/// changes what the compiler defines, and clang refuses a precompiled
+/// header that was built without it for a program that is built with it.
+fn thread_args() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["-pthread"]
+    } else {
+        &[]
+    }
+}
+
 /// What the runtime needs of the system. Before glibc 2.34 threads and
 /// `dlsym` were libraries of their own; on a Mac all is in the one of the
 /// system.
@@ -384,18 +396,20 @@ async fn runtime_pch(
             return (None, 0.0);
         }
     }
+    let mut args = vec![
+        format!("-std={}", config.std),
+        "-g".into(),
+        "-O0".into(),
+        "-x".into(),
+        config.header_language.into(),
+        header.to_string_lossy().into_owned(),
+        "-o".into(),
+        pch.to_string_lossy().into_owned(),
+    ];
+    args.extend(thread_args().iter().map(|arg| arg.to_string()));
     let result = supervisor::run(
         config.compiler,
-        &[
-            format!("-std={}", config.std),
-            "-g".into(),
-            "-O0".into(),
-            "-x".into(),
-            config.header_language.into(),
-            header.to_string_lossy().into_owned(),
-            "-o".into(),
-            pch.to_string_lossy().into_owned(),
-        ],
+        &args,
         RunOptions {
             cwd: session.root.clone(),
             limits: ProcessLimits::new(COMPILE_TIMEOUT_MS, 256 * 1024, 1024 * 1024),
@@ -437,6 +451,7 @@ fn pch_is_stale(stderr: &str) -> bool {
     stderr.contains("has been modified since the precompiled header")
         || stderr.contains("PCH file")
         || stderr.contains("precompiled header")
+        || stderr.contains("in precompiled file")
 }
 
 async fn runtime_pch_is_fresh(
@@ -487,7 +502,7 @@ fn compiler_stamp(compiler: &str) -> String {
 /// every file of the runtime, for they include each other.
 fn runtime_stamp(compiler: &str, file: &std::path::Path) -> String {
     let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let mut stamp = format!("{}\n{}", compiler_stamp(compiler), file.display());
+    let mut stamp = format!("{} {}\n{}", compiler_stamp(compiler), thread_args().join(" "), file.display());
     for name in RUNTIME_SOURCES {
         let meta = std::fs::metadata(file.with_file_name(name)).ok();
         let modified = meta
@@ -1481,8 +1496,14 @@ mod tests {
         assert!(matches!(built, ObjectsBuilt::Cancelled));
         assert_eq!(started.len(), 2, "both compiles ran side by side");
         for (pid, start) in started {
-            // Reaped by the time the build returned: that process is gone,
-            // though its pid may already be another test's.
+            // Each has had its SIGKILL. The kernel ends it a moment after,
+            // and who reaps the ones that the build dropped is tokio, later.
+            for _ in 0..100 {
+                if !still_running(pid, start) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
             assert!(!still_running(pid, start), "compiler {pid} outlived the build");
         }
     }
@@ -1739,6 +1760,7 @@ mod tests {
     #[test]
     fn a_refused_header_is_told_from_a_broken_program() {
         assert!(pch_is_stale("fatal error: file '/usr/include/stdio.h' has been modified since the precompiled header '/x/target/atomis_runtime.h-runtime.pch' was built: mtime changed"));
+        assert!(pch_is_stale("error: POSIX thread support was disabled in precompiled file '/x/target/atomis_runtime.h-runtime.pch' but is currently enabled"));
         assert!(!pch_is_stale("generated/main.c:3:5: error: use of undeclared identifier 'y'"));
     }
 
@@ -1788,7 +1810,9 @@ mod session_tests {
     impl Workspace {
         async fn new(config: CFamilyConfig) -> Workspace {
             let root = std::env::temp_dir().join(format!("atomis-cfamily-{}", crate::util::random_hex(8)));
-            std::fs::create_dir_all(root.join("src")).unwrap();
+            for folder in ["src", ".tmp", ".cache"] {
+                std::fs::create_dir_all(root.join(folder)).unwrap();
+            }
             let settings = SessionSettings { timeout_ms: 10_000, ..SessionSettings::default() };
             let session =
                 crate::domain::scheduler::tests::test_session_for(config.language, settings.clone(), root.clone());

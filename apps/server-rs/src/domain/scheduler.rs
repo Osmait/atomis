@@ -890,8 +890,11 @@ pub(crate) mod tests {
             catalog_revision: std::sync::atomic::AtomicU64::new(u64::MAX),
             lsp_sockets: std::sync::atomic::AtomicUsize::new(0),
             created_ms: 0,
+            // The one of a real session: on Linux what it leaves out fails.
             sandbox_policy: std::sync::Arc::new(crate::exec::sandbox::policy_for(
-                &root, &root, None,
+                &root,
+                &crate::languages::packs::project_root(),
+                std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref(),
             )),
             workspace_id: None,
             input: tokio::sync::Mutex::new(Arc::from("")),
