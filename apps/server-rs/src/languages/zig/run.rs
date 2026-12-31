@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::common::{compile_failure_reason, truncate_chars};
+use crate::languages::common::{compile_failure_reason, truncate_chars, INSTRUMENTER_STDOUT};
 use crate::languages::markers::MarkerParser;
 use crate::languages::packs;
 use crate::languages::test_run::{self, TestRun};
@@ -128,7 +128,7 @@ pub async fn run(
             &args,
             RunOptions {
                 cwd: session.root.clone(),
-                limits: ProcessLimits::new(5000, 1024 * 1024, 512 * 1024),
+                limits: ProcessLimits::new(5000, INSTRUMENTER_STDOUT, 512 * 1024),
                 cancel: cancel.clone(),
                 probe_fd: false,
                 env: Vec::new(),

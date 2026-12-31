@@ -908,23 +908,29 @@ pub fn instrument_with(
         }
     }
 
-    let mut generated = source.to_string();
     let mut edits: Vec<(usize, usize, String)> = collector
         .insertions
         .into_iter()
+        .rev()
         .map(|(byte, text)| (byte, byte, text))
         .chain(collector.replacements)
         .collect();
-    // From the end back, so earlier offsets stay valid; at one start, a
-    // replacement (a print's path) before an insertion there (a probe for
-    // the statement just before, as in `let x=1;println!(..)`), which then
-    // lands in front of it instead of inside the replaced span.
-    edits.sort_by_key(|edit| (std::cmp::Reverse(edit.0), edit.1 == edit.0));
+    // In one pass from the start: an edit at a time moved the rest of the
+    // file for each one. At one place, the insertions go before what is
+    // replaced (a print's path, in `let x=1;println!(..)`), the last one
+    // that was made first.
+    edits.sort_by_key(|edit| (edit.0, edit.1 != edit.0));
+    let mut generated = String::with_capacity(source.len() + edits.iter().map(|edit| edit.2.len()).sum::<usize>() + RUNTIME_MODULE.len());
+    let mut done = 0;
     for (start, end, text) in edits {
-        if end <= generated.len() && generated.is_char_boundary(start) && generated.is_char_boundary(end) {
-            generated.replace_range(start..end, &text);
+        if start < done || end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+            continue;
         }
+        generated.push_str(&source[done..start]);
+        generated.push_str(&text);
+        done = end;
     }
+    generated.push_str(&source[done..]);
     if entry {
         generated.push_str(RUNTIME_MODULE);
     }

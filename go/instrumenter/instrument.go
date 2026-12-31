@@ -517,23 +517,33 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 			})
 		}
 	}
-	// Back to front, so an edit never moves the offsets of the ones left.
-	// At one offset, a replacement goes first, then the insertions in the
-	// order they were made: each lands before the text already there
-	// (main's flush before a print rewritten right after its brace).
+	// In one pass from the start: one at a time, each moved the rest of the
+	// file. At one offset, the last insertion that was made goes first (a
+	// print rewritten right after main's brace, then main's flush), and
+	// what replaces the source goes after all of them.
+	for left, right := 0, len(c.insertions)-1; left < right; left, right = left+1, right-1 {
+		c.insertions[left], c.insertions[right] = c.insertions[right], c.insertions[left]
+	}
 	sort.SliceStable(c.insertions, func(a, b int) bool {
 		left, right := c.insertions[a], c.insertions[b]
 		if left.offset != right.offset {
-			return left.offset > right.offset
+			return left.offset < right.offset
 		}
-		return left.remove > right.remove
+		return left.remove < right.remove
 	})
-	generated := source
+	var out strings.Builder
+	out.Grow(len(source) + 100*len(c.insertions))
+	done := 0
 	for _, item := range c.insertions {
-		if item.offset+item.remove <= len(generated) {
-			generated = generated[:item.offset] + item.text + generated[item.offset+item.remove:]
+		if item.offset < done || item.offset+item.remove > len(source) {
+			continue
 		}
+		out.WriteString(source[done:item.offset])
+		out.WriteString(item.text)
+		done = item.offset + item.remove
 	}
+	out.WriteString(source[done:])
+	generated := out.String()
 	if strings.Count(source, "\n") != strings.Count(generated, "\n") {
 		return Output{
 			ParseDiagnostics: []ParseDiagnostic{{

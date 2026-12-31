@@ -1411,4 +1411,15 @@ fn h_waits() {}
         assert!(status == TestStatus::Failed && message.contains("from g"), "{message}");
         assert_eq!(run.test("h_waits").0, TestStatus::Skipped);
     }
+
+    /// The answer of the instrumenter is of more than 1 MiB. Patterns: they
+    /// have a row in it and no code, and rustc takes 8 s for 5,000 probes.
+    #[tokio::test]
+    async fn a_file_of_five_thousand_lets_runs() {
+        let lets = "    let (_a, _b) = (1, 2);\n".repeat(5500);
+        let source = format!("fn main() {{\n{lets}    let last = 7;\n    println!(\"{{}}\", last);\n}}\n");
+        let run = whole_run(Language::Rust, &[("main.rs", &source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        assert_eq!(run.values["last"], [("7".to_string(), 1)]);
+    }
 }

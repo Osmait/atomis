@@ -56,6 +56,11 @@ fn instrument_error(source_name: &str, path: &str, message: &str) -> AppDiagnost
     }
 }
 
+/// What an instrumenter may answer. A probe is about 235 bytes of JSON for
+/// a `let` of ten: with 1 MiB, a file of 4,500 of them was refused, far
+/// below the 1 MiB of source that the instrumenters take.
+pub const INSTRUMENTER_STDOUT: usize = 64 * 1024 * 1024;
+
 pub async fn instrument_files(
     session: &Session,
     snapshot: &Snapshot,
@@ -148,7 +153,7 @@ pub async fn instrument_files(
             &args,
             RunOptions {
                 cwd: session.root.clone(),
-                limits: ProcessLimits::new(config.timeout_ms, 1024 * 1024, 512 * 1024),
+                limits: ProcessLimits::new(config.timeout_ms, INSTRUMENTER_STDOUT, 512 * 1024),
                 cancel: cancel.clone(),
                 probe_fd: false,
                 // The node instrumenters spend more time loading their parser

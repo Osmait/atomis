@@ -366,11 +366,16 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 	};
 	ts.forEachChild(sourceFile, visit);
 
-	insertions.sort((left, right) => right.offset - left.offset);
-	let generated = source;
-	for (const item of insertions)
-		generated =
-			generated.slice(0, item.offset) + item.text + generated.slice(item.offset);
+	// In one pass from the start: one at a time, each moved the rest of the
+	// file. At one offset, the last one that was made goes first.
+	insertions.reverse().sort((left, right) => left.offset - right.offset);
+	const parts = [];
+	let done = 0;
+	for (const item of insertions) {
+		parts.push(source.slice(done, item.offset), item.text);
+		done = item.offset;
+	}
+	const generated = parts.join("") + source.slice(done);
 	const newlines = (text) => (text.match(/\n/g) ?? []).length;
 	if (newlines(source) !== newlines(generated))
 		return {
