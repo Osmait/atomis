@@ -1,8 +1,8 @@
 #!/bin/sh
 # Puts the server of Atomis, and what it reads, inside the app that `zig build bundle` made, and
-# installs it: sh packing/mac.sh REPOSITORY_OF_ATOMIS [FOLDER]
+# installs it: sh packing/mac.sh [REPOSITORY [FOLDER]], from apps/native
 set -e
-from=$1
+from=${1:-../..}
 to="${2:-$HOME/Applications}/Atomis Native.app"
 new="$to.new"
 mkdir -p "$(dirname "$to")"

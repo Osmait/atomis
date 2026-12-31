@@ -91,12 +91,12 @@ fn find_root(init: std.process.Init) !?[]const u8 {
     return path;
 }
 
-/// Beside this program, or beside the folder of this repository, which is where it is built.
+/// Beside this program, or in the folder of this repository where it is built.
 fn find_server(init: std.process.Init) ![]const u8 {
     const gpa = init.arena.allocator();
     if (init.environ_map.get("ATOMIS_SERVER")) |path| return path;
     const folder = std.process.executableDirPathAlloc(init.io, gpa) catch return "atomis-server";
-    const places = [_][]const u8{ "atomis-server", "../../../atomis-blinky/apps/server-rs/target/release/atomis-server", "../../../atomis-blinky/apps/server-rs/target/debug/atomis-server" };
+    const places = [_][]const u8{ "atomis-server", "../../../server-rs/target/release/atomis-server", "../../../server-rs/target/debug/atomis-server" };
     for (places) |place| {
         const path = try std.fs.path.join(gpa, &.{ folder, place });
         std.Io.Dir.cwd().access(init.io, path, .{ .execute = true }) catch continue;

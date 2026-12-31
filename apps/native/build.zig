@@ -54,9 +54,9 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Build the program that measures each frame");
     bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
 
-    // With the real server. It is a program of another repository, which nothing here builds.
+    // With the real server, of `apps/server-rs`, which cargo builds.
     const server_path = b.option([]const u8, "server", "The program atomis-server for the tests") orelse
-        "../atomis-blinky/apps/server-rs/target/debug/atomis-server";
+        "../server-rs/target/debug/atomis-server";
     const real = b.addOptions();
     real.addOption([]const u8, "server", server_path);
     real.addOption([]const u8, "scratch", ".zig-cache/server-test");
