@@ -26,7 +26,8 @@ pub fn options_of(fonts: *const fonts_zig.Fonts) gpuzi.Ui.Options {
     return .{
         .entities = &entities,
         // The threads only say that there is something, and one channel is enough for that.
-        .sources = .{ .channels = &.{16} },
+        // The desktop opens links, and on a Mac it has the menus.
+        .sources = .{ .channels = &.{16}, .desktop = .{ .name = "Atomis", .id = "atomis-gpuzi" } },
         .fonts = .{ .families = fonts.families },
         .images = icons.limits,
         // A screen of 3840x2160 full of Chinese, where each letter is a text of its own, or of numbers,
@@ -148,6 +149,7 @@ test {
     _ = @import("editor_test.zig");
     _ = @import("around_test.zig");
     _ = @import("views.zig");
+    _ = @import("menus.zig");
     _ = @import("dialogs.zig");
     _ = @import("settings.zig");
     _ = @import("window_server_test.zig");

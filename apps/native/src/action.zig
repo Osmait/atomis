@@ -153,7 +153,7 @@ const of_window = gpuzi.shortcuts(Order, .{
     .{ "ctrl+b", .tree },               .{ "ctrl+j", .terminal },            .{ "ctrl+k", .palette },               .{ "ctrl+t", .tests },
     .{ "ctrl+,", .settings },           .{ "ctrl+1", .format_dec },          .{ "ctrl+2", .format_hex },            .{ "ctrl+3", .format_bin },
     .{ "ctrl+4", .format_oct },         .{ "ctrl+5", .format_chr },          .{ "ctrl+n", .new_file },              .{ "ctrl+o", .workspaces },
-    .{ "ctrl+=", .larger },             .{ "ctrl++", .larger },              .{ "ctrl+-", .smaller },               .{ "ctrl+0", .usual_size },
+    .{ "ctrl++", .larger },             .{ "ctrl+=", .larger },              .{ "ctrl+-", .smaller },               .{ "ctrl+0", .usual_size },
 });
 
 /// On a Mac the usual key is command, and control is of Vim and of a few keys that are the same
@@ -174,13 +174,12 @@ const of_mac_window = gpuzi.shortcuts(Order, .{
 pub const is_mac = @import("builtin").os.tag.isDarwin();
 pub const shortcuts = if (is_mac) list_of_mac(of_text ++ of_window, of_mac_text ++ of_mac_window) else of_text ++ of_window;
 
-/// The usual ones, the same with command in the place of control, and the ones of a Mac, which go
-/// before any other with the same keys.
+/// The ones of a Mac, which go before any other with the same keys, the usual ones with command in the
+/// place of control, and the usual ones. A menu shows the first keys that something has.
 fn list_of_mac(comptime usual: []const gpuzi.Shortcut, comptime own: []const gpuzi.Shortcut) []const gpuzi.Shortcut {
     return comptime make: {
         @setEvalBranchQuota(1_000_000);
         var list: []const gpuzi.Shortcut = own;
-        for (usual) |one| list = list ++ if (has(list, one) or writes_with_option(one)) &[_]gpuzi.Shortcut{} else &[_]gpuzi.Shortcut{one};
         for (usual) |one| {
             var with = one;
             with.stroke.modifiers.ctrl = false;
@@ -188,6 +187,7 @@ fn list_of_mac(comptime usual: []const gpuzi.Shortcut, comptime own: []const gpu
             if (!one.stroke.modifiers.ctrl or is_of_system(one) or has(list, with)) continue;
             list = list ++ &[_]gpuzi.Shortcut{with};
         }
+        for (usual) |one| list = list ++ if (has(list, one) or writes_with_option(one)) &[_]gpuzi.Shortcut{} else &[_]gpuzi.Shortcut{one};
         break :make list;
     };
 }

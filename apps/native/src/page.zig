@@ -271,6 +271,7 @@ pub fn show(gpa: std.mem.Allocator, ui: *gpuzi.Ui, files: *Files, shown: *Shown,
     try hear_field(ui, fields.input, page.on(.write_input), null);
     try hear_field(ui, fields.headers, page.on(.redraw), null);
     ui.show(page);
+    if (action_zig.is_mac) ui.set_menus(@import("menus.zig").menus);
     {
         var own = ui.lease(page).?;
         defer own.release();

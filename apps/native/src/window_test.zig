@@ -55,6 +55,8 @@ pub const Stage = struct {
         refused = 0;
         var chosen = main.options_of(&stage.fonts);
         chosen.on_refusal = &count_refusal;
+        // Nothing here asks the real desktop.
+        chosen.sources.is_scripted = true;
         stage.ui = try .init(gpa, chosen);
         icons.load(&stage.ui);
         stage.page = try page_zig.show(gpa, &stage.ui, &stage.files, &stage.shown, &stage.fonts);
@@ -131,6 +133,17 @@ pub const Stage = struct {
             }
         }
         try stage.app.run(stage.ui.view(), moments[0..count]);
+    }
+
+    /// Somebody chooses something in the menus of a Mac.
+    pub fn chooses(stage: *Stage, order: action_zig.Order) !void {
+        var moments: [4]gpuzi.testing.Moment = undefined;
+        for (&moments, 0..) |*moment, index| {
+            stage.time_ns += std.time.ns_per_ms;
+            moment.* = .{ .time_ns = stage.time_ns };
+            if (index == 1) moment.event = .{ .desktop = .{ .menu = .of(order) } };
+        }
+        try stage.app.run(stage.ui.view(), &moments);
     }
 
     pub fn waits(stage: *Stage, ms: u64) !void {
@@ -376,6 +389,36 @@ test "nothing is written while another workspace is on its way" {
     try stage.hears();
     try stage.write("x");
     try expect_text(stage.model(), "xone\n");
+}
+
+test "a link of the text is for the desktop, and nothing else is" {
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{.{ "main.py", "one\n" }});
+    defer stage.deinit();
+    try stage.write(":Open https://example.org");
+    try stage.press("enter");
+    try testing.expectEqualStrings("", stage.client.status);
+    try stage.write(":Open file:///etc/passwd");
+    try stage.press("enter");
+    try stage.expect_seen("Only http:// and https:// open here");
+}
+
+test "the menus of a Mac do what the keys do, also from a box" {
+    if (!action_zig.is_mac) return error.SkipZigTest;
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one\n" }});
+    defer stage.deinit();
+    const asked = stage.app.menus.?;
+    try stage.press("ctrl+k");
+    for (asked.menus.bar) |menu| for (menu.items) |item| if (item == .action) {
+        try testing.expect(asked.can_do(asked.context, item.action.action));
+    };
+    try stage.press("escape");
+    try stage.chooses(.tree);
+    try testing.expect(!stage.client.local.layout.treeOpen);
+    try stage.chooses(.new_file);
+    try testing.expect(stage.client.local.layout.treeOpen);
+    try testing.expectEqual(.file, stage.ui.read(stage.page).?.data.draft.kind);
 }
 
 test "with the keys of Vim, control with n and o are still of it" {

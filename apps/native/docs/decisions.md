@@ -98,3 +98,6 @@ What Atomis does not have, and somebody missed here.
     letters**, with `⌘` on a Mac. On Linux the first two are of Vim while the text has its keys. A sign that needs shift
     comes from gpuzi without it, so `Ctrl+Shift+[` is `ctrl+{` for the keyboard of the United States, and both are in
     the list.
+36. **A Mac has the menus Atomis, File, View and Window**, with what the window always answers. There is no Edit menu:
+    AppKit takes the keys of an item also while it is gray, and `⌘C` or `⌘V` would not get to a box. Linux shows no
+    menus, and everything in them has another place.
