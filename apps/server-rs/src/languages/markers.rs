@@ -34,7 +34,7 @@ pub struct MarkerParser<'a> {
 
 const MARKER_START: char = '\u{1e}';
 const MARKER_END: char = '\u{1f}';
-const MARKER_PREFIX: &str = "\u{1e}ATOMIS_LOG:";
+const MARKER_PREFIX: &str = crate::util::MARK_PREFIX;
 /// A real marker is well under this; a \x1e followed by this much text with
 /// no \x1f is program output that happens to contain a control character,
 /// not a marker forever in transit. The largest real one is Zig's loop
@@ -42,7 +42,7 @@ const MARKER_PREFIX: &str = "\u{1e}ATOMIS_LOG:";
 /// TS's 512-character values are at most 2 KiB of UTF-8. (The cap only
 /// decides anything once a pending marker spans a line break — the line
 /// holdback keeps the rest — but it must not be smaller than a marker.)
-const MAX_PENDING_MARKER: usize = 8192;
+const MAX_PENDING_MARKER: usize = crate::util::MAX_MARK;
 
 /// Plain lines that come together are sent one by one up to this many, for
 /// each is a row of the output. More are a flood, and go as one: a client

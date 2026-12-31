@@ -7,6 +7,10 @@
 - Value previews are bounded text, not expandable object trees. Arbitrary pointers are never dereferenced.
 - ZLS is restarted once after failure, but the browser asks for reload to reinitialize the restarted protocol session.
 - Process time/output caps are resource controls, not isolation. CPU/memory beyond the execution timeout are not controlled by cgroups or containers.
+- A program may write 512 KiB of text to stdout and as much to stderr. The
+  marks that Atomis adds to each line do not count, but no more than 2 MiB
+  come through the pipe with them. Past that the run ends, and the `reason` of
+  `run.finished` is `stdout limit exceeded` or `stderr limit exceeded`.
 - Manual probe IDs are session/URI-specific and are not restored across a new temporary session.
 - Tests run sequentially in one process after the program run. A test that ends the process (a panic, `exit`) is reported as failed, and in Zig, Go, Rust, Python and TypeScript the tests after it run in a new process. All of them share one time limit; what does not fit in it says that it did not run. In C and C++ the remaining tests are reported from the interruption.
 - Test discovery is regex-based over `test "…"`/`test decl {` lines; exotic formatting (a `test` keyword mid-line) is executed by the runner but may miss catalog mapping.

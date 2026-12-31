@@ -24,6 +24,8 @@ pub const DESCENDANT_DRAIN_MS: u64 = 1500;
 
 pub struct ProcessLimits {
     pub timeout_ms: u64,
+    /// Of what the program wrote: the marks that Atomis adds to it do not
+    /// count here, and the pipe has room for them ([`PIPE_ROOM`]).
     pub stdout_bytes: usize,
     pub stderr_bytes: usize,
     pub probe_bytes: usize,
@@ -54,6 +56,10 @@ impl ProcessLimits {
         }
     }
 }
+
+/// How many times the limit of the text may come through the pipe with the
+/// marks of Atomis in it. A line of ten letters brings a mark of thirty.
+const PIPE_ROOM: usize = 4;
 
 /// What a test runner's fd 3 may carry; see [`ProcessLimits::for_test_runner`].
 pub const TEST_PROBE_BYTES: usize = 1024 * 1024;
@@ -518,7 +524,9 @@ async fn run_inner(
     let mut stderr = child.stderr.take();
 
     let mut callbacks = options.callbacks;
+    let mut stdout_text = crate::util::TextCount::default();
     let mut stdout_bytes = 0usize;
+    let mut stderr_text = crate::util::TextCount::default();
     let mut stderr_bytes = 0usize;
     let mut probe_bytes = 0usize;
     let mut terminating = false;
@@ -681,7 +689,8 @@ async fn run_inner(
                             if callbacks.quiet.is_some() {
                                 quiet_at = Some(tokio::time::Instant::now() + Duration::from_millis(QUIET_MS));
                             }
-                            if stdout_bytes > options.limits.stdout_bytes {
+                            let limit = options.limits.stdout_bytes;
+                            if stdout_text.add(&stdout_buf[..n]) > limit || stdout_bytes > limit * PIPE_ROOM {
                                 stdout_capped = true;
                                 result.limit = Some("stdout");
                                 terminate(&mut terminating, &mut backstop);
@@ -704,7 +713,8 @@ async fn run_inner(
                             if callbacks.quiet.is_some() {
                                 quiet_at = Some(tokio::time::Instant::now() + Duration::from_millis(QUIET_MS));
                             }
-                            if stderr_bytes > options.limits.stderr_bytes {
+                            let limit = options.limits.stderr_bytes;
+                            if stderr_text.add(&stderr_buf[..n]) > limit || stderr_bytes > limit * PIPE_ROOM {
                                 stderr_capped = true;
                                 result.limit = Some("stderr");
                                 terminate(&mut terminating, &mut backstop);
@@ -1213,6 +1223,33 @@ time.sleep(float(sys.argv[1]))
         assert_eq!(capped.load(std::sync::atomic::Ordering::SeqCst), 1);
         let kept = forwarded.load(std::sync::atomic::Ordering::SeqCst);
         assert!(kept <= 16 * 1024 * 1024 + 16 * 1024, "forwarded {kept} bytes past the cap");
+    }
+
+    /// A program that writes 20,000 short lines, with the mark of each.
+    const MARKED_LINES: &str =
+        r#"awk 'BEGIN { for (i = 0; i < 20000; i++) printf "line %d\n\036ATOMIS_LOG:1:2:5:1:5:n:%d\037", i, i; print "the end" }'"#;
+
+    #[tokio::test]
+    async fn the_marks_of_atomis_do_not_count_as_what_the_program_wrote() {
+        // 209 KB of text, and some 800 KB with the marks.
+        let result = run("sh", &["-c".into(), MARKED_LINES.into()], options(20_000, 512 * 1024)).await;
+        assert_eq!((result.exit_code, result.limit), (Some(0), None));
+        assert!(result.stdout.len() > 512 * 1024, "{}", result.stdout.len());
+        assert!(result.stdout.ends_with("the end\n"));
+
+        // The text alone is too much: as ever.
+        let result = run("sh", &["-c".into(), MARKED_LINES.into()], options(20_000, 100 * 1024)).await;
+        assert_eq!(result.limit, Some("stdout"));
+    }
+
+    #[tokio::test]
+    async fn the_pipe_has_a_limit_of_its_own() {
+        // Marks and no text, for ever.
+        let script = r#"yes "$(printf '\036ATOMIS_LOG:1:2:5\037')" | tr -d '\n'"#;
+        let result = run("sh", &["-c".into(), script.into()], options(20_000, 100 * 1024)).await;
+        assert_eq!(result.limit, Some("stdout"));
+        assert!(!result.timed_out);
+        assert!(result.stdout.len() < 100 * 1024 * (super::PIPE_ROOM + 1), "{}", result.stdout.len());
     }
 
     #[tokio::test]

@@ -2196,6 +2196,17 @@ mod session_tests {
 
     /// The types of the library are known, in every file; and what a run
     /// makes of the headers serves the next ones.
+    /// 13,300 short lines were too many: the marks of Atomis counted.
+    #[tokio::test]
+    async fn a_program_may_write_twenty_thousand_lines() {
+        let w = Workspace::new(C_CONFIG).await;
+        let source = "#include <stdio.h>\nint main(void) {\n\tfor (int n = 0; n < 20000; n++) {\n\t\tprintf(\"line %d\\n\", n);\n\t}\n\tprintf(\"the end\\n\");\n\treturn 0;\n}\n";
+        let ran = w.run(&[("main.c", source)]).await;
+        ran.assert_state(TerminalState::Succeeded);
+        let output = ran.output();
+        assert!(output.contains("line 19999\n") && output.ends_with("the end\n"), "{} bytes", output.len());
+    }
+
     #[tokio::test]
     async fn the_types_of_the_library_have_values() {
         let main = "#define NDEBUG\n#include <cassert>\n#include <iostream>\n#include <vector>\n#include \"list.hpp\"\nint main() {\n\tassert(false);\n\tstd::vector<int> v = {1, 2};\n\tfor (size_t i = 0; i < v.size(); i++) std::cout << v[i];\n\treturn sum(v) - 3;\n}\n";
