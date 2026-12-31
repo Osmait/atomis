@@ -1,20 +1,25 @@
 //! Process supervision mirrored from apps/server/src/processes/
 //! ProcessSupervisor.ts: spawn with an optional extra pipe on fd 3 for probe
 //! NDJSON, stream stdout/stderr with byte caps, enforce timeouts, and kill
-//! the whole process group on cancel/limit.
+//! the whole process group on cancel/limit, with what left the group (see
+//! `descendants`).
 
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+use super::descendants::Trace;
+
 /// After the main process exits, how long surviving descendants may keep
 /// the output pipes open before the run stops waiting for them. Long enough
-/// for a backgrounded child to flush its last words, short enough that a
-/// setsid() escapee — unreachable by the group kill — cannot pin the run.
+/// for a backgrounded child to flush its last words, short enough that one
+/// that left the group — which the group kill does not reach, and
+/// `descendants` not always — cannot pin the run.
 pub const DESCENDANT_DRAIN_MS: u64 = 1500;
 
 pub struct ProcessLimits {
@@ -171,18 +176,26 @@ fn kill_group(pid: i32, signal: i32) {
 /// leader is killed outright and the run returns regardless.
 const TERMINATE_BACKSTOP_MS: u64 = 3000;
 
+/// Kills the group of a run and, when the run is the user's, what left it.
+fn kill_run(pid: i32, trace: Option<&Trace>) {
+    kill_group(pid, libc::SIGKILL);
+    if let Some(trace) = trace {
+        trace.kill();
+    }
+}
+
 /// Process groups of runs still in flight, so a shutdown can take them all
 /// down: a drain that times out exits without unwinding, and nothing else
 /// would.
-static LIVE_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+static LIVE_GROUPS: std::sync::Mutex<Vec<(i32, Option<Arc<Trace>>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Kills every run's process group. Called once, on the way out.
 pub fn kill_all_groups() {
     let groups = std::mem::take(&mut *LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     // The group only: the leader is in it while it lives, and once it is
     // reaped its bare pid may already name an unrelated process.
-    for pid in groups {
-        kill_group(pid, libc::SIGKILL);
+    for (pid, trace) in groups {
+        kill_run(pid, trace.as_deref());
     }
 }
 
@@ -193,14 +206,15 @@ pub fn kill_all_groups() {
 /// or a dependency install's own children would outlive it.
 struct GroupGuard {
     pid: i32,
+    trace: Option<Arc<Trace>>,
 }
 
 impl GroupGuard {
-    fn new(pid: i32) -> Self {
+    fn new(pid: i32, trace: Option<Arc<Trace>>) -> Self {
         if pid > 0 {
-            LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(pid);
+            LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((pid, trace.clone()));
         }
-        GroupGuard { pid }
+        GroupGuard { pid, trace }
     }
 }
 
@@ -210,13 +224,13 @@ impl Drop for GroupGuard {
             return;
         }
         let mut live = LIVE_GROUPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = live.iter().position(|pid| *pid == self.pid) {
+        if let Some(index) = live.iter().position(|(pid, _)| *pid == self.pid) {
             live.swap_remove(index);
         }
         drop(live);
         // Members that outlived the leader (a `Popen` with its output sent
         // elsewhere, a test binary under `go test`) still hold the group.
-        kill_group(self.pid, libc::SIGKILL);
+        kill_run(self.pid, self.trace.as_deref());
     }
 }
 
@@ -385,6 +399,10 @@ async fn run_inner(
     for (key, value) in &options.env {
         cmd.env(key, value);
     }
+    let trace = Trace::of(command, args).map(Arc::new);
+    if let Some((key, value)) = trace.as_deref().map(Trace::variable) {
+        cmd.env(key, value);
+    }
 
     // fd 3: a plain pipe the instrumented runtimes write NDJSON to.
     let mut probe_reader: Option<tokio::net::unix::pipe::Receiver> = None;
@@ -495,7 +513,7 @@ async fn run_inner(
     };
 
     let pid = child.id().map(|p| p as i32).unwrap_or(0);
-    let _group = GroupGuard::new(pid);
+    let _group = GroupGuard::new(pid, trace.clone());
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
 
@@ -557,6 +575,7 @@ async fn run_inner(
             }
         }
         let kill_pid = pid;
+        let trace = trace.clone();
         let finished = std::sync::Arc::clone(&finished);
         let reaped = std::sync::Arc::clone(&reaped);
         tokio::spawn(async move {
@@ -565,7 +584,7 @@ async fn run_inner(
             // the group is in all likelihood gone — and its id may already
             // name someone else's processes. Only stragglers get the kill.
             if !finished.load(std::sync::atomic::Ordering::SeqCst) {
-                kill_group(kill_pid, libc::SIGKILL);
+                kill_run(kill_pid, trace.as_deref());
                 if !reaped.load(std::sync::atomic::Ordering::SeqCst) {
                     // SAFETY: as above: no memory involved, and the pid is
                     // still ours while the child is unreaped.
@@ -577,9 +596,26 @@ async fn run_inner(
         });
     };
 
+    // The first process gets a new number from a Mac with each `exec`
+    // (`python3` starts with one or two), and it can be read until it is
+    // waited for: at once, and then after twice the time each time.
+    let mut note_leader_after = Duration::from_millis(1);
+    let mut note_leader_at = None;
+    if let Some(trace) = trace.as_deref().filter(|_| cfg!(target_os = "macos") && pid > 0) {
+        trace.note_leader(pid);
+        note_leader_at = Some(tokio::time::Instant::now() + note_leader_after);
+    }
+
     loop {
         tokio::select! {
             biased;
+            _ = async { tokio::time::sleep_until(note_leader_at.expect("armed")).await }, if note_leader_at.is_some() && exited.is_none() => {
+                if let Some(trace) = &trace {
+                    trace.note_leader(pid);
+                }
+                note_leader_after *= 2;
+                note_leader_at = Some(tokio::time::Instant::now() + note_leader_after);
+            }
             _ = options.cancel.cancelled(), if !result.cancelled => {
                 result.cancelled = true;
                 terminate(&mut terminating, &mut backstop);
@@ -689,6 +725,7 @@ async fn run_inner(
             }
             status = child.wait(), if exited.is_none() => {
                 reaped.store(true, std::sync::atomic::Ordering::SeqCst);
+                note_leader_at = None;
                 exited = Some(status.inspect_err(|error| {
                     tracing::warn!(%error, command, "the exit status could not be read");
                 }).ok());
@@ -835,8 +872,9 @@ mod tests {
 
     fn alive(pid: i32) -> bool {
         // A zombie is dead for our purposes: its reaper just has not run.
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+        let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().expect("ps");
+        let state = String::from_utf8_lossy(&state.stdout);
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
     }
 
     async fn gone(pid: i32) -> bool {
@@ -870,7 +908,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(target_os = "linux")]
     async fn what_the_group_leaves_behind_dies_with_the_run() {
         // The child sends its output elsewhere, so nothing holds the pipes
         // open and the run ends with the leader — the child must not live on.
@@ -884,8 +921,70 @@ mod tests {
         assert!(gone(pid).await, "the backgrounded sleep outlived its run");
     }
 
+    /// What Python, Node and a server that makes itself a daemon do. Each
+    /// line of the output is the pid of a process that left the group.
+    const DETACHING: &str = r#"
+import os, subprocess, sys, time
+apart = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+print(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(40)"], **apart).pid, flush=True)
+print(subprocess.Popen(["/bin/sleep", "40"], **apart).pid, flush=True)
+if os.fork() == 0:
+    os.setsid()
+    daemon = os.fork()
+    if daemon == 0:
+        quiet = os.open("/dev/null", os.O_RDWR)
+        time.sleep(0.2)
+        for fd in (0, 1, 2): os.dup2(quiet, fd)
+        time.sleep(40)
+    print(daemon, flush=True)
+    os._exit(0)
+os.wait()
+time.sleep(float(sys.argv[1]))
+"#;
+
+    /// Runs [`DETACHING`], which itself ends after `seconds`.
+    async fn detach(command: &str, before: &[&str], seconds: &str, options: RunOptions<'_>) -> (super::ProcessResult, Vec<i32>) {
+        let args: Vec<String> = before.iter().copied().chain(["-c", DETACHING, seconds]).map(str::to_string).collect();
+        let result = tokio::time::timeout(Duration::from_secs(15), run(command, &args, options)).await.expect("the run ends");
+        let pids: Vec<i32> = result.stdout.lines().filter_map(|line| line.trim().parse().ok()).collect();
+        assert_eq!(pids.len(), 3, "{result:?}");
+        (result, pids)
+    }
+
+    async fn assert_gone(pids: &[i32]) {
+        for (pid, kind) in pids.iter().zip(["a program", "a program of the system", "a daemon"]) {
+            let gone = gone(*pid).await;
+            if !gone {
+                // SAFETY: a process that this test started.
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+            assert!(gone, "{kind} outlived its run");
+        }
+    }
+
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    async fn a_process_that_left_the_group_dies_when_the_time_is_over() {
+        if !have("python3") {
+            return;
+        }
+        let (result, pids) = detach("python3", &[], "30", options(1500, 1024 * 1024)).await;
+        assert!(result.timed_out);
+        assert_gone(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn a_process_that_left_the_group_dies_with_a_run_that_ends_well() {
+        if !have("python3") {
+            return;
+        }
+        // Through a shell that becomes python, which is a new process for a Mac.
+        let shell = ["-c", "exec python3 \"$@\"", "sh"];
+        let (result, pids) = detach("sh", &shell, "0.3", options(20_000, 1024 * 1024)).await;
+        assert_eq!(result.exit_code, Some(0));
+        assert_gone(&pids).await;
+    }
+
+    #[tokio::test]
     async fn dropping_a_run_kills_its_whole_group() {
         // How a runner cancels a test build: it aborts the task, which drops
         // the run's future mid-flight.

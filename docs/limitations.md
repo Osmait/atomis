@@ -87,6 +87,14 @@
   (2 s by default, 10 s max): SIGTERM to the whole process group and
   SIGKILL 250 ms later. The e2e suite verifies the port is free after the
   kill in both Node and Python.
+- **Nor does what leaves the process group** (`start_new_session=True`,
+  `detached: true`, a daemon): it gets a SIGKILL when the run ends, in any
+  way. It is found by a random `ATOMIS_RUN` in its environment, and on a Mac
+  also by its parent. What cannot be found this way goes on: on Linux, a
+  daemon that was started with an empty environment; on a Mac, a program of
+  the system (`/bin/sleep`), whose environment nobody may read, started by a
+  process that was gone before the end of the run. This is for programs and
+  tests: what a build tool leaves on purpose (sccache, gpg-agent) stays.
 - What IS blocked are dependency downloads during builds:
   `CARGO_NET_OFFLINE=true` and `GOPROXY=off` for cargo/go.
 - A program run as a server listens on one port, its session's, reached only through the Atomis proxy (HTTP/1.1; no WebSockets or streaming responses through it yet). Python and TypeScript tests do not run in server mode, because they import `main` and would start the server twice.
