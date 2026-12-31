@@ -13,6 +13,7 @@ use crate::protocol::{
     AppDiagnostic, OutputCategory, ProbeDescriptor, RunResult, Severity, Stream, TestStatus,
 };
 use crate::domain::session::{Session, SessionSettings, Snapshot};
+use crate::languages::instrument_cache;
 use crate::exec::supervisor::{self, ProcessLimits, ProcessResult, RunOptions, StreamCallbacks};
 
 use crate::languages::runtime::{Events, InstrumentationOutput, ProbeForwarder, RunnerEvent};
@@ -77,6 +78,11 @@ pub async fn instrument_files(
         duration_ms: 0.0,
     };
     let mut file_id: u32 = 0;
+    // An instrumenter that works inside the session reads other files than
+    // the one it is given: its copies are not kept.
+    let keeps = config.worker.as_ref().is_none_or(|worker| !worker.per_session);
+    let tool = tool_of(&config);
+    instrument_cache::begin(&session.root, snapshot.files.iter().map(|file| file.path.as_str()));
     for file in &snapshot.files {
         let source_path = session.root.join("src").join(&file.path);
         let output_path = session.root.join("generated").join(&file.path);
@@ -95,6 +101,21 @@ pub async fn instrument_files(
             .root
             .join("generated")
             .join(format!(".atomis-{file_id}.json"));
+        // What the file was, and all that its copy depends on besides it.
+        let mut identity = vec![tool.clone(), file.uri.clone(), file_id.to_string(), settings.auto_inspect.to_string()];
+        identity.extend((config.extra_args)(&file.path));
+        identity.extend(settings.manual_probe_ids.iter().cloned());
+        let source = if keeps { read_text(&session.root, &source_path).await } else { None };
+        if let Some(source) = &source {
+            let started = std::time::Instant::now();
+            if let Some(kept) = instrument_cache::find(&session.root, &file.path, &identity, source) {
+                if write_private(&session.root, &output_path, &kept.generated).await.is_ok() {
+                    outcome.duration_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    record_answer(&mut outcome, &config, &file.path, &kept.answer);
+                    continue;
+                }
+            }
+        }
         // Held until the CLI below is done: the bound on CLIs started
         // because the worker was busy.
         let mut _fallback = None;
@@ -119,7 +140,8 @@ pub async fn instrument_files(
                         outcome.cancelled = true;
                         return outcome;
                     }
-                    record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
+                    let answer = record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
+                    keep_copy(session, &file.path, identity, source, answer).await;
                     continue;
                 }
                 Err(fallback) => _fallback = Some(fallback),
@@ -194,20 +216,52 @@ pub async fn instrument_files(
             ));
             continue;
         }
-        record_metadata(&mut outcome, &config, &file.path, &instrument.stdout, snapshot.version);
+        let answer = record_metadata(&mut outcome, &config, &file.path, &instrument.stdout, snapshot.version);
+        keep_copy(session, &file.path, identity, source, answer).await;
     }
     outcome
 }
 
+/// The instrumenter and when it was built, so that one that is new does not
+/// give the copies of the old one. A name without a folder (`node`) has a
+/// worker, which is as old as the server.
+fn tool_of(config: &InstrumentConfig<'_>) -> String {
+    let built = std::fs::metadata(&config.command).and_then(|file| file.modified()).ok();
+    format!("{} {:?} {built:?}", config.command, config.command_prefix_args)
+}
+
+async fn read_text(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    String::from_utf8(beneath::read(root, path).await.ok()?).ok()
+}
+
+/// Keeps the copy that was made of `source`, unless the file is another by
+/// now: the instrumenter may have read that one.
+async fn keep_copy(
+    session: &Session,
+    path: &str,
+    identity: Vec<String>,
+    source: Option<String>,
+    answer: Option<InstrumentationOutput>,
+) {
+    let (Some(source), Some(answer)) = (source, answer) else { return };
+    if answer.generated_path.is_none() {
+        return;
+    }
+    let Some(generated) = read_text(&session.root, &session.root.join("generated").join(path)).await else { return };
+    if read_text(&session.root, &session.root.join("src").join(path)).await.as_ref() == Some(&source) {
+        instrument_cache::keep(&session.root, path, instrument_cache::Kept { identity, source, generated, answer });
+    }
+}
+
 /// Reads one file's instrumenter answer into the outcome: its probes, or
-/// the reason it produced none.
+/// the reason it produced none. Gives back an answer that could be read.
 fn record_metadata(
     outcome: &mut InstrumentOutcome,
     config: &InstrumentConfig<'_>,
     path: &str,
     stdout: &str,
     version: u64,
-) {
+) -> Option<InstrumentationOutput> {
     let metadata: InstrumentationOutput = match serde_json::from_str(stdout) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -216,7 +270,7 @@ fn record_metadata(
                 path,
                 &format!("Invalid instrumenter response: {error}"),
             ));
-            return;
+            return None;
         }
     };
     if metadata.protocol_version != 1 || metadata.document_version != version {
@@ -225,19 +279,22 @@ fn record_metadata(
             path,
             "Instrumenter protocol/version mismatch",
         ));
-        return;
+        return None;
     }
-    outcome
-        .probes
-        .extend(metadata.probes.into_iter().map(|mut probe| {
-            probe.path = Some(format!("src/{path}"));
-            probe
-        }));
+    record_answer(outcome, config, path, &metadata);
+    Some(metadata)
+}
+
+fn record_answer(outcome: &mut InstrumentOutcome, config: &InstrumentConfig<'_>, path: &str, metadata: &InstrumentationOutput) {
+    outcome.probes.extend(metadata.probes.iter().map(|probe| ProbeDescriptor {
+        path: Some(format!("src/{path}")),
+        ..probe.clone()
+    }));
     if metadata.generated_path.is_none() {
         outcome
             .diagnostics
-            .extend(metadata.parse_diagnostics.into_iter().map(|item| AppDiagnostic {
-                message: item.message,
+            .extend(metadata.parse_diagnostics.iter().map(|item| AppDiagnostic {
+                message: item.message.clone(),
                 path: Some(format!("src/{path}")),
                 severity: Severity::Error,
                 line: item.line.unwrap_or(1),

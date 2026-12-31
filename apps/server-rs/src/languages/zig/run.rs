@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::common::{compile_failure_reason, crash_location, editor_columns, truncate_chars, ColumnUnit, INSTRUMENTER_STDOUT};
+use crate::languages::common::{compile_failure_reason, crash_location, editor_columns, instrument_files, truncate_chars, ColumnUnit, InstrumentConfig};
 use crate::languages::markers::MarkerParser;
 use crate::languages::packs;
 use crate::languages::test_run::{self, TestRun};
@@ -18,25 +18,11 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::runtime::{
-    cancelled_outcome, reset_generated, Events, InstrumentationOutput, ProbeForwarder,
+    cancelled_outcome, reset_generated, Events, ProbeForwarder,
     RunnerEvent, RunnerOutcome, TerminalState,
 };
 use crate::languages::zig::compile_server;
 use crate::languages::zig::diagnostics::{discover_tests, match_runner_name, parse_compiler_diagnostics_with_origin};
-
-fn instrument_error(path: &str, message: &str) -> AppDiagnostic {
-    AppDiagnostic {
-        message: message.to_string(),
-        path: Some(format!("src/{path}")),
-        severity: Severity::Error,
-        line: 1,
-        column: 1,
-        end_line: None,
-        end_column: None,
-        code: None,
-        source: Some("runzig-instrument".to_string()),
-    }
-}
 
 pub async fn run(
     session: &Session,
@@ -77,124 +63,43 @@ pub async fn run(
     }
     let _ = reset_generated(&session.root).await;
 
-    let mut probes: Vec<ProbeDescriptor> = Vec::new();
-    let mut instrument_diagnostics: Vec<AppDiagnostic> = Vec::new();
-    let mut file_ids: HashMap<u32, String> = HashMap::new();
-    let mut file_id: u32 = 0;
     let instrumenter = packs::instrumenter_path(Language::Zig);
-    for file in &snapshot.files {
-        let source_path = session.root.join("src").join(&file.path);
-        let output_path = session.root.join("generated").join(&file.path);
-        if let Some(parent) = output_path.parent() {
-            let _ = crate::exec::beneath::create_dir_all(&session.root, parent).await;
-        }
-        if !file.path.to_lowercase().ends_with(".zig") {
-            let _ = crate::exec::beneath::copy_within(&session.root, &source_path, &output_path).await;
-            continue;
-        }
-        file_id += 1;
-        file_ids.insert(file_id, format!("src/{}", file.path));
-        let source_map_path = session
-            .root
-            .join("generated")
-            .join(format!(".atomis-{file_id}.json"));
-        let mut args: Vec<String> = vec![
-            "--input".into(),
-            source_path.to_string_lossy().into_owned(),
-            "--output".into(),
-            output_path.to_string_lossy().into_owned(),
-            "--source-map".into(),
-            source_map_path.to_string_lossy().into_owned(),
-            "--uri".into(),
-            file.uri.clone(),
-            "--version".into(),
-            snapshot.version.to_string(),
-            "--file-id".into(),
-            file_id.to_string(),
+    let outcome = instrument_files(
+        session,
+        snapshot,
+        settings,
+        &cancel,
+        &events,
+        InstrumentConfig {
+            source_name: "runzig-instrument",
+            instruments: &|path| path.to_lowercase().ends_with(".zig"),
+            command: instrumenter.to_string_lossy().into_owned(),
+            command_prefix_args: Vec::new(),
             // The runtime is only at the top of `generated/`, and Zig
             // resolves an import from the file that has it.
-            "--runtime-import".into(),
-            format!("{}runzig_runtime.zig", "../".repeat(file.path.matches('/').count())),
-        ];
-        if !settings.auto_inspect {
-            args.push("--no-auto-inspect".into());
-        }
-        for id in &settings.manual_probe_ids {
-            args.push("--manual".into());
-            args.push(id.clone());
-        }
-        let instrument = supervisor::run(
-            &instrumenter.to_string_lossy(),
-            &args,
-            RunOptions {
-                cwd: session.root.clone(),
-                limits: ProcessLimits::new(5000, INSTRUMENTER_STDOUT, 512 * 1024),
-                cancel: cancel.clone(),
-                probe_fd: false,
-                env: Vec::new(),
-                sandbox: session.sandbox(settings),
-                callbacks: StreamCallbacks::default(),
+            extra_args: &|path| {
+                let up = "../".repeat(path.matches('/').count());
+                vec!["--runtime-import".into(), format!("{up}runzig_runtime.zig")]
             },
-        )
-        .await;
-        metrics.instrumentation_ms += instrument.duration_ms;
-        if instrument.cancelled || cancel.is_cancelled() {
-            return cancelled_outcome(metrics, "superseded");
-        }
-        if instrument.exit_code != Some(0) {
-            emit(RunnerEvent::Output {
-                stream: Stream::Stderr,
-                chunk: instrument.stderr.clone(),
-                category: OutputCategory::Error,
-                source_location: None,
-            });
-            instrument_diagnostics.push(instrument_error(&file.path, "Instrumentation failed"));
-            continue;
-        }
-        let metadata: InstrumentationOutput = match serde_json::from_str(&instrument.stdout) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                instrument_diagnostics.push(instrument_error(
-                    &file.path,
-                    &format!("Invalid instrumenter response: {error}"),
-                ));
-                continue;
-            }
-        };
-        if metadata.protocol_version != 1 || metadata.document_version != snapshot.version {
-            instrument_diagnostics.push(instrument_error(
-                &file.path,
-                "Instrumenter protocol/version mismatch",
-            ));
-            continue;
-        }
-        probes.extend(metadata.probes.into_iter().map(|mut probe| {
-            probe.path = Some(format!("src/{}", file.path));
-            probe
-        }));
-        if metadata.generated_path.is_none() {
-            instrument_diagnostics.extend(metadata.parse_diagnostics.into_iter().map(|item| {
-                AppDiagnostic {
-                    message: item.message,
-                    path: Some(format!("src/{}", file.path)),
-                    severity: Severity::Error,
-                    line: item.line.unwrap_or(1),
-                    column: item.column.unwrap_or(1),
-                    end_line: None,
-                    end_column: None,
-                    code: None,
-                    source: Some("runzig-instrument".to_string()),
-                }
-            }));
-        }
+            timeout_ms: 5000,
+            worker: None,
+        },
+    )
+    .await;
+    metrics.instrumentation_ms = outcome.duration_ms;
+    if outcome.cancelled {
+        return cancelled_outcome(metrics, "superseded");
     }
+    let probes = outcome.probes;
+    let file_ids = outcome.file_ids;
     *session.probes.lock().await = probes.clone();
     emit(RunnerEvent::Catalog(probes.clone()));
+    let failed = !outcome.diagnostics.is_empty();
     emit(RunnerEvent::Diagnostic {
         owner: "atomis-instrumenter".to_string(),
-        diagnostics: instrument_diagnostics.clone(),
+        diagnostics: outcome.diagnostics,
     });
-    if !instrument_diagnostics.is_empty() {
+    if failed {
         metrics.reason = Some("instrumentation error".to_string());
         return RunnerOutcome {
             result: metrics,
