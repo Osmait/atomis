@@ -26,7 +26,8 @@ Each one: what is missing, where it was needed, and what this app does meanwhile
 
 ## The server of Atomis
 
-Only its Zig was changed, from 0.16 to 0.17. What was seen, and what this app does:
+Its Zig went from 0.16 to 0.17, and what did not work on a Mac was corrected: no program of C++ was built, no test of C ran,
+and no type of TypeScript was checked. What was seen, and what this app does:
 
 - **Zig sessions need Zig 0.17.** The server takes no other. Without it, it says so and lets somebody edit.
 - **Inside a session rust-analyzer does not know the macros of the library**, such as `vec!`, so what they give has no

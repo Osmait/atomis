@@ -58,6 +58,12 @@ Each one says what was chosen and why. The newest is at the end.
 24. **A request of the HTTP panel cannot leave its server**: a path with `.` or `..` is not sent, and the headers that
     say how the message goes (`host`, `connection`, `content-length`, `transfer-encoding`) are written by the app.
 
+24b. **The server hears of a proposal after its other edits came.** rust-analyzer gives the `use` of a name only when it is asked
+    for that one, and only for the text that the list was of. It is asked when somebody selects it. If it was accepted
+    before the answer, the new text is told after it, or after one second. What needs that text meanwhile, as the
+    arguments or a format, waits too, and what somebody asks by hand, as the references, does not wait: then the `use`
+    is lost, and the state says so.
+
 ## What was copied
 
 25. The icons of Lucide and of the languages, and the programs of the demos, are copies of the ones of Atomis, with
