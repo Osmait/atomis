@@ -71,12 +71,22 @@ pub fn main(init: std.process.Init) void {
     var leaked: u32 = 0;
     for (builtin.test_functions, 0..) |test_fn, index| {
         emitStart(index, test_fn.name);
-        std.testing.allocator_instance = .{};
+        // What the runner of Zig gives to each test.
+        std.testing.allocator_instance = .init(std.heap.page_allocator, .{
+            .canary = 0xc3a701ba,
+            .check_write_after_free = true,
+        });
+        std.testing.environ = init.minimal.environ;
+        std.testing.io_instance = .init(std.testing.allocator, .{
+            .argv0 = .init(init.minimal.args),
+            .environ = init.minimal.environ,
+        });
         const started = std.Io.Timestamp.now(io, .awake);
         const result = test_fn.func();
         const finished = std.Io.Timestamp.now(io, .awake);
         const duration_ns: u64 = @intCast(@max(started.durationTo(finished).toNanoseconds(), 0));
-        const leak = std.testing.allocator_instance.deinit() == .leak;
+        std.testing.io_instance.deinit();
+        const leak = std.testing.allocator_instance.deinit() != 0;
         if (result) |_| {
             if (leak) {
                 leaked += 1;

@@ -57,11 +57,11 @@ pub fn project_root() -> PathBuf {
 }
 
 fn zig_compatible(version: &str) -> bool {
-    version.starts_with("0.16.")
+    version.starts_with("0.17.")
 }
 
 fn zls_compatible(version: &str) -> bool {
-    version.starts_with("0.16.")
+    version.starts_with("0.17.")
 }
 
 pub fn cargo_compatible(version: &str) -> bool {
@@ -169,13 +169,13 @@ pub static PACKS: [LanguagePack; 7] = [
             command: "zig",
             args: &["version"],
             compatible: zig_compatible,
-            expected: "Zig 0.16.x",
+            expected: "Zig 0.17.x",
         },
         lsp: Some(ToolCheck {
             command: "zls",
             args: &["--version"],
             compatible: zls_compatible,
-            expected: "ZLS 0.16.x",
+            expected: "ZLS 0.17.x",
         }),
         lsp_command: Some("zls"),
         execute: crate::languages::zig::boxed_run,
@@ -750,10 +750,10 @@ mod version_gate_tests {
     }
 
     #[test]
-    fn zig_and_zls_need_0_16() {
-        assert!(zig_compatible("0.16.0"));
-        assert!(zls_compatible("0.16.1"));
-        assert!(!zig_compatible("0.15.2"));
-        assert!(!zig_compatible("0.17.0-dev.1+abc"));
+    fn zig_and_zls_need_0_17() {
+        assert!(zig_compatible("0.17.1"));
+        assert!(zls_compatible("0.17.1"));
+        assert!(!zig_compatible("0.16.0"));
+        assert!(!zig_compatible("0.18.0-dev.1+abc"));
     }
 }

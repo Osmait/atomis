@@ -11,7 +11,7 @@
 //!
 //! Two constraints decide when this path is taken (`eligible`):
 //!
-//! * Incremental linking against libc is not finished in Zig 0.16 (the
+//! * Incremental linking against libc is not finished in Zig 0.17 (the
 //!   binary fails with "undefined symbol: main"), so the server builds
 //!   without libc. The runtime only ever needed libc for one `write`, which
 //!   it now issues directly on Linux; elsewhere libc is mandatory and the
@@ -68,7 +68,7 @@ impl Kind {
             ],
         };
         args.extend(
-            ["-ODebug", "-fincremental", "--listen=-", "--cache-dir", ".zig-cache", "--name", self.name()]
+            ["-Odebug", "-fincremental", "--listen=-", "--cache-dir", ".zig-cache", "--name", self.name()]
                 .map(String::from),
         );
         args
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(tests[0], "test");
         assert!(tests.contains(&"-Mroot=/s/test_root.zig".to_string()));
         assert!(tests.windows(2).any(|w| w == ["--test-runner", "/s/runzig_test_runner.zig"]));
-        // Neither links libc: Zig 0.16 cannot link it incrementally.
+        // Neither links libc: Zig 0.17 cannot link it incrementally.
         assert!(!program.contains(&"-lc".to_string()) && !tests.contains(&"-lc".to_string()));
     }
 

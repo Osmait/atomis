@@ -271,12 +271,12 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
             } else {
                 "ZLS language server".to_string()
             },
-            ok: code == Some(0) && detected.starts_with("0.16."),
+            ok: code == Some(0) && detected.starts_with("0.17."),
             detected,
-            expected: "0.16.x".to_string(),
+            expected: "0.17.x".to_string(),
             command: format!("{tool} {}", args.join(" ")),
             help: Some(format!(
-                "Install {tool} 0.16.x on PATH. Atomis never downloads it automatically."
+                "Install {tool} 0.17.x on PATH. Atomis never downloads it automatically."
             )),
             optional: false,
         });

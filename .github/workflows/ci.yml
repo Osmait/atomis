@@ -21,8 +21,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: 0.16.0
-  ZLS_TARBALL: https://builds.zigtools.org/zls-x86_64-linux-0.16.0.tar.xz
+  ZIG_VERSION: 0.17.1
+  ZLS_TARBALL: https://builds.zigtools.org/zls-x86_64-linux-0.17.1.tar.xz
   ZLS_SHA256: ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6
 
 jobs:

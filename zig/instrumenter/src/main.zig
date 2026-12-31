@@ -103,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
     _ = options.source_map orelse return error.MissingSourceMap;
 
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, input, allocator, .limited(1024 * 1024));
-    const source = try allocator.dupeZ(u8, bytes);
+    const source = try allocator.dupeSentinel(u8, bytes, 0);
     const result = try AstAdapter.instrument(allocator, source, options.uri, options.auto_inspect, options.manual_ids.items, options.file_id);
 
     var json_writer: std.Io.Writer.Allocating = .init(allocator);

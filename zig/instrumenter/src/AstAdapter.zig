@@ -486,7 +486,7 @@ fn namesAllocatorType(tree: Ast, type_node: Ast.Node.Index) bool {
 }
 
 fn allocatorName(name: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(name, "allocator") != null or std.mem.eql(u8, name, "alloc") or
+    return std.ascii.findIgnoreCase(name, "allocator") != null or std.mem.eql(u8, name, "alloc") or
         std.mem.eql(u8, name, "gpa");
 }
 
@@ -632,7 +632,7 @@ pub fn instrument(
             .parse_diagnostics = try allocator.alloc(ParseDiagnostic, 0),
         };
     }
-    var tree = try Ast.parse(allocator, source, .zig);
+    var tree = try Ast.parse(allocator, source, .{ .mode = .zig });
     defer tree.deinit(allocator);
     // The index and its tables live only for this call.
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
@@ -838,7 +838,7 @@ pub fn instrument(
         });
     }
 
-    // Zig 0.16 diagnoses `_ = value;` as a pointless discard once a probe also
+    // Zig 0.17 diagnoses `_ = value;` as a pointless discard once a probe also
     // observes value. Comment only those exact AST assignments in the generated
     // copy; all original bytes remain present and line counts stay unchanged.
     // Active probes by name, then position: one binary search per discard.
@@ -953,7 +953,7 @@ test "main sends what its probes still hold when it returns" {
     // Only the file's own main: a method named main is not the program's.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "flush()"));
     try std.testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, generated, "\n"));
-    const generated_z = try std.testing.allocator.dupeZ(u8, generated);
+    const generated_z = try std.testing.allocator.dupeSentinel(u8, generated, 0);
     defer std.testing.allocator.free(generated_z);
     const again = try instrument(std.testing.allocator, generated_z, "file:///main.zig", true, &.{}, 0);
     defer std.testing.allocator.free(again.generated.?);
@@ -1172,8 +1172,8 @@ test "a container member const is never probed and the output parses" {
             try std.testing.expectEqualStrings("container-level declaration", probe.reason.?);
         }
     }
-    const sentinel = try arena.allocator().dupeZ(u8, generated);
-    var tree = try Ast.parse(arena.allocator(), sentinel, .zig);
+    const sentinel = try arena.allocator().dupeSentinel(u8, generated, 0);
+    var tree = try Ast.parse(arena.allocator(), sentinel, .{ .mode = .zig });
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     _ = &tree;
 }
@@ -1252,7 +1252,7 @@ test "generated code is not reinstrumented" {
         std.testing.allocator.free(first.probes);
         std.testing.allocator.free(first.generated.?);
     }
-    const sentinel = try std.testing.allocator.dupeZ(u8, first.generated.?);
+    const sentinel = try std.testing.allocator.dupeSentinel(u8, first.generated.?, 0);
     defer std.testing.allocator.free(sentinel);
     const second = try instrument(std.testing.allocator, sentinel, "file:///once.zig", true, &.{}, 0);
     defer {
@@ -1392,7 +1392,7 @@ test "positions and scopes hold across a large file" {
         \\}}
         \\
     , .{k});
-    const sentinel = try arena.allocator().dupeZ(u8, source.items);
+    const sentinel = try arena.allocator().dupeSentinel(u8, source.items, 0);
     const result = try instrument(arena.allocator(), sentinel, "file:///large.zig", true, &.{}, 0);
     const generated = result.generated.?;
     try std.testing.expectEqual(std.mem.count(u8, sentinel, "\n"), std.mem.count(u8, generated, "\n"));
@@ -1414,7 +1414,7 @@ test "a left-deep operator chain is indexed in linear time" {
     try source.appendSlice(arena.allocator(), "pub fn main() void {\n    var x: u64 = 1;\n    _ = &x;\n    const y = x");
     for (1..40_000) |_| try source.appendSlice(arena.allocator(), " + x");
     try source.appendSlice(arena.allocator(), ";\n    _ = y;\n}\n");
-    const sentinel = try arena.allocator().dupeZ(u8, source.items);
+    const sentinel = try arena.allocator().dupeSentinel(u8, source.items, 0);
     const started = std.Io.Clock.awake.now(std.testing.io);
     const result = try instrument(arena.allocator(), sentinel, "file:///chain.zig", true, &.{}, 0);
     const elapsed = started.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();

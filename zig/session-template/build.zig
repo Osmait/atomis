@@ -12,23 +12,23 @@ fn addDependencies(
     b: *std.Build,
     module: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) void {
     if (!@hasField(@TypeOf(manifest), "dependencies")) return;
-    inline for (@typeInfo(@TypeOf(manifest.dependencies)).@"struct".fields) |entry| {
-        const dependency = b.dependency(entry.name, .{
+    inline for (@typeInfo(@TypeOf(manifest.dependencies)).@"struct".field_names) |name| {
+        const dependency = b.dependency(name, .{
             .target = target,
             .optimize = optimize,
         });
-        if (dependency.builder.modules.get(entry.name)) |exported| {
-            module.addImport(entry.name, exported);
+        if (dependency.builder.modules.get(name)) |exported| {
+            module.addImport(name, exported);
         }
     }
 }
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .Debug });
+    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .debug });
 
     const check_exe = b.addExecutable(.{
         .name = "atomis-check",
