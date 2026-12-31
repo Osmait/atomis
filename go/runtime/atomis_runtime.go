@@ -25,12 +25,14 @@ const __atomisMaxPreview = 512
 // A probe in a hot loop must not send every hit: that was a record
 // (formatting, a write, server work) per iteration, and the server cut the
 // run off. Each probe sends its first hits as they happen; past those it
-// keeps only its latest value, sent at most every __atomisFlushInterval
-// while the program hits probes and once more when main returns (the
-// instrumenter defers __atomis_flush there), so the editor ends on the
-// last value with the true hit count. __atomisMaxRecords bounds what a run
-// sends while it runs (a program with very many probes); the final flush
-// is one per probe. os.Exit, a fatal error or a signal lose what waits.
+// keeps only its latest value, which a timer sends within
+// __atomisFlushInterval: also while the program waits for a request or a
+// line, and not only at its next hit. What still waits is sent when main
+// returns and before os.Exit and log.Fatal (the instrumenter puts
+// __atomis_flush there), so the editor ends on the last value with the true
+// hit count. __atomisMaxRecords bounds what a run sends while it runs (a
+// program with very many probes); the final flush is one per probe. A fatal
+// error or a signal lose at most the last interval.
 const (
 	__atomisMaxHitsPerProbe = 100
 	__atomisMaxRecords      = 10_000
@@ -45,10 +47,11 @@ var (
 	__atomisFd3      = __atomisOs.NewFile(3, "atomis-probes")
 	// probe id -> *__atomisProbeState. Goroutines probe at once; after the
 	// first hit of an id its state is a lock-free load away.
-	__atomisStates    __atomisSync.Map
-	__atomisRecords   __atomisAtomic.Int64
-	__atomisNextFlush __atomisAtomic.Int64
-	__atomisFlushing  __atomisSync.Mutex
+	__atomisStates  __atomisSync.Map
+	__atomisRecords __atomisAtomic.Int64
+	// A timer is waiting to send what is pending.
+	__atomisTimerSet __atomisAtomic.Bool
+	__atomisFlushing __atomisSync.Mutex
 )
 
 type __atomisProbeState struct {
@@ -60,42 +63,226 @@ type __atomisProbeState struct {
 	sent int64
 }
 
-// One hit's value, formatted at the hit: formatting later would read a
-// map or slice another goroutine may be writing by then, which is a fatal
-// error, not a race. Only plain values of the predeclared types, which
-// nothing can change, are kept as they are and formatted when sent.
+// One hit's value. Formatting it later would read a map or slice another
+// goroutine may be writing by then, which is a fatal error, not a race, and
+// would show what it is then and not what it was. So a value is formatted at
+// its hit, unless it can be copied into something that nothing changes:
+// that is formatted when it is sent, and most never are.
 type __atomisHit struct {
 	// Which hit this is: its value and its count are one snapshot.
 	number       int64
 	line, column int
 	name         string
+	typ          __atomisReflect.Type
 	kept         interface{}
 	isKept       bool
-	typeName     string
-	preview      string
-	truncated    bool
-	layout       string
+	// The length of the slice, when only its first elements are kept.
+	length    int
+	preview   string
+	truncated bool
 }
 
 func __atomisTake(line int, column int, name string, value interface{}, keep bool) *__atomisHit {
-	hit := &__atomisHit{line: line, column: column, name: name}
+	hit := &__atomisHit{line: line, column: column, name: name, typ: __atomisReflect.TypeOf(value)}
 	if keep {
-		switch typed := value.(type) {
-		case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
-			float32, float64, complex64, complex128:
-			hit.kept, hit.isKept = value, true
+		if hit.kept, hit.length, hit.isKept = __atomisKeep(value, hit.typ); hit.isKept {
 			return hit
-		case string:
-			if len(typed) <= __atomisMaxPreview {
-				hit.kept, hit.isKept = value, true
-				return hit
-			}
 		}
 	}
 	hit.preview, hit.truncated = __atomisTruncate(__atomisPreview(value))
-	hit.typeName = __atomisFmt.Sprintf("%T", value)
-	hit.layout = __atomisLayout(value)
 	return hit
+}
+
+// How a type can be copied, asked once of each type.
+type __atomisPlan struct {
+	how __atomisCopy
+	// Strings inside: their length is looked at in each value.
+	strings bool
+}
+
+type __atomisCopy int
+
+const (
+	// Formatted at the hit: a map, a pointer inside (it would also keep
+	// alive what the program let go), or a GoString of the program.
+	__atomisCopyNone __atomisCopy = iota
+	// Numbers, strings, and the structs and arrays of them: the interface
+	// that the probe is given holds a copy already.
+	__atomisCopyWhole
+	__atomisCopySlice
+	__atomisCopyPointer
+)
+
+// Larger structs and arrays are formatted at the hit, within its bounds.
+const __atomisMaxKeptBytes = 4096
+
+var __atomisPlans __atomisSync.Map
+
+func __atomisPlanOf(typ __atomisReflect.Type) __atomisPlan {
+	if plan, ok := __atomisPlans.Load(typ); ok {
+		return plan.(__atomisPlan)
+	}
+	plan := __atomisMakePlan(typ, 0)
+	__atomisPlans.Store(typ, plan)
+	return plan
+}
+
+func __atomisMakePlan(typ __atomisReflect.Type, depth int) __atomisPlan {
+	none := __atomisPlan{}
+	// The depth also ends `type S []S`.
+	if depth >= __atomisMaxDepth || typ.Size() > __atomisMaxKeptBytes ||
+		typ.Implements(__atomisGoStringer) || typ.Implements(__atomisFormatter) {
+		return none
+	}
+	switch typ.Kind() {
+	case __atomisReflect.Bool, __atomisReflect.Float32, __atomisReflect.Float64, __atomisReflect.Complex64, __atomisReflect.Complex128,
+		__atomisReflect.Int, __atomisReflect.Int8, __atomisReflect.Int16, __atomisReflect.Int32, __atomisReflect.Int64,
+		__atomisReflect.Uint, __atomisReflect.Uint8, __atomisReflect.Uint16, __atomisReflect.Uint32, __atomisReflect.Uint64,
+		__atomisReflect.Uintptr:
+		return __atomisPlan{how: __atomisCopyWhole}
+	case __atomisReflect.String:
+		return __atomisPlan{how: __atomisCopyWhole, strings: true}
+	case __atomisReflect.Struct:
+		if typ.NumField() > __atomisMaxItems {
+			return none
+		}
+		whole := __atomisPlan{how: __atomisCopyWhole}
+		for i := 0; i < typ.NumField(); i++ {
+			field := __atomisMakePlan(typ.Field(i).Type, depth+1)
+			if field.how != __atomisCopyWhole {
+				return none
+			}
+			whole.strings = whole.strings || field.strings
+		}
+		return whole
+	case __atomisReflect.Array:
+		if item := __atomisMakePlan(typ.Elem(), depth+1); item.how == __atomisCopyWhole {
+			return item
+		}
+	case __atomisReflect.Slice:
+		if item := __atomisMakePlan(typ.Elem(), depth+1); item.how == __atomisCopyWhole || item.how == __atomisCopySlice {
+			return __atomisPlan{how: __atomisCopySlice, strings: item.strings}
+		}
+	case __atomisReflect.Pointer:
+		// fmt follows a pointer only at the top.
+		if depth > 0 || typ.Name() != "" {
+			return none
+		}
+		switch typ.Elem().Kind() {
+		case __atomisReflect.Struct, __atomisReflect.Array, __atomisReflect.Slice:
+			if item := __atomisMakePlan(typ.Elem(), depth+1); item.how != __atomisCopyNone {
+				return __atomisPlan{how: __atomisCopyPointer, strings: item.strings}
+			}
+		}
+	}
+	return none
+}
+
+// __atomisKeep copies a value into one that nothing changes, or says that
+// it cannot.
+func __atomisKeep(value interface{}, typ __atomisReflect.Type) (interface{}, int, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return nil, 0, false
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128:
+		return value, 0, true
+	case string:
+		return value, 0, len(typed) <= __atomisMaxPreview
+	}
+	plan := __atomisPlanOf(typ)
+	if plan.how == __atomisCopyNone {
+		return nil, 0, false
+	}
+	v := __atomisReflect.ValueOf(value)
+	switch plan.how {
+	case __atomisCopyWhole:
+		return value, 0, !plan.strings || __atomisIsShort(v)
+	case __atomisCopySlice:
+		budget := __atomisFitBudget
+		// One more than is shown, so the cut is shown too.
+		length := v.Len()
+		if length > __atomisMaxItems+1 {
+			v = v.Slice(0, __atomisMaxItems+1)
+		}
+		kept, ok := __atomisCopySliceOf(v, plan.strings, &budget)
+		if !ok {
+			return nil, 0, false
+		}
+		return kept.Interface(), length, true
+	case __atomisCopyPointer:
+		if v.IsNil() {
+			return value, 0, true
+		}
+		target := v.Elem()
+		if target.Kind() == __atomisReflect.Slice {
+			budget := __atomisFitBudget
+			var ok bool
+			if target.Len() > __atomisMaxItems {
+				return nil, 0, false
+			}
+			if target, ok = __atomisCopySliceOf(target, plan.strings, &budget); !ok {
+				return nil, 0, false
+			}
+		} else if plan.strings && !__atomisIsShort(target) {
+			return nil, 0, false
+		}
+		kept := __atomisReflect.New(typ.Elem())
+		kept.Elem().Set(target)
+		return kept.Interface(), 0, true
+	}
+	return nil, 0, false
+}
+
+func __atomisCopySliceOf(v __atomisReflect.Value, strings bool, budget *int) (__atomisReflect.Value, bool) {
+	*budget -= v.Len()
+	if v.IsNil() {
+		return v, true
+	}
+	if *budget < 0 {
+		return v, false
+	}
+	kept := __atomisReflect.MakeSlice(v.Type(), v.Len(), v.Len())
+	if v.Type().Elem().Kind() != __atomisReflect.Slice {
+		if uintptr(v.Len())*v.Type().Elem().Size() > __atomisMaxKeptBytes {
+			return v, false
+		}
+		__atomisReflect.Copy(kept, v)
+		return kept, !strings || __atomisIsShort(kept)
+	}
+	for i := 0; i < v.Len(); i++ {
+		if v.Index(i).Len() > __atomisMaxItems {
+			return v, false
+		}
+		item, ok := __atomisCopySliceOf(v.Index(i), strings, budget)
+		if !ok {
+			return v, false
+		}
+		kept.Index(i).Set(item)
+	}
+	return kept, true
+}
+
+// __atomisIsShort says that no string of the value is long: one of many
+// megabytes must not stay in memory because it was the last value.
+func __atomisIsShort(v __atomisReflect.Value) bool {
+	switch v.Kind() {
+	case __atomisReflect.String:
+		return v.Len() <= __atomisMaxPreview
+	case __atomisReflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !__atomisIsShort(v.Field(i)) {
+				return false
+			}
+		}
+	case __atomisReflect.Slice, __atomisReflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if !__atomisIsShort(v.Index(i)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func __atomisStateOf(probeID string) *__atomisProbeState {
@@ -522,11 +709,10 @@ func __atomisIsBoundary(value string, index int) bool {
 
 // __atomisLayout reports size/align (all sized types) plus bit width for
 // integer kinds, so the editor's peek panel can show real memory layout.
-func __atomisLayout(value interface{}) string {
-	if value == nil {
+func __atomisLayout(kind __atomisReflect.Type) string {
+	if kind == nil {
 		return ""
 	}
-	kind := __atomisReflect.TypeOf(value)
 	layout := __atomisFmt.Sprintf(`,"sizeBytes":%d,"alignBytes":%d`, kind.Size(), kind.Align())
 	switch kind.Kind() {
 	case __atomisReflect.Int, __atomisReflect.Int8, __atomisReflect.Int16, __atomisReflect.Int32, __atomisReflect.Int64,
@@ -556,17 +742,29 @@ func __atomis_probe(probeID string, line int, column int, name string, value int
 		state.pending = hit
 	}
 	state.mu.Unlock()
-	now := __atomisTime.Now().UnixNano()
-	next := __atomisNextFlush.Load()
-	// One goroutine wins each tick; the others go on.
-	if now >= next && __atomisNextFlush.CompareAndSwap(next, now+int64(__atomisFlushInterval)) {
-		__atomisFlush(false)
+	// What is kept is formatted in the timer's goroutine, and has no code of
+	// the program in it.
+	if !__atomisTimerSet.Load() && __atomisRecords.Load() < __atomisMaxRecords && __atomisTimerSet.CompareAndSwap(false, true) {
+		__atomisTime.AfterFunc(__atomisFlushInterval, func() {
+			__atomisTimerSet.Store(false)
+			__atomisFlush(false)
+		})
 	}
 }
 
 func __atomisSend(probeID string, hit *__atomisHit, hits int64) {
 	if hit.isKept {
-		hit = __atomisTake(hit.line, hit.column, hit.name, hit.kept, false)
+		preview := __atomisPreview(hit.kept)
+		if hit.length > __atomisMaxItems+1 {
+			// The copy is shorter than the slice was.
+			cut := __atomisFmt.Sprintf("… (len %d)}", __atomisMaxItems+1)
+			preview = __atomisStrings.TrimSuffix(preview, cut) + __atomisFmt.Sprintf("… (len %d)}", hit.length)
+		}
+		hit.preview, hit.truncated = __atomisTruncate(preview)
+	}
+	typeName := "<nil>"
+	if hit.typ != nil {
+		typeName = hit.typ.String()
 	}
 	var record __atomisStrings.Builder
 	record.WriteString(`{"protocolVersion":1,"kind":"probe_value","probeId":"`)
@@ -574,11 +772,11 @@ func __atomisSend(probeID string, hit *__atomisHit, hits int64) {
 	record.WriteString(`","name":"`)
 	__atomisEscape(&record, hit.name)
 	__atomisFmt.Fprintf(&record, `","line":%d,"column":%d,"typeName":"`, hit.line, hit.column)
-	__atomisEscape(&record, hit.typeName)
+	__atomisEscape(&record, typeName)
 	record.WriteString(`","preview":"`)
 	__atomisEscape(&record, hit.preview)
 	record.WriteString(`"`)
-	record.WriteString(hit.layout)
+	record.WriteString(__atomisLayout(hit.typ))
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
 	// Numbered under the write lock, so records leave in sequence order.

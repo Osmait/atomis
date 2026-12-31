@@ -108,7 +108,10 @@ type collector struct {
 	// `fmt` and `log` where the file imports the standard ones under
 	// their own names.
 	standard map[string]bool
-	names    *names
+	// The calls that end the process, of `os` and `log` as the file
+	// imports them.
+	exits map[string]bool
+	names *names
 }
 
 func (c *collector) active(id string) bool {
@@ -197,6 +200,11 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 		}
 		pkg, ok := selector.X.(*ast.Ident)
 		if !ok {
+			return
+		}
+		if pkg.Obj == nil && c.exits[pkg.Name+"."+selector.Sel.Name] {
+			// No defer runs after it, main's flush neither.
+			c.insertions = append(c.insertions, insertion{offset: c.fset.Position(node.Pos()).Offset, text: "__atomis_flush(); "})
 			return
 		}
 		fd, ok := logTargets[pkg.Name+"."+selector.Sel.Name]
@@ -341,6 +349,24 @@ func standardPrintImports(file *ast.File) map[string]bool {
 	return names
 }
 
+func exitCalls(file *ast.File) map[string]bool {
+	calls := map[string]bool{}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, "`\"")
+		name := path
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		switch path {
+		case "os":
+			calls[name+".Exit"] = true
+		case "log":
+			calls[name+".Fatal"], calls[name+".Fatalf"], calls[name+".Fatalln"] = true, true, true
+		}
+	}
+	return calls
+}
+
 func importedNames(file *ast.File) map[string]bool {
 	names := map[string]bool{}
 	for _, spec := range file.Imports {
@@ -474,7 +500,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	// naming `__atomis_log` turned the whole file's instrumentation off.
 	// The flush is generated right after main's opening brace.
 	for _, form := range []string{
-		"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();",
+		"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();", "__atomis_flush(); ",
 		"__atomis_print(1, ", "__atomis_print_loop(1, ", "__atomis_logline(", "__atomis_logline_loop(",
 	} {
 		if strings.Contains(source, form) {
@@ -516,6 +542,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		initStmts:   map[ast.Stmt]bool{},
 		packages:    importedNames(file),
 		standard:    standardPrintImports(file),
+		exits:       exitCalls(file),
 		names:       namesOf(fset, file),
 	}
 	for _, decl := range file.Decls {
