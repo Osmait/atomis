@@ -565,7 +565,7 @@ test "the right button copies a value, an error or the text" {
 test "what comes after a command that shows another file is done in it, and the file has its options" {
     const Row = struct { []const u8, []const u8 };
     const rows = [_]Row{
-        .{ ":bn | 2", "b = 1\nb = 2\n" },
+        .{ ":e b.py | 2 | d", "b = 1\n" },
         .{ ":e b.py | s/1/5/", "b = 5\nb = 2\n" },
     };
     for (rows) |row| {
@@ -583,15 +583,11 @@ test "what comes after a command that shows another file is done in it, and the 
         try testing.expect(std.mem.startsWith(u8, found, "    b"));
     }
     var stage: Stage = undefined;
-    try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 1\n" }, .{ "c.py", "c = 1\n" } });
+    try with_vim(&stage, &.{ .{ "main.py", ":e c.py\nx\n" }, .{ "c.py", "c = 1\n" } });
     defer stage.deinit();
-    // The macro goes from a file to the next one, which nobody has seen.
-    try stage.write("qaA # seen");
-    try stage.press("escape");
-    try stage.write(":bn");
-    try stage.press("enter");
-    try stage.write("0q@a");
-    try expect_text(stage.model(), "c = 1\n");
+    // The macro goes to another file, which nobody has seen.
+    try stage.write("\"a2yy@a");
+    try expect_text(stage.model(), " = 1\n");
     try testing.expect(stage.model().vim_has_options);
 }
 
