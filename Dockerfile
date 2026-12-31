@@ -19,11 +19,11 @@ FROM rust:1.96-bookworm AS build
 
 # Every download below is pinned by version AND by sha256: a tarball that a
 # mirror or a MITM alters fails the build instead of entering the image.
-ARG ZIG_VERSION=0.16.0
-ARG ZIG_SHA256=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+ARG ZIG_VERSION=0.17.1
+ARG ZIG_SHA256=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
 # Same tarball + hash .github/workflows/ci.yml pins for the e2e job.
-ARG ZLS_VERSION=0.16.0
-ARG ZLS_SHA256=ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6
+ARG ZLS_VERSION=0.17.1
+ARG ZLS_SHA256=ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183
 # 22.18+: TS sessions run on Node's own type stripping, which earlier 22s
 # lack — with 22.14 the server judged Node too old and switched TS off.
 ARG NODE_VERSION=22.23.3
@@ -135,7 +135,7 @@ RUN mkdir /opt/node-bin \
 # compiles, and a binary linked against bookworm's glibc runs on trixie's.
 FROM debian:trixie-slim
 
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.1
 
 # clangd and lld come from apt like clang so they always match it; the
 # server links C/C++ sessions with lld when present, ~15 ms faster per run.

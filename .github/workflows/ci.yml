@@ -23,7 +23,7 @@ concurrency:
 env:
   ZIG_VERSION: 0.17.1
   ZLS_TARBALL: https://builds.zigtools.org/zls-x86_64-linux-0.17.1.tar.xz
-  ZLS_SHA256: ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6
+  ZLS_SHA256: ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183
 
 jobs:
   lint:
