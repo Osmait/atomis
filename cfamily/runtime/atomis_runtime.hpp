@@ -386,6 +386,130 @@ constexpr bool is_char_array =
      std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, signed char> ||
      std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, unsigned char>);
 
+/* Text behind a pointer of the program. A `char *` may be a good value and
+ * still not be readable: one past the end of its array, freed, or with no
+ * NUL after it. So the kernel copies the bytes: where a read of our own
+ * would end the program with a signal it answers an error, and a checker
+ * (ASan, TSan) sees no access that the program did not make. The copy goes
+ * by pieces that never cross a page: one that cannot be read must not hide
+ * a text that ends before it. The system's names are taken through labels,
+ * so the program may still have its own. */
+#if defined(__APPLE__)
+extern "C" int __atomis_vm_read(unsigned task, unsigned long long from, unsigned long long size,
+	unsigned long long to, unsigned long long *copied) __asm__("_mach_vm_read_overwrite");
+extern "C" unsigned __atomis_own_task __asm__("_mach_task_self_");
+extern "C" int *__atomis_errno(void) __asm__("___error");
+inline bool copy(char *to, __UINTPTR_TYPE__ from, __SIZE_TYPE__ size) {
+	unsigned long long copied = 0;
+	return __atomis_vm_read(__atomis_own_task, from, size, (__UINTPTR_TYPE__)to, &copied) == 0 &&
+	       copied == size;
+}
+#elif defined(__linux__)
+struct __atomis_span { void *base; __SIZE_TYPE__ size; };
+extern "C" long __atomis_vm_read(int pid, const struct __atomis_span *to, unsigned long to_count,
+	const struct __atomis_span *from, unsigned long from_count, unsigned long flags)
+	__asm__("process_vm_readv");
+extern "C" long __atomis_syscall(long number, ...) __asm__("syscall");
+extern "C" int *__atomis_errno(void) __asm__("__errno_location");
+inline bool copy(char *to, __UINTPTR_TYPE__ from, __SIZE_TYPE__ size) {
+	struct __atomis_span ours = {to, size}, theirs = {(void *)from, size};
+	if (__atomis_vm_read(getpid(), &ours, 1, &theirs, 1, 0) == (long)size) return 1;
+	if (*__atomis_errno() == 14 /* EFAULT */) return 0;
+	/* Refused by a container's filter: ask whether the page can be read
+	 * with a call that reads 8 bytes of it and then refuses its `how`. */
+#if defined(__x86_64__)
+	const long sigprocmask_number = 14;
+#elif defined(__aarch64__)
+	const long sigprocmask_number = 135;
+#else
+	return 0;
+#endif
+#if defined(__x86_64__) || defined(__aarch64__)
+	if (__atomis_syscall(sigprocmask_number, ~0L, from & ~(__UINTPTR_TYPE__)7, 0L, 8L) != -1 ||
+	    *__atomis_errno() != 22 /* EINVAL */)
+		return 0;
+	memcpy(to, (const void *)from, size);
+	return 1;
+#endif
+}
+#endif
+
+#define __ATOMIS_MAX_TEXT 500
+
+/* Copies the text at `from`, at most __ATOMIS_MAX_TEXT bytes of it and a
+ * NUL; 0 when there is none to show: it cannot be read, or what is there is
+ * not text (a buffer that nobody has filled). */
+inline bool text(char *to, const void *from) {
+	const __UINTPTR_TYPE__ start = (__UINTPTR_TYPE__)from;
+	const int number = *__atomis_errno();
+	unsigned used = 0;
+	bool ended = 0;
+	while (used < __ATOMIS_MAX_TEXT && !ended) {
+		unsigned piece = 4096 - (unsigned)((start + used) & 4095);
+		if (piece > __ATOMIS_MAX_TEXT - used) piece = __ATOMIS_MAX_TEXT - used;
+		if (!copy(to + used, start + used, piece)) {
+			*__atomis_errno() = number;
+			return 0;
+		}
+		ended = memchr(to + used, 0, piece) != nullptr;
+		used += piece;
+	}
+	*__atomis_errno() = number;
+	to[used] = '\0';
+	for (unsigned at = 0; to[at] != '\0';) {
+		const unsigned char lead = (unsigned char)to[at];
+		if (lead == 0x7F || (lead < 0x20 && !(lead >= 7 && lead <= 13) && lead != 27)) return 0;
+		unsigned more = lead < 0x80 ? 0 : lead >= 0xC2 && lead < 0xE0 ? 1
+			: lead >= 0xE0 && lead < 0xF0 ? 2 : lead >= 0xF0 && lead < 0xF5 ? 3 : 4;
+		if (more == 4) return 0;
+		for (unsigned next = 1; next <= more; next++) {
+			/* Cut in the middle of its last character: it ends before. */
+			if (at + next == __ATOMIS_MAX_TEXT) {
+				to[at] = '\0';
+				return 1;
+			}
+			if (((unsigned char)to[at + next] & 0xC0) != 0x80) return 0;
+		}
+		at += more + 1;
+	}
+	return 1;
+}
+
+template <class T>
+constexpr bool is_char_pointer =
+    std::is_pointer_v<T> &&
+    !std::is_volatile_v<std::remove_pointer_t<T>> &&
+    (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<T>>, char> ||
+     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<T>>, signed char> ||
+     std::is_same_v<std::remove_cv_t<std::remove_pointer_t<T>>, unsigned char>);
+
+// What a smart pointer streams is the pointer it holds.
+template <class T>
+constexpr bool holds_pointer = requires(const T &value) {
+	requires std::is_object_v<std::remove_pointer_t<decltype(value.get())>>;
+	requires std::is_pointer_v<decltype(value.get())>;
+	typename T::element_type;
+};
+
+// A pointer is shown as its text or its address, and never streamed: `<<`
+// reads a `char *` to its NUL, takes the characters out of a `streambuf *`
+// for the program to miss, and one of the program's own may follow a
+// pointer that the program knows not to follow yet.
+template <class T> void show_pointer(std::ostream &out, T value) {
+	char text_of[__ATOMIS_MAX_TEXT + 1];
+	if constexpr (is_char_pointer<T>) {
+		if (value == nullptr) {
+			out << "nullptr";
+			return;
+		}
+		if (text(text_of, value)) {
+			out << text_of;
+			return;
+		}
+	}
+	out << const_cast<const void *>(static_cast<const volatile void *>(value));
+}
+
 template <class T> std::string preview_of(const T &value, bool &truncated) {
 	bounded_buffer buffer;
 	std::ostream out(&buffer);
@@ -401,8 +525,12 @@ template <class T> std::string preview_of(const T &value, bool &truncated) {
 		while (length < std::extent_v<T> && chars[length] != '\0') ++length;
 		out.write(chars, static_cast<std::streamsize>(length));
 	}
-	else if constexpr (requires(std::ostream &os) { os << value; }) out << value;
-	else out << "<no operator<<>";
+	else if constexpr (std::is_pointer_v<T> && std::is_object_v<std::remove_pointer_t<T>>)
+		show_pointer(out, value);
+	else if constexpr (requires(std::ostream &os) { os << value; }) {
+		if constexpr (holds_pointer<T>) show_pointer(out, value.get());
+		else out << value;
+	} else out << "<no operator<<>";
 	std::string text = buffer.text();
 	if (text.size() > max_preview) {
 		text.resize(max_preview);

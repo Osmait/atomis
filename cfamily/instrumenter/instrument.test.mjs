@@ -1313,3 +1313,105 @@ test("C and C++: probes and markers after a builtin macro in a function survive"
 		assert.match(lines[5], /, __atomis_log(?:_held)?\(1, 1, 6, 2\);$/, lang);
 	}
 });
+
+// A page of text with a page after it that nobody may read: a pointer to
+// the end of the text is a good value, and reading through it is a crash.
+const GUARDED = `#include <sys/mman.h>
+#include <unistd.h>
+static char *guarded(void) {
+	size_t page = (size_t)sysconf(_SC_PAGESIZE);
+	char *text = (char *)mmap(0, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	for (size_t at = 0; at < page; at++) text[at] = 'a';
+	mprotect(text + page, page, PROT_NONE);
+	return text;
+}
+`;
+
+test("C: a char pointer is shown without the program's own memory being touched", (t) => {
+	const source = `#define _DEFAULT_SOURCE
+#define _DARWIN_C_SOURCE
+#include <errno.h>
+#include <stdlib.h>
+${GUARDED}
+int main(void) {
+	long page = sysconf(_SC_PAGESIZE);
+	char *text = guarded();
+	char *end = text + page;
+	char *open = end - 3;
+	char *wild = (char *)16;
+	const char *none = NULL;
+	const char *plain = "hi";
+	const char *accents = "a\\u00f1o\\t1";
+	const char *bytes = "\\xff\\x01\\xfe";
+	errno = 7;
+	const char *after = "errno";
+	return errno == 7 && end && open && wild && !none && plain && accents && bytes && after ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.c": source }, "c", ["-std=gnu17"]);
+	if (!built) return;
+	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, probe.preview]));
+	assert.equal(shown.text, `"${"a".repeat(500)}"`);
+	for (const name of ["end", "open", "wild", "bytes"])
+		assert.match(shown[name], /^0x[0-9a-f]+$/, name);
+	assert.equal(shown.none, "NULL");
+	assert.equal(shown.plain, '"hi"');
+	assert.equal(shown.accents, '"año\t1"');
+});
+
+test("C++: a char pointer is shown without the program's own memory being touched", (t) => {
+	const source = `#include <cstdio>
+#include <memory>
+${GUARDED}
+struct Keep { void operator()(char *) const {} };
+auto keep(char *text) { return std::unique_ptr<char, Keep>(text); }
+int main() {
+	long page = sysconf(_SC_PAGESIZE);
+	char *text = guarded();
+	char *end = text + page;
+	const unsigned char *raw = reinterpret_cast<unsigned char *>(end);
+	const char *none = nullptr;
+	const char *plain = "hi";
+	auto owned = keep(end);
+	for (const char *at = end - 1; at <= end; at++) {
+		printf("x");
+	}
+	return end && raw && !none && plain && owned ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, probe.preview]));
+	assert.match(shown.text, /^a{500,512}…?$/);
+	for (const name of ["end", "raw", "owned"]) assert.match(shown[name], /^0x[0-9a-f]+$/, name);
+	assert.equal(shown.none, "nullptr");
+	assert.equal(shown.plain, "hi");
+	assert.match(built.stdout, /:at:0x[0-9a-f]+\u001F$/);
+});
+
+test("C++: looking at a pointer to a stream buffer does not read it", (t) => {
+	const source = `#include <cstdio>
+#include <iostream>
+#include <memory>
+#include <sstream>
+struct Node { int value; Node *next; };
+std::ostream &operator<<(std::ostream &out, const Node *node) { return out << node->next->value; }
+int main() {
+	std::istringstream in("one two");
+	std::streambuf *buffer = in.rdbuf();
+	auto owned = std::make_unique<std::stringbuf>("three");
+	std::string word;
+	in >> word;
+	Node last = {1, nullptr};
+	Node *tail = &last;
+	Node *past = nullptr;
+	printf("%s %d %d %d\\n", word.c_str(), buffer->sgetc(), owned->sgetc(), tail->value + (past != nullptr));
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.match(built.stdout, /^one 32 116 1\n/);
+	const shown = Object.fromEntries(built.probes.map((probe) => [probe.name, probe.preview]));
+	for (const name of ["buffer", "owned", "tail"]) assert.match(shown[name], /^0x[0-9a-f]+$/, name);
+});
