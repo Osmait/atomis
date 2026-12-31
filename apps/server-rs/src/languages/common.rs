@@ -326,7 +326,7 @@ async fn instrument_with_worker(
 ) -> Result<String, crate::languages::instrument_worker::CliFallback> {
     use crate::languages::instrument_worker::CliFallback;
     // The CLI refuses anything over 1 MiB with a message; let it.
-    let source = tokio::fs::read_to_string(source_path).await.map_err(|_| CliFallback::default())?;
+    let source = beneath::read_text(&session.root, source_path).await.map_err(|_| CliFallback::default())?;
     if source.len() > 1024 * 1024 {
         return Err(CliFallback::default());
     }

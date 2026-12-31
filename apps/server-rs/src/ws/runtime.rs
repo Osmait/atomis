@@ -418,7 +418,8 @@ async fn send_deps_catalog(
         });
         return;
     };
-    let text = tokio::fs::read_to_string(session.root.join(support.manifest))
+    // The program can write it, and the message loop waits for this.
+    let text = crate::exec::beneath::read_text(&session.root, &session.root.join(support.manifest))
         .await
         .unwrap_or_default();
     let _ = outbox.send(ServerEvent::DepsCatalog {
@@ -1644,6 +1645,47 @@ mod message_tests {
         assert!(h.session.current().await.files.iter().any(|f| f.path == "lib.zig" && f.source == "peer"));
         assert_eq!(h.on_disk().await, "abc");
         tokio::fs::remove_dir_all(h.root).await.unwrap();
+    }
+
+    /// The program can put anything where the manifest is, and the socket
+    /// waits for the answer: nothing there may hold it.
+    #[tokio::test]
+    async fn a_manifest_that_is_no_file_is_an_empty_list() {
+        let mut h = harness().await;
+        let manifest = h.root.join("build.zig.zon");
+        let list = || RuntimeClientMessage::DepsList { session_id: "test-session".into() };
+        let count = |events: Vec<ServerEvent>| {
+            events.into_iter().find_map(|event| match event {
+                ServerEvent::DepsCatalog { dependencies, supported: true, .. } => Some(dependencies.len()),
+                _ => None,
+            })
+        };
+        let entry = ".{ .dependencies = .{ .one = .{ .url = \"https://x.org/one.tar.gz\", .hash = \"h\" } } }\n";
+        tokio::fs::write(&manifest, entry).await.unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(1));
+
+        let other = h.root.join("other");
+        std::fs::rename(&manifest, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &manifest).unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(0), "a link is not followed");
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&manifest).status().unwrap().success());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), h.send(list())).await;
+        if answered.is_err() {
+            // Lets go of whoever still waits to open it.
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&manifest);
+        }
+        assert!(answered.is_ok(), "the socket waits for a writer of the pipe");
+        assert_eq!(count(h.drain()), Some(0));
+
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::File::create(&manifest).and_then(|file| file.set_len(1 << 40)).unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(0));
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 
     #[tokio::test]

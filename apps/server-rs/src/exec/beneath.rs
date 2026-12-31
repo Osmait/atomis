@@ -142,26 +142,58 @@ async fn write_with(root: &Path, path: &Path, bytes: &[u8], mode: Option<u32>, s
     result
 }
 
-/// Reads a file under `root` without following a symlink anywhere on the
-/// way, the file itself included.
-pub async fn read(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
+/// The most that is read of one file into memory. A source, a manifest or a
+/// lock file is far below it.
+const MAX_READ: u64 = 4 * 1024 * 1024;
+/// The most that is copied of one.
+const MAX_COPY: u64 = 64 * 1024 * 1024;
+
+/// Opens a file under `root` to read at most `limit` bytes of it, without
+/// following a symlink anywhere on the way, the file itself included.
+///
+/// Whatever the program left there, this does not wait and does not read
+/// without end: to open a pipe waits for somebody to write to it (hence
+/// O_NONBLOCK, which means nothing for a file), a device may never end, and
+/// a sparse file takes no room on the disk and has any size it likes.
+async fn open(root: &Path, path: &Path, limit: u64) -> io::Result<tokio::fs::File> {
     check(root, path)?;
-    let mut file = tokio::fs::OpenOptions::new()
+    let file = tokio::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+    }
+    if meta.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("{} is too large", path.display())));
+    }
+    Ok(file)
+}
+
+/// Reads a file under `root`: a regular one, not a symlink, and of a size
+/// that a program's files have. See `open`.
+pub async fn read(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let file = open(root, path, MAX_READ).await?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await?;
+    // It may grow while it is read.
+    file.take(MAX_READ).read_to_end(&mut bytes).await?;
     Ok(bytes)
+}
+
+/// [`read`], for text.
+pub async fn read_text(root: &Path, path: &Path) -> io::Result<String> {
+    String::from_utf8(read(root, path).await?).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Streams an open file to `to` under `root`, through the same fresh
 /// temporary file and rename as `write` — never the whole file in memory:
 /// a program can grow a tracked file to any size before the next copy.
-async fn copy_from(root: &Path, mut source: tokio::fs::File, to: &Path) -> io::Result<()> {
-    use tokio::io::AsyncWriteExt;
+async fn copy_from(root: &Path, source: tokio::fs::File, to: &Path) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut source = source.take(MAX_COPY);
     let parent = to
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -198,13 +230,7 @@ pub async fn copy_in(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
 /// Copies a file from under `root` to elsewhere under `root`; neither side
 /// is followed through a symlink.
 pub async fn copy_within(root: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    check(root, from)?;
-    let source = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(from)
-        .await?;
-    copy_from(root, source, to).await
+    copy_from(root, open(root, from, MAX_COPY).await?, to).await
 }
 
 /// Removes a file (or the symlink itself, never its target).
@@ -275,6 +301,33 @@ mod tests {
         assert!(copy_within(&root, &root.join("src/secret.txt"), &root.join("generated/secret.txt")).await.is_err());
         assert!(!root.join("generated/secret.txt").exists());
 
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A pipe that nobody writes to, a file with no end to speak of, and a
+    /// directory: what a program can leave where the server reads.
+    #[tokio::test]
+    async fn only_a_regular_file_of_a_sane_size_is_read_or_copied() {
+        let (base, root, _) = scratch("kinds");
+        let pipe = root.join("src/pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().expect("mkfifo").success());
+        let endless = root.join("src/endless");
+        std::fs::File::create(&endless).and_then(|file| file.set_len(1 << 40)).expect("sparse file");
+        for path in [&pipe, &endless, &root.join("src")] {
+            let refused = async {
+                let copied = copy_within(&root, path, &root.join("generated/copy")).await;
+                (read(&root, path).await.is_err(), copied.is_err())
+            };
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(5), refused).await;
+            if refused.is_err() {
+                // Lets go of whoever still waits to open it.
+                let _ = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+            }
+            assert_eq!(refused, Ok((true, true)), "{}", path.display());
+        }
+        assert!(!root.join("generated/copy").exists());
+        std::fs::write(root.join("src/plain"), "text").expect("plain");
+        assert_eq!(read(&root, &root.join("src/plain")).await.expect("read"), b"text");
         std::fs::remove_dir_all(&base).ok();
     }
 

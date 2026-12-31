@@ -286,7 +286,7 @@ async fn runtime_objects(
         async move {
             let stamp = runtime_stamp(code.compiler, &source);
             let path = object.to_string_lossy().into_owned();
-            if is_fresh(&object, &stamp_path, &stamp).await {
+            if is_fresh(&session.root, &object, &stamp_path, &stamp).await {
                 return Ok((path, 0.0));
             }
             let _ = crate::exec::beneath::remove_file(&session.root, &stamp_path).await;
@@ -531,11 +531,14 @@ async fn precompiled_header(
     // A persistent workspace outlives upgrades of clang, which refuses the
     // PCH of another one with an error that names no line of the program.
     let stamp = format!("{}\n{text}", runtime_stamp(config.compiler, &runtime_header(config)));
-    if is_fresh(&pch, &stamp_path, &stamp).await {
+    if is_fresh(&session.root, &pch, &stamp_path, &stamp).await {
         let touched = stamp_path.clone();
         // The ones used last are the ones to keep.
         let _ = tokio::task::spawn_blocking(move || {
-            std::fs::File::options().append(true).open(touched)?.set_modified(std::time::SystemTime::now())
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::File::options();
+            options.append(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            options.open(touched)?.set_modified(std::time::SystemTime::now())
         })
         .await;
         return (Some(pch), 0.0);
@@ -634,9 +637,9 @@ fn pch_is_stale(stderr: &str) -> bool {
 }
 
 /// Whether what was built is there, and from what `stamp` says.
-async fn is_fresh(built: &std::path::Path, stamp_path: &std::path::Path, stamp: &str) -> bool {
-    tokio::fs::metadata(built).await.is_ok()
-        && tokio::fs::read_to_string(stamp_path).await.is_ok_and(|stored| stored == stamp)
+async fn is_fresh(root: &std::path::Path, built: &std::path::Path, stamp_path: &std::path::Path, stamp: &str) -> bool {
+    tokio::fs::metadata(built).await.is_ok_and(|meta| meta.is_file())
+        && crate::exec::beneath::read_text(root, stamp_path).await.is_ok_and(|stored| stored == stamp)
 }
 
 /// Identity of the compiler binary itself (size + mtime of what PATH
@@ -1797,18 +1800,18 @@ mod tests {
         let old_stamp = runtime_stamp(config.compiler, &old_header);
         let new_stamp = runtime_stamp(config.compiler, &new_header);
         std::fs::write(&stamp_path, &old_stamp).unwrap();
-        assert!(is_fresh(&pch, &stamp_path, &old_stamp).await);
+        assert!(is_fresh(&fixture.0, &pch, &stamp_path, &old_stamp).await);
 
         std::fs::remove_dir_all(&old_dir).unwrap();
-        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&fixture.0, &pch, &stamp_path, &new_stamp).await);
 
         // Older desktop builds only stamped the compiler, not the header path.
         std::fs::write(&stamp_path, compiler_stamp(config.compiler)).unwrap();
-        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&fixture.0, &pch, &stamp_path, &new_stamp).await);
 
         build(&new_header);
         std::fs::write(&stamp_path, &new_stamp).unwrap();
-        assert!(is_fresh(&pch, &stamp_path, &new_stamp).await);
+        assert!(is_fresh(&fixture.0, &pch, &stamp_path, &new_stamp).await);
         let source = fixture.0.join(if config.compiler == "clang" { "main.c" } else { "main.cpp" });
         std::fs::write(&source, "int main(void) { return ATOMIS_PCH_TEST == 42 ? 0 : 1; }\n").unwrap();
         let output = std::process::Command::new(config.compiler)
@@ -1820,7 +1823,7 @@ mod tests {
         // An interrupted rebuild must not make a newer, partial file reusable.
         std::fs::remove_file(&stamp_path).unwrap();
         std::fs::write(&pch, "partial PCH").unwrap();
-        assert!(!is_fresh(&pch, &stamp_path, &new_stamp).await);
+        assert!(!is_fresh(&fixture.0, &pch, &stamp_path, &new_stamp).await);
     }
 
     #[tokio::test]
