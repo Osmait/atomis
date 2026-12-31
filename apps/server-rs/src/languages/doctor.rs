@@ -192,6 +192,38 @@ async fn manager_check(group: &'static str, tool: &'static str) -> DoctorCheck {
     }
 }
 
+/// How old an answer of the doctor may be: enough for a page that asks two
+/// times, and little for a person who installs a tool and asks again.
+const FRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The answer of the doctor for whoever asks now. It starts all toolchains
+/// and language servers, so it never runs two times at once: who comes while
+/// it runs gets the same answer.
+pub async fn shared_doctor() -> Vec<DoctorCheck> {
+    static LAST: Shared<Vec<DoctorCheck>> = Shared::new();
+    LAST.get(FRESH, run_doctor).await
+}
+
+struct Shared<T>(tokio::sync::Mutex<Option<(std::time::Instant, T)>>);
+
+impl<T: Clone> Shared<T> {
+    const fn new() -> Self {
+        Shared(tokio::sync::Mutex::const_new(None))
+    }
+
+    /// The last value, or a new one when that is older than `fresh`. When
+    /// who waits for it goes away, the work stops and the next one starts it.
+    async fn get<F: std::future::Future<Output = T>>(&self, fresh: std::time::Duration, make: impl FnOnce() -> F) -> T {
+        let mut last = self.0.lock().await;
+        if let Some((_, value)) = last.as_ref().filter(|(at, _)| at.elapsed() < fresh) {
+            return value.clone();
+        }
+        let value = make().await;
+        *last = Some((std::time::Instant::now(), value.clone()));
+        value
+    }
+}
+
 pub async fn run_doctor() -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 
@@ -271,12 +303,12 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
             } else {
                 "ZLS language server".to_string()
             },
-            ok: code == Some(0) && detected.starts_with("0.16."),
+            ok: code == Some(0) && detected.starts_with("0.17."),
             detected,
-            expected: "0.16.x".to_string(),
+            expected: "0.17.x".to_string(),
             command: format!("{tool} {}", args.join(" ")),
             help: Some(format!(
-                "Install {tool} 0.16.x on PATH. Atomis never downloads it automatically."
+                "Install {tool} 0.17.x on PATH. Atomis never downloads it automatically."
             )),
             optional: false,
         });
@@ -398,4 +430,30 @@ pub async fn run_doctor() -> Vec<DoctorCheck> {
     });
     let _ = tokio::fs::remove_dir_all(&directory).await;
     checks
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::Shared;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn who_asks_at_the_same_time_gets_the_same_answer() {
+        let shared = Shared::new();
+        let runs = AtomicUsize::new(0);
+        let make = || async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            runs.fetch_add(1, Ordering::SeqCst)
+        };
+        let fresh = Duration::from_secs(60);
+        assert_eq!(tokio::join!(shared.get(fresh, make), shared.get(fresh, make), shared.get(fresh, make)), (0, 0, 0));
+        assert_eq!(shared.get(fresh, make).await, 0);
+        assert_eq!(shared.get(Duration::ZERO, make).await, 1, "an old answer is not given");
+
+        // One that goes away in the middle does not stop the others.
+        let gone = tokio::time::timeout(Duration::from_millis(5), shared.get(Duration::ZERO, make)).await;
+        assert!(gone.is_err());
+        assert_eq!(shared.get(Duration::ZERO, make).await, 2);
+    }
 }

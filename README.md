@@ -24,12 +24,16 @@ A local-first **Zig, Rust, Go, TypeScript/JavaScript, Python, C and C++** playgr
   </tbody>
 </table>
 
+## Native version
+
+[`apps/native`](apps/native/README.md) is the same Atomis without a browser: a window in Zig for Linux (Wayland) and macOS, with the server of this repository. It is new, and it has to be built from source.
+
 ## Requirements
 
 - Linux or macOS
 - Node.js 22 (23/24 accepted for development)
-- Zig 0.16.x on `PATH`
-- ZLS 0.16.x on `PATH`
+- Zig 0.17.x on `PATH`
+- ZLS 0.17.x on `PATH`
 - Rust 1.85+ (`rustc`/`cargo`) to build the server; the same toolchain enables Rust sessions, with `rust-analyzer` on `PATH` for editor features
 - Optional, enables Go sessions: Go 1.22+ and `gopls` on `PATH`
 - TS/JS sessions use the required Node itself (22.18+ for type stripping); `typescript-language-server` on `PATH` is optional for editor features
@@ -37,7 +41,7 @@ A local-first **Zig, Rust, Go, TypeScript/JavaScript, Python, C and C++** playgr
 - Optional, enables C/C++ sessions: clang/clang++ 15+ on `PATH` (also used by the instrumenter's AST dump); `clangd` is optional for editor features
 - Corepack/pnpm 11.24.0
 
-Atomis never downloads toolchains at runtime. Releases: <https://ziglang.org/download/>, <https://zigtools.org/zls/releases/0.16.0/> and <https://rustup.rs>. The Rust instrumenter's crates (`syn`, `proc-macro2`, `quote`, `unicode-ident`) are vendored in `rust/instrumenter/vendor/` so builds stay offline.
+Atomis never downloads toolchains at runtime. Releases: <https://ziglang.org/download/>, <https://zigtools.org/zls/releases/0.17.1/> and <https://rustup.rs>. The Rust instrumenter's crates (`syn`, `proc-macro2`, `quote`, `unicode-ident`) are vendored in `rust/instrumenter/vendor/` so builds stay offline.
 
 Pinned application stack: React 19.2.8, Monaco Editor 0.56.0, Monaco Vim 0.4.4, Vite 8.2.2, Fastify 5.12.1, `ws` 8.21.3, Zod 4.4.3 and TypeScript 7.0.2. Exact resolutions are recorded in `pnpm-lock.yaml`.
 

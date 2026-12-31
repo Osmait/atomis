@@ -61,8 +61,20 @@ pub(crate) fn allowed(state: &AppState, headers: &HeaderMap) -> bool {
     origin_ok(state, headers) && token_ok(state, headers, None)
 }
 
+/// For what the API answers to a GET. Another page can make the browser ask
+/// for it too, with an `<img>` or a `fetch` of mode `no-cors`, and there it
+/// sends no `Origin`: the page cannot read the answer, but the work is done.
 pub(crate) fn allowed_read(state: &AppState, headers: &HeaderMap) -> bool {
-    origin_ok_read(state, headers) && token_ok(state, headers, None)
+    origin_ok_read(state, headers)
+        && (headers.contains_key("origin") || !is_from_another_site(headers))
+        && token_ok(state, headers, None)
+}
+
+/// What the browser says of who asks. A page cannot set it or take it away.
+/// Without it (an old browser, curl) nothing is known, and an address that
+/// the user typed is `none`. `same-site` is another port of this machine.
+fn is_from_another_site(headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-site").is_some_and(|site| site == "cross-site" || site == "same-site")
 }
 
 /// The guard as a middleware, for routes that take a body.
@@ -126,6 +138,25 @@ mod tests {
         let request = headers(&[("host", "127.0.0.1:4317")]);
         assert!(allowed_read(&state, &request));
         assert!(!allowed(&state, &request));
+    }
+
+    #[test]
+    fn an_image_of_another_page_cannot_ask_for_an_api_read() {
+        let state = state_on(4317);
+        let from = |site: &str| headers(&[("host", "127.0.0.1:4317"), ("sec-fetch-site", site)]);
+        assert!(!allowed_read(&state, &from("cross-site")));
+        assert!(!allowed_read(&state, &from("same-site")));
+        assert!(allowed_read(&state, &from("same-origin")), "the page itself");
+        assert!(allowed_read(&state, &from("none")), "typed by the user");
+        // A page of another origin that is allowed says which one it is.
+        let page = headers(&[
+            ("host", "127.0.0.1:4317"),
+            ("origin", "http://localhost:4317"),
+            ("sec-fetch-site", "cross-site"),
+        ]);
+        assert!(allowed_read(&state, &page));
+        // The address of a program is for links too.
+        assert!(origin_ok_read(&state, &from("cross-site")));
     }
 
     #[test]

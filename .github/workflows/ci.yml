@@ -21,9 +21,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: 0.16.0
-  ZLS_TARBALL: https://builds.zigtools.org/zls-x86_64-linux-0.16.0.tar.xz
-  ZLS_SHA256: ded6d562a0b86ee878b1ddf70ffab2797ce3cdca3b02d6077548f9d56dff96b6
+  ZIG_VERSION: 0.17.1
+  ZLS_TARBALL: https://builds.zigtools.org/zls-x86_64-linux-0.17.1.tar.xz
+  ZLS_SHA256: ea33f60cf1dc01bffd8c3894ebbef1979268b4e3377851fa1beb5366d369c183
 
 jobs:
   lint:
@@ -88,6 +88,28 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Tests (zig, instrumenters, cargo, vitest)
         run: pnpm test
+
+  native:
+    name: Native app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - name: Install the libraries of the window
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc libvulkan-dev libwayland-dev wayland-protocols \
+            libharfbuzz-dev libfreetype-dev libfontconfig-dev \
+            libxkbcommon-dev xkb-data libx11-data mesa-vulkan-drivers
+      # Without a screen and without the server, whose tests are in the other
+      # jobs. Those of both together (`zig build server window`) need the
+      # toolchain of each language.
+      - name: Tests
+        working-directory: apps/native
+        run: zig build core test --summary all
 
   e2e:
     name: E2E (Playwright)

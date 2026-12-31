@@ -92,7 +92,7 @@ pub fn meta_exists(dir: &Path) -> bool {
 }
 
 pub async fn read_meta(dir: &Path) -> Option<WorkspaceMeta> {
-    let raw = tokio::fs::read_to_string(dir.join(META_FILE)).await.ok()?;
+    let raw = crate::exec::beneath::read_text(dir, &dir.join(META_FILE)).await.ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -360,8 +360,14 @@ async fn read_sources_scanning(root: &Path, source_root: &Path, entry: &str, max
             sources.omitted += 1;
             continue;
         }
-        let Ok(Ok(source)) = crate::exec::beneath::read(root, &path).await.map(String::from_utf8) else {
-            continue;
+        let source = match crate::exec::beneath::read_text(root, &path).await {
+            Ok(source) => source,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::FileTooLarge {
+                    sources.omitted += 1;
+                }
+                continue;
+            }
         };
         if total_bytes + source.len() > MAX_PROJECT_BYTES {
             sources.omitted += 1;

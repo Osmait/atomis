@@ -13,6 +13,7 @@ use crate::protocol::{
     AppDiagnostic, OutputCategory, ProbeDescriptor, RunResult, Severity, Stream, TestStatus,
 };
 use crate::domain::session::{Session, SessionSettings, Snapshot};
+use crate::languages::instrument_cache;
 use crate::exec::supervisor::{self, ProcessLimits, ProcessResult, RunOptions, StreamCallbacks};
 
 use crate::languages::runtime::{Events, InstrumentationOutput, ProbeForwarder, RunnerEvent};
@@ -29,8 +30,8 @@ pub struct InstrumentConfig<'a> {
     pub extra_args: &'a (dyn Fn(&str) -> Vec<String> + Sync),
     pub timeout_ms: u64,
     /// A long-lived worker for this instrumenter, tried before spawning
-    /// `command` per file (see `instrument_worker`). Only for instrumenters
-    /// that take no `extra_args`.
+    /// `command` per file (see `instrument_worker`). It gets the
+    /// `extra_args` as a list.
     pub worker: Option<crate::languages::instrument_worker::WorkerSpec>,
 }
 
@@ -56,6 +57,11 @@ fn instrument_error(source_name: &str, path: &str, message: &str) -> AppDiagnost
     }
 }
 
+/// What an instrumenter may answer. A probe is about 235 bytes of JSON for
+/// a `let` of ten: with 1 MiB, a file of 4,500 of them was refused, far
+/// below the 1 MiB of source that the instrumenters take.
+pub const INSTRUMENTER_STDOUT: usize = 64 * 1024 * 1024;
+
 pub async fn instrument_files(
     session: &Session,
     snapshot: &Snapshot,
@@ -72,6 +78,11 @@ pub async fn instrument_files(
         duration_ms: 0.0,
     };
     let mut file_id: u32 = 0;
+    // An instrumenter that works inside the session reads other files than
+    // the one it is given: its copies are not kept.
+    let keeps = config.worker.as_ref().is_none_or(|worker| !worker.per_session);
+    let tool = tool_of(&config);
+    instrument_cache::begin(&session.root, snapshot.files.iter().map(|file| file.path.as_str()));
     for file in &snapshot.files {
         let source_path = session.root.join("src").join(&file.path);
         let output_path = session.root.join("generated").join(&file.path);
@@ -90,6 +101,21 @@ pub async fn instrument_files(
             .root
             .join("generated")
             .join(format!(".atomis-{file_id}.json"));
+        // What the file was, and all that its copy depends on besides it.
+        let mut identity = vec![tool.clone(), file.uri.clone(), file_id.to_string(), settings.auto_inspect.to_string()];
+        identity.extend((config.extra_args)(&file.path));
+        identity.extend(settings.manual_probe_ids.iter().cloned());
+        let source = if keeps { read_text(&session.root, &source_path).await } else { None };
+        if let Some(source) = &source {
+            let started = std::time::Instant::now();
+            if let Some(kept) = instrument_cache::find(&session.root, &file.path, &identity, source) {
+                if write_private(&session.root, &output_path, &kept.generated).await.is_ok() {
+                    outcome.duration_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    record_answer(&mut outcome, &config, &file.path, &kept.answer);
+                    continue;
+                }
+            }
+        }
         // Held until the CLI below is done: the bound on CLIs started
         // because the worker was busy.
         let mut _fallback = None;
@@ -105,6 +131,7 @@ pub async fn instrument_files(
                 file_id,
                 snapshot.version,
                 settings,
+                &(config.extra_args)(&file.path),
             )
             .await
             {
@@ -114,7 +141,8 @@ pub async fn instrument_files(
                         outcome.cancelled = true;
                         return outcome;
                     }
-                    record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
+                    let answer = record_metadata(&mut outcome, &config, &file.path, &json, snapshot.version);
+                    keep_copy(session, &file.path, identity, source, answer).await;
                     continue;
                 }
                 Err(fallback) => _fallback = Some(fallback),
@@ -148,7 +176,7 @@ pub async fn instrument_files(
             &args,
             RunOptions {
                 cwd: session.root.clone(),
-                limits: ProcessLimits::new(config.timeout_ms, 1024 * 1024, 512 * 1024),
+                limits: ProcessLimits::new(config.timeout_ms, INSTRUMENTER_STDOUT, 512 * 1024),
                 cancel: cancel.clone(),
                 probe_fd: false,
                 // The node instrumenters spend more time loading their parser
@@ -189,20 +217,52 @@ pub async fn instrument_files(
             ));
             continue;
         }
-        record_metadata(&mut outcome, &config, &file.path, &instrument.stdout, snapshot.version);
+        let answer = record_metadata(&mut outcome, &config, &file.path, &instrument.stdout, snapshot.version);
+        keep_copy(session, &file.path, identity, source, answer).await;
     }
     outcome
 }
 
+/// The instrumenter and when it was built, so that one that is new does not
+/// give the copies of the old one. A name without a folder (`node`) has a
+/// worker, which is as old as the server.
+fn tool_of(config: &InstrumentConfig<'_>) -> String {
+    let built = std::fs::metadata(&config.command).and_then(|file| file.modified()).ok();
+    format!("{} {:?} {built:?}", config.command, config.command_prefix_args)
+}
+
+async fn read_text(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    String::from_utf8(beneath::read(root, path).await.ok()?).ok()
+}
+
+/// Keeps the copy that was made of `source`, unless the file is another by
+/// now: the instrumenter may have read that one.
+async fn keep_copy(
+    session: &Session,
+    path: &str,
+    identity: Vec<String>,
+    source: Option<String>,
+    answer: Option<InstrumentationOutput>,
+) {
+    let (Some(source), Some(answer)) = (source, answer) else { return };
+    if answer.generated_path.is_none() {
+        return;
+    }
+    let Some(generated) = read_text(&session.root, &session.root.join("generated").join(path)).await else { return };
+    if read_text(&session.root, &session.root.join("src").join(path)).await.as_ref() == Some(&source) {
+        instrument_cache::keep(&session.root, path, instrument_cache::Kept { identity, source, generated, answer });
+    }
+}
+
 /// Reads one file's instrumenter answer into the outcome: its probes, or
-/// the reason it produced none.
+/// the reason it produced none. Gives back an answer that could be read.
 fn record_metadata(
     outcome: &mut InstrumentOutcome,
     config: &InstrumentConfig<'_>,
     path: &str,
     stdout: &str,
     version: u64,
-) {
+) -> Option<InstrumentationOutput> {
     let metadata: InstrumentationOutput = match serde_json::from_str(stdout) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -211,7 +271,7 @@ fn record_metadata(
                 path,
                 &format!("Invalid instrumenter response: {error}"),
             ));
-            return;
+            return None;
         }
     };
     if metadata.protocol_version != 1 || metadata.document_version != version {
@@ -220,19 +280,22 @@ fn record_metadata(
             path,
             "Instrumenter protocol/version mismatch",
         ));
-        return;
+        return None;
     }
-    outcome
-        .probes
-        .extend(metadata.probes.into_iter().map(|mut probe| {
-            probe.path = Some(format!("src/{path}"));
-            probe
-        }));
+    record_answer(outcome, config, path, &metadata);
+    Some(metadata)
+}
+
+fn record_answer(outcome: &mut InstrumentOutcome, config: &InstrumentConfig<'_>, path: &str, metadata: &InstrumentationOutput) {
+    outcome.probes.extend(metadata.probes.iter().map(|probe| ProbeDescriptor {
+        path: Some(format!("src/{path}")),
+        ..probe.clone()
+    }));
     if metadata.generated_path.is_none() {
         outcome
             .diagnostics
-            .extend(metadata.parse_diagnostics.into_iter().map(|item| AppDiagnostic {
-                message: item.message,
+            .extend(metadata.parse_diagnostics.iter().map(|item| AppDiagnostic {
+                message: item.message.clone(),
                 path: Some(format!("src/{path}")),
                 severity: Severity::Error,
                 line: item.line.unwrap_or(1),
@@ -259,10 +322,11 @@ async fn instrument_with_worker(
     file_id: u32,
     version: u64,
     settings: &SessionSettings,
+    args: &[String],
 ) -> Result<String, crate::languages::instrument_worker::CliFallback> {
     use crate::languages::instrument_worker::CliFallback;
     // The CLI refuses anything over 1 MiB with a message; let it.
-    let source = tokio::fs::read_to_string(source_path).await.map_err(|_| CliFallback::default())?;
+    let source = beneath::read_text(&session.root, source_path).await.map_err(|_| CliFallback::default())?;
     if source.len() > 1024 * 1024 {
         return Err(CliFallback::default());
     }
@@ -285,6 +349,7 @@ async fn instrument_with_worker(
             manual: &settings.manual_probe_ids,
             output: &output,
             source_map: &source_map,
+            args,
         },
     )
     .await?;
@@ -642,6 +707,9 @@ pub fn crash_location(
     let project = ProjectPaths::new(root, files);
     let extensions: Vec<&str> = extensions.split('|').collect();
     let mut best: Option<(usize, usize, String, u32, Option<u32>)> = None;
+    // Each place that has a column: node's first line has none, and the
+    // stack under it says the same place with one.
+    let mut with_column: Vec<(usize, String, u32, u32)> = Vec::new();
     for file in files {
         let has_extension = file
             .path
@@ -671,6 +739,9 @@ pub fn crash_location(
                 let Some((line, column)) = line_and_column(&text[position + spelling.len()..]) else {
                     continue;
                 };
+                if let Some(column) = column {
+                    with_column.push((position, format!("src/{}", file.path), line, column));
+                }
                 let better = best.as_ref().is_none_or(|(at, length, ..)| {
                     position < *at || (position == *at && spelling.len() > *length)
                 });
@@ -680,7 +751,12 @@ pub fn crash_location(
             }
         }
     }
-    best.map(|(_, _, path, line, column)| (path, line, column))
+    let (_, _, path, line, column) = best?;
+    let column = column.or_else(|| {
+        let same = with_column.iter().filter(|(_, other, at, _)| *other == path && *at == line);
+        same.min_by_key(|(position, ..)| *position).map(|(_, _, _, column)| *column)
+    });
+    Some((path, line, column))
 }
 
 /// `:line[:column]` at the start of `rest`.
@@ -702,6 +778,46 @@ pub enum ColumnUnit {
     Bytes,
     /// Unicode scalar values: rustc.
     CodePoints,
+    /// The editor's own: node.
+    Utf16,
+    /// The columns of a terminal: a panic of Rust, whose compiler counts
+    /// characters in its messages.
+    Display,
+}
+
+impl ColumnUnit {
+    fn size(self, c: char) -> usize {
+        match self {
+            ColumnUnit::Bytes => c.len_utf8(),
+            ColumnUnit::CodePoints => 1,
+            ColumnUnit::Utf16 => c.len_utf16(),
+            ColumnUnit::Display => display_width(c),
+        }
+    }
+}
+
+/// The width that rustc gives a character: 4 for a tab, 2 for the wide ones
+/// of East Asia and the emoji, and none for what is drawn over another.
+/// Without the tables of a crate, so a rare one can be a column off.
+fn display_width(c: char) -> usize {
+    match u32::from(c) {
+        0x09 => 4,
+        0x0300..=0x036f | 0x200b..=0x200f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f => 0,
+        0x1100..=0x115f
+        | 0x2e80..=0x303e
+        | 0x3041..=0xa4cf
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1f64f
+        | 0x1f680..=0x1f6ff
+        | 0x1f900..=0x1f9ff
+        | 0x1fa70..=0x1faff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
 }
 
 /// Which characters of `generated` are the characters of `source`, for a
@@ -907,7 +1023,7 @@ fn unique_anchors(generated: &[char], source: &[char]) -> Vec<(usize, usize)> {
 /// up with the source. Program code (a test run) can write the workspace,
 /// so the read stays under the root, follows no link, refuses anything but
 /// a regular file without blocking on it, and stops at a source's size.
-fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
+pub(crate) fn read_generated_copy(root: &std::path::Path, rest: &str) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const LIMIT: u64 = 4 * 1024 * 1024;
@@ -970,19 +1086,13 @@ pub fn editor_columns(
             // The column as a character index in the compiled line, and
             // how far past its end it points (an `expected ';'` at the end).
             let wanted = column.saturating_sub(1) as usize;
-            let (index, past_end) = match unit {
-                ColumnUnit::CodePoints => (wanted.min(compiled_chars.len()), wanted.saturating_sub(compiled_chars.len())),
-                ColumnUnit::Bytes => {
-                    let mut bytes = 0;
-                    let mut chars = 0;
-                    while chars < compiled_chars.len() && bytes + compiled_chars[chars].len_utf8() <= wanted {
-                        bytes += compiled_chars[chars].len_utf8();
-                        chars += 1;
-                    }
-                    let inside = chars < compiled_chars.len();
-                    (chars, if inside { 0 } else { wanted - bytes })
-                }
-            };
+            let mut units = 0;
+            let mut index = 0;
+            while index < compiled_chars.len() && units + unit.size(compiled_chars[index]) <= wanted {
+                units += unit.size(compiled_chars[index]);
+                index += 1;
+            }
+            let past_end = if index < compiled_chars.len() { 0 } else { wanted - units };
             let source_chars: Vec<char> = source_line.chars().collect();
             let source_index = if compiled_line == source_line {
                 index
@@ -1125,6 +1235,42 @@ pub fn report_timed_out_remainder(
         });
     }
     reported
+}
+
+/// Gives every test of the catalog that has no result one with this status
+/// and the reason: a row without a result, beside a green summary, looks
+/// like a test that passed. Returns how many it sent.
+pub fn report_not_run(
+    catalog: &[crate::protocol::TestCase],
+    reported_ids: &mut std::collections::HashSet<String>,
+    events: &Events,
+    status: TestStatus,
+    why: &str,
+) -> u32 {
+    let mut reported = 0;
+    for test in catalog {
+        if !reported_ids.insert(test.test_id.clone()) {
+            continue;
+        }
+        reported += 1;
+        let _ = events.send(RunnerEvent::TestResult {
+            test_id: Some(test.test_id.clone()),
+            name: test.name.clone(),
+            status,
+            duration_ms: 0.0,
+            message: Some(why.to_string()),
+        });
+    }
+    reported
+}
+
+/// How a process ended, for a message: `exit code 3`, `signal SIGSEGV`.
+pub fn how_it_ended(result: &supervisor::ProcessResult) -> String {
+    match (&result.signal, result.exit_code) {
+        (Some(signal), _) => format!("signal {signal}"),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "no exit code".to_string(),
+    }
 }
 
 #[cfg(test)]

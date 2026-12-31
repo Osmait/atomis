@@ -34,8 +34,45 @@ def _probe_id(uri, start_byte, end_byte, name):
     return _fnv1a64(key) + _fnv1a64(key + "|2")
 
 
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+# Where a statement has statements of its own.
+_BLOCKS = ("body", "orelse", "finalbody", "handlers", "cases")
+
+
+def _taken_names(statements, into_scopes, shared=None):
+    """The names that Python takes away in `statements`: with `del`, and at
+    the end of an `except … as name`. `into_scopes`: also in the functions
+    and classes in there, and then `shared` gets the names that one of them
+    has with `global` or `nonlocal`. Only statements do any of this, so
+    expressions, which are most of a tree, are not looked at."""
+    names = set()
+    waiting = list(statements)
+    while waiting:
+        node = waiting.pop()
+        kind = type(node)
+        if kind is ast.Delete:
+            targets = list(node.targets)
+            while targets:
+                target = targets.pop()
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    targets.extend(target.elts)
+        elif kind is ast.ExceptHandler:
+            if node.name:
+                names.add(node.name)
+        elif kind in (ast.Global, ast.Nonlocal):
+            if shared is not None:
+                shared.update(node.names)
+        elif kind in _SCOPES and not into_scopes:
+            continue
+        for block in _BLOCKS:
+            waiting.extend(getattr(node, block, ()))
+    return names
+
+
 class Collector(ast.NodeVisitor):
-    def __init__(self, uri, file_id, auto_inspect, manual_ids, line_starts):
+    def __init__(self, uri, file_id, auto_inspect, manual_ids, line_starts, taken_by_others=frozenset()):
         self.uri = uri
         self.file_id = file_id
         self.auto_inspect = auto_inspect
@@ -43,7 +80,12 @@ class Collector(ast.NodeVisitor):
         self.line_starts = line_starts
         self.probes = []
         self.insertions = []
+        # The loops around the node being visited, the innermost last: line,
+        # column, variable, and whether the variable may be gone in there.
         self.loops = []
+        self.in_class = False
+        # Names that a function takes away from the scope they are of.
+        self.taken_by_others = taken_by_others
 
     def _offset(self, lineno, col_offset):
         return self.line_starts[lineno - 1] + col_offset
@@ -132,7 +174,14 @@ class Collector(ast.NodeVisitor):
             if field == "body":
                 continue
             self._visit_field(value)
-        self.loops.append((node.lineno, node.col_offset + 1, variable))
+        may_be_gone = variable != "" and (
+            variable in self.taken_by_others or variable in _taken_names(node.body, False)
+        )
+        if may_be_gone and self.in_class:
+            # It is read by a function (see visit_Expr), and a function
+            # does not see the names of a class.
+            variable = ""
+        self.loops.append((node.lineno, node.col_offset + 1, variable, may_be_gone))
         self._visit_field(node.body)
         self.loops.pop()
 
@@ -148,9 +197,20 @@ class Collector(ast.NodeVisitor):
         # A nested function, class or lambda has its own locals: a marker in
         # there naming the loop variable reads a variable of that scope (an
         # UnboundLocalError if it is assigned there later) or none at all.
-        saved, self.loops = self.loops, []
+        saved = self.loops, self.in_class
+        self.loops, self.in_class = [], isinstance(node, ast.ClassDef)
         self.generic_visit(node)
-        self.loops = saved
+        self.loops, self.in_class = saved
+
+    def visit_ExceptHandler(self, node):
+        # In `except … as name` the name is the exception, not the value of
+        # a loop that has a variable of the same name.
+        if not self.loops or node.name is None or self.loops[-1][2] != node.name:
+            return self.generic_visit(node)
+        loop = self.loops[-1]
+        self.loops[-1] = (loop[0], loop[1], "", False)
+        self.generic_visit(node)
+        self.loops[-1] = loop
 
     visit_Lambda = _visit_scope
     visit_ClassDef = _visit_scope
@@ -233,8 +293,12 @@ class Collector(ast.NodeVisitor):
             # import, a patched builtin) is the one called, and the runtime
             # then writes the marker after it, as before.
             if enclosing and enclosing[2]:
-                loop_line, loop_col, variable = enclosing
-                prefix = "_atomis_print_loop("
+                loop_line, loop_col, variable, may_be_gone = enclosing
+                # A variable that a `del` or an `except … as` of the body
+                # takes away may not be there at this print, and its name
+                # alone would raise. Only then it is read by a function,
+                # which the runtime calls and can answer for.
+                prefix = "_atomis_print_loop_read(" if may_be_gone else "_atomis_print_loop("
                 suffix = ', %d, %d, %d, %d, %d, %d, "%s", %s)' % (
                     fd,
                     self.file_id,
@@ -243,7 +307,7 @@ class Collector(ast.NodeVisitor):
                     loop_line,
                     loop_col,
                     variable,
-                    variable,
+                    "lambda: " + variable if may_be_gone else variable,
                 )
             else:
                 prefix = "_atomis_print("
@@ -285,6 +349,7 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
         or "; _atomis_log_loop(" in source
         or "_atomis_print(print, " in source
         or "_atomis_print_loop(print, " in source
+        or "_atomis_print_loop_read(print, " in source
     ):
         return {"generated": source, "probes": [], "parseDiagnostics": []}
     try:
@@ -308,7 +373,13 @@ def instrument(source, uri, auto_inspect, manual_ids, file_id):
     for line, line_break in zip(encoded_lines, breaks):
         line_starts.append(offset)
         offset += len(line) + len(line_break)
-    collector = Collector(uri, file_id, auto_inspect, manual_ids, line_starts)
+    # Few files have a `global` or a `nonlocal`, and only those are looked
+    # at whole.
+    taken_by_others = frozenset()
+    if "global" in source or "nonlocal" in source:
+        shared = set()
+        taken_by_others = _taken_names(tree.body, True, shared) & shared
+    collector = Collector(uri, file_id, auto_inspect, manual_ids, line_starts, taken_by_others)
     collector.visit(tree)
     collector.insertions.sort(key=lambda item: (item[0], item[1]), reverse=True)
     for line_number, col, text in collector.insertions:

@@ -1,563 +1,304 @@
-// Atomis session runtime for C++. Injected with `-include` when compiling
-// the generated mirror. The template probe streams any value with an
-// `operator<<` (detected via a C++20 requires-expression) and reports the
-// readable type name extracted from __PRETTY_FUNCTION__.
+// Atomis session runtime: what a program of C++ sees of it. It goes before
+// the first line of the generated mirror (`-include`), and like the one of C
+// it is only what has to be there: the templates that look at a type of the
+// program. The code is in `atomis_runtime.c` and `atomis_stream.cpp`.
+//
+// The only header is <iosfwd>, which says that `std::ostream` exists: with
+// <algorithm> in here, `using namespace std; int count;` had two `count`s.
+// Everything else is `__atomis`, a name that is not the program's to use.
 #pragma once
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdarg>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <iostream>
-#include <pthread.h>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <thread>
-#include <type_traits>
-#include <unistd.h>
+#include <iosfwd>
+
+#include "atomis_runtime.h"
 
 namespace __atomis {
 
-constexpr std::size_t max_preview = 512;
-
-struct Unbuffer {
-	Unbuffer() {
-		std::setvbuf(stdout, nullptr, _IONBF, 0);
-		std::setvbuf(stderr, nullptr, _IONBF, 0);
-	}
+// The text of a value.
+struct preview {
+	char text[__ATOMIS_PREVIEW_ROOM];
+	// Less than 0 when there is nothing to show.
+	int length = 0;
+	int cut = 0;
 };
-inline Unbuffer unbuffer_streams{};
 
-template <class T> constexpr std::string_view type_name() {
-	std::string_view pretty = __PRETTY_FUNCTION__;
-	const auto start = pretty.find("T = ") + 4;
-	return pretty.substr(start, pretty.find_first_of(";]", start) - start);
-}
+// Runs `write`, which streams `value`, into a preview. It keeps the first
+// characters and refuses the rest, so the rest of a long value's
+// `operator<<` calls return at once.
+void stream(preview &into, void (*write)(std::ostream &, const void *), const void *value);
+// `text`, cut at the length of a preview.
+void copy(preview &into, const char *text, __atomis_size length);
+// The same for text that may not be there any more.
+void copy_view(preview &into, const char *text, __atomis_size length);
+// Adds to a text, with room left for its end; false once it is full.
+bool add(preview &into, const char *text, __atomis_size length);
+// The end of a list that is full.
+void add_cut(preview &into);
+void log(int fd, int file_id, int line, int col);
+void log_loop(int fd, int file_id, int line, int col, int loop_line, int loop_col,
+              const char *variable, const char *value);
+void log_held(int fd, int file_id, int line, int col, int loop_line, int loop_col,
+              const char *variable, const char *value);
 
-inline void json_escape(std::string &out, std::string_view in) {
-	for (const char raw : in) {
-		const auto ch = static_cast<unsigned char>(raw);
-		switch (ch) {
-		case '"': out += "\\\""; break;
-		case '\\': out += "\\\\"; break;
-		case '\n': out += "\\n"; break;
-		case '\r': out += "\\r"; break;
-		case '\t': out += "\\t"; break;
-		default:
-			if (ch < 0x20) {
-				char buffer[8];
-				std::snprintf(buffer, sizeof buffer, "\\u%04x", ch);
-				out += buffer;
-			} else out += static_cast<char>(ch);
-		}
-	}
-}
+template <class T> struct plain_of { using type = T; };
+template <class T> struct plain_of<const T> { using type = T; };
+template <class T> struct plain_of<volatile T> { using type = T; };
+template <class T> struct plain_of<const volatile T> { using type = T; };
+template <class T> using plain = typename plain_of<T>::type;
 
-// A probe in a hot loop must not send every hit: that was a record (a
-// write, server work) per iteration, and the server cut the run off. Each
-// probe sends its first hits as they happen; past those it keeps only its
-// latest value (formatted, so bounded), sent at most every flush_interval
-// while the program hits probes and once more when the program exits
-// (`exit` or a return from main: a destructor function runs after the
-// program's static destructors and atexit handlers), so the editor ends on
-// the last value with the true hit count. max_records bounds what a run
-// sends while it runs (a program with very many probes); the exit flush is
-// one per probe. `_exit`, a crash or a signal lose what is still waiting,
-// and a forked child that exits normally sends its parent's waiting values
-// again.
-constexpr int max_hits_per_probe = 100;
-constexpr int max_records = 10000;
-constexpr std::size_t probe_slots = 4096;
-constexpr std::chrono::nanoseconds flush_interval = std::chrono::milliseconds(100);
+template <class A, class B> constexpr bool same = __is_same(A, B);
+template <class T>
+constexpr bool is_char = same<T, char> || same<T, signed char> || same<T, unsigned char>;
+template <class T> constexpr bool is_volatile = !same<T, const plain<T>> && !same<T, plain<T>>;
+// Up to 8 bytes: an `__int128` has a way of its own.
+template <class T> constexpr bool is_integer = __is_integral(T) && sizeof(T) <= 8;
+template <class T, bool = __is_integral(T)> constexpr bool is_signed = false;
+template <class T> constexpr bool is_signed<T, true> = T(-1) < T(0);
 
-// One probe site. Each site passes its own string literal, so the
-// literal's address names it: a lock-free table (atomics only, safe from
-// threads and signal handlers alike) finds the slot without reading the
-// string. Inline, so every translation unit shares one table.
-//
-// Its latest hit is a snapshot under a seqlock: `version` is odd while a
-// hit stores it, even when it is whole, and every field of it is read and
-// written with atomic operations, so a reader that copies it while a hit
-// stores it gets a torn copy it throws away, never a data race.
-constexpr std::size_t preview_words = (max_preview + 4 + 7) / 8;
-struct slot {
-	std::atomic<const char *> id{nullptr};
-	std::atomic<int> hits{0};
-	// Held by the hit storing the snapshot: one at a time, and each waits
-	// its turn (the store is a short copy, no I/O), so no hit's value is
-	// lost to another's.
-	std::atomic_flag writing;
-	// Held by the one sender of this slot's records. Nobody waits for it:
-	// a hit that finds it taken leaves its value in the snapshot, and the
-	// holder looks again after letting go. One sender at a time, and only
-	// newer hits than the last one sent: the slot's records leave in hit
-	// order, with the write itself outside of anything a hit waits for.
-	std::atomic_flag sending;
-	std::atomic<unsigned> version{0};
-	// The hit stored in the snapshot (0: none yet), the same number
-	// published once the snapshot is whole, and the highest hit sent.
-	std::atomic<int> hit{0}, snapshot{0}, sent{0};
-	std::atomic<int> line{0}, col{0}, size{0}, align{0}, bits{0};
-	std::atomic<bool> truncated{false};
-	std::atomic<const char *> name{nullptr}, type{nullptr};
-	std::atomic<std::size_t> type_length{0}, length{0};
-	std::atomic<std::uint64_t> preview[preview_words] = {};
+template <class T> struct pointer { static constexpr bool is = false; };
+template <class T> struct pointer<T *> { static constexpr bool is = true; using to = T; };
+template <class T> struct array { static constexpr bool is = false; };
+template <class T, __atomis_size N> struct array<T[N]> {
+	static constexpr bool is = true;
+	using item = T;
 };
-// Constant-initialized: a probe hit by a static initializer in another
-// translation unit, before main, finds the table ready.
-inline constinit slot slots[probe_slots];
-inline std::atomic<int> records{0};
-// steady_clock nanoseconds at which the next periodic flush is due.
-inline std::atomic<long long> next_flush{0};
-// The slot this thread is storing a snapshot of: a signal handler that
-// interrupts that store and hits the same probe must not wait for it (it
-// would wait forever), and its value is dropped.
-inline thread_local slot *storing = nullptr;
 
-// A forked child has only the thread that forked: a flag another thread
-// held at that moment would stay held, and a store it was in the middle of
-// would stay odd. That store's fields are half replaced: the slot keeps
-// nothing to send (its snapshot drops to what was sent) rather than pass
-// them off as a whole hit; its next hit stores a whole one. A whole
-// snapshot still waiting is still sent.
-inline void after_fork() {
-	for (slot &site : slots) {
-		site.writing.clear(std::memory_order_relaxed);
-		site.sending.clear(std::memory_order_relaxed);
-		const unsigned version = site.version.load(std::memory_order_relaxed);
-		if (version & 1) {
-			site.snapshot.store(site.sent.load(std::memory_order_relaxed),
-			                    std::memory_order_relaxed);
-			site.version.store(version + 1, std::memory_order_relaxed);
-		}
-	}
-}
-struct WatchForks {
-	WatchForks() { pthread_atfork(nullptr, nullptr, after_fork); }
+struct type_text {
+	const char *text;
+	int length;
 };
-inline WatchForks watch_forks{};
-
-inline void relax(unsigned spin) {
-	if (spin % 64 == 63) {
-		std::this_thread::yield();
-		return;
-	}
-#if defined(__x86_64__) || defined(__i386__)
-	__builtin_ia32_pause();
-#elif defined(__aarch64__)
-	__asm__ __volatile__("yield");
-#endif
+// The `T = …]` that ends the name of this function.
+template <class T> constexpr type_text type_name() {
+	const char *all = __PRETTY_FUNCTION__;
+	int start = 0, end = 0;
+	while (!(all[start] == 'T' && all[start + 1] == ' ' && all[start + 2] == '=')) ++start;
+	start += 4;
+	for (end = start; all[end + 1] != '\0';) ++end;
+	return {all + start, end - start};
 }
 
-inline slot *slot_of(const char *id) {
-	const auto start = static_cast<std::size_t>(
-	    (static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(id)) *
-	     0x9E3779B97F4A7C15ull) >> 52);
-	for (std::size_t step = 0; step < probe_slots; ++step) {
-		slot &site = slots[(start + step) & (probe_slots - 1)];
-		const char *owner = site.id.load(std::memory_order_acquire);
-		if (owner == nullptr) {
-			const char *expected = nullptr;
-			owner = site.id.compare_exchange_strong(expected, id,
-			                                        std::memory_order_acq_rel)
-			            ? id
-			            : expected;
+// In a namespace without a name: what a value can do depends on what the
+// file includes (without <ostream> nothing can be streamed), so each file
+// of the program keeps its own copy of these.
+namespace {
+
+template <class T> void write(std::ostream &out, const void *value) {
+	out << *static_cast<const T *>(value);
+}
+
+// A pointer is shown as its text or its address, and never streamed: `<<`
+// reads a `char *` to its NUL, takes the characters out of a `streambuf *`
+// for the program to miss, and one of the program's own may follow a
+// pointer that the program knows not to follow yet.
+template <class T> void show_pointer(preview &into, T *value) {
+	if constexpr (is_char<plain<T>> && !is_volatile<T>) {
+		if (value == nullptr) return copy(into, "nullptr", 7);
+		into.length = __atomis_text_string(into.text, value, &into.cut);
+		if (into.length >= 0) return;
+	}
+	if constexpr (__is_function(T))
+		into.length = __atomis_text_pointer(into.text, reinterpret_cast<const void *>(value));
+	else
+		into.length = __atomis_text_pointer(
+		    into.text, const_cast<const void *>(static_cast<const volatile void *>(value)));
+}
+
+template <class T> constexpr bool name_begins(const char *with) {
+	const type_text name = type_name<T>();
+	int at = 0;
+	while (with[at] != '\0' && at < name.length && name.text[at] == with[at]) ++at;
+	return with[at] == '\0';
+}
+
+// A class of the library. Its values are shown from here: an `operator<<`
+// that the program has for `std::vector<T>` may not compile for the `T` of
+// this one, and nobody asked for it.
+template <class T> constexpr bool is_std = __is_class(T) && name_begins<T>("std::");
+
+// Text that knows its length: std::string and std::string_view.
+template <class T>
+concept text_like = requires(const T &value) {
+	typename T::traits_type;
+	static_cast<const char *>(value.data());
+	static_cast<__atomis_size>(value.size());
+};
+
+// One that has its items for itself: a `std::span` may outlive them.
+template <class T>
+concept container = is_std<T> && !text_like<T> && requires(const T &value) {
+	typename T::value_type;
+	value.begin();
+	value.end();
+	value.size();
+} && (requires { typename T::allocator_type; } ||
+      requires(T &value, const typename T::value_type &item) { value.fill(item); });
+
+template <class T>
+concept pair_like = is_std<T> && requires(const T &value) {
+	value.first;
+	value.second;
+};
+
+template <class T> constexpr bool is_optional = is_std<T> && name_begins<T>("std::optional<");
+
+// Whether an item of a container has a text that no code of the program
+// makes.
+template <class T> constexpr bool is_item() {
+	using U = plain<T>;
+	if constexpr (__is_integral(U) || __is_floating_point(U) || __is_enum(U)) return true;
+	else if constexpr (!is_std<U>) return false;
+	else if constexpr (text_like<U>) return requires(const U &value) { value.capacity(); };
+	else if constexpr (container<U>) return is_item<typename U::value_type>();
+	else if constexpr (pair_like<U>)
+		return is_item<decltype(U::first)>() && is_item<decltype(U::second)>();
+	else if constexpr (is_optional<U>) return is_item<typename U::value_type>();
+	else return false;
+}
+
+// What a smart pointer streams is the pointer that it holds.
+template <class T>
+concept smart_pointer = requires(const T &value) {
+	typename T::element_type;
+	requires pointer<decltype(value.get())>::is;
+};
+
+// Whether showing a value runs code of the program: its `operator<<`.
+template <class T> constexpr bool is_streamed() {
+	using U = plain<T>;
+	if constexpr (__is_integral(U) || __is_floating_point(U) || pointer<U>::is ||
+	              array<T>::is || text_like<U> || smart_pointer<U>)
+		return false;
+	else if constexpr (is_std<U> && !name_begins<U>("std::complex<") &&
+	                   !name_begins<U>("std::bitset<") && !name_begins<U>("std::filesystem::"))
+		return false;
+	else return requires(std::ostream &out, const T &value) { out << value; };
+}
+
+template <class T> void show(preview &into, const T &value, bool owned = false);
+
+template <class T> bool add_item(preview &into, const T &value) {
+	using U = plain<T>;
+	if constexpr (container<U>) {
+		if (!add(into, "{", 1)) return false;
+		bool first = true;
+		for (const auto &item : value) {
+			if (!first && !add(into, ", ", 2)) return false;
+			first = false;
+			if (!add_item<typename U::value_type>(into, item)) return false;
 		}
-		if (owner == id) return &site;
+		return add(into, "}", 1);
+	} else if constexpr (pair_like<U>)
+		return add(into, "{", 1) && add_item(into, value.first) && add(into, ", ", 2) &&
+		       add_item(into, value.second) && add(into, "}", 1);
+	else if constexpr (is_optional<U>)
+		return value.has_value() ? add_item(into, *value) : add(into, "nullopt", 7);
+	else if constexpr (text_like<U>)
+		return add(into, "\"", 1) && add(into, value.data(), value.size()) &&
+		       add(into, "\"", 1);
+	else {
+		preview item;
+		show(item, value);
+		return add(into, item.text, __atomis_size(item.length));
 	}
-	return nullptr;
 }
 
-// Whether one more record fits the run's budget.
-inline bool spend() {
-	return records.load(std::memory_order_relaxed) < max_records &&
-	       records.fetch_add(1, std::memory_order_relaxed) < max_records;
-}
-
-inline void send(const char *id, int line, int col, const char *name,
-                 std::string_view type, std::string_view preview,
-                 bool truncated, int size, int align, int bits, int hits) {
-	// Threads probing at once share the counter.
-	static std::atomic<int> sequence{0};
-	std::string record = "{\"protocolVersion\":1,\"kind\":\"probe_value\","
-	                     "\"probeId\":\"";
-	record += id;
-	record += "\",\"name\":\"";
-	record += name;
-	record += "\",\"line\":" + std::to_string(line);
-	record += ",\"column\":" + std::to_string(col);
-	record += ",\"typeName\":\"";
-	json_escape(record, type);
-	record += "\",\"preview\":\"";
-	json_escape(record, preview);
-	if (size > 0) {
-		record += "\",\"sizeBytes\":" + std::to_string(size);
-		record += ",\"alignBytes\":" + std::to_string(align);
-		if (bits > 0) record += ",\"bits\":" + std::to_string(bits);
-		record += ",\"truncated\":";
-	} else record += "\",\"truncated\":";
-	record += truncated ? "true" : "false";
-	record += ",\"hits\":" + std::to_string(hits);
-	const int number = sequence.fetch_add(1, std::memory_order_relaxed);
-	record += ",\"sequence\":" + std::to_string(number) + "}\n";
-	const auto written = write(3, record.data(), record.size());
-	(void)written;
-}
-
-// Stores a hit as the slot's snapshot, unless a newer one is stored. A hit
-// that finds another storing waits for it; once a newer hit is stored it
-// has nothing left to do.
-inline void store(slot &site, int hits, int line, int col, const char *name,
-                  std::string_view type, std::string_view preview,
-                  bool truncated, int size, int align, int bits) {
-	for (unsigned spin = 0; site.writing.test_and_set(std::memory_order_acquire);) {
-		if (storing == &site) return;
-		if (site.snapshot.load(std::memory_order_relaxed) >= hits) return;
-		// A bound, not a wait for ever: a store takes microseconds.
-		if (++spin == (1u << 20)) return;
-		relax(spin);
-	}
-	slot *const outer = storing;
-	storing = &site;
-	if (hits > site.hit.load(std::memory_order_relaxed)) {
-		std::uint64_t words[preview_words] = {};
-		const std::size_t length = std::min(preview.size(), sizeof words);
-		std::memcpy(words, preview.data(), length);
-		const unsigned version = site.version.load(std::memory_order_relaxed);
-		site.version.store(version + 1, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
-		site.hit.store(hits, std::memory_order_relaxed);
-		site.line.store(line, std::memory_order_relaxed);
-		site.col.store(col, std::memory_order_relaxed);
-		site.name.store(name, std::memory_order_relaxed);
-		site.type.store(type.data(), std::memory_order_relaxed);
-		site.type_length.store(type.size(), std::memory_order_relaxed);
-		site.size.store(size, std::memory_order_relaxed);
-		site.align.store(align, std::memory_order_relaxed);
-		site.bits.store(bits, std::memory_order_relaxed);
-		site.truncated.store(truncated, std::memory_order_relaxed);
-		site.length.store(length, std::memory_order_relaxed);
-		for (std::size_t i = 0; i < (length + 7) / 8; ++i)
-			site.preview[i].store(words[i], std::memory_order_relaxed);
-		site.version.store(version + 2, std::memory_order_release);
-		// Published once whole; seq_cst, for the hand-off in drain().
-		site.snapshot.store(hits, std::memory_order_seq_cst);
-	}
-	storing = outer;
-	site.writing.clear(std::memory_order_release);
-}
-
-// Sends the slot's snapshot while it is newer than the last record sent,
-// if this thread can be the slot's sender: see `sending`. The first record
-// is paid for by the caller (or is the exit flush's); any further one, a
-// hit another thread stored meanwhile, comes out of the run's budget. The
-// flag is let go before looking again, and both are seq_cst, as is the
-// snapshot's publication: a hit that stored a newer snapshot and then found
-// the flag taken is seen by that second look.
-inline void drain(slot &site, bool final) {
-	for (int round = 0; round < 8; ++round) {
-		if (site.snapshot.load(std::memory_order_seq_cst) <=
-		    site.sent.load(std::memory_order_relaxed))
-			return;
-		if (site.sending.test_and_set(std::memory_order_seq_cst)) return;
-		// Let go however the round ends: a record that cannot be built
-		// (bad_alloc) must not keep every later hit of the slot unsent.
-		struct Release {
-			std::atomic_flag &flag;
-			~Release() { flag.clear(std::memory_order_seq_cst); }
-		} release{site.sending};
-		for (unsigned attempt = 0; attempt < 1024; ++attempt) {
-			const unsigned version = site.version.load(std::memory_order_acquire);
-			if (version & 1) {
-				relax(attempt);
-				continue;
+// `owned` is for the variable that is the value, and not a reference to
+// it: what a reference names may be another thread's to change, and then
+// there is no going over its items.
+template <class T> void show(preview &into, const T &value, bool owned) {
+	using U = plain<T>;
+	if constexpr (is_integer<U>) {
+		if constexpr (is_signed<U>) into.length = __atomis_text_signed(into.text, value);
+		else into.length = __atomis_text_unsigned(into.text, value);
+	} else if constexpr (__is_integral(U)) {
+		// Wider than what there is a function for: by its digits.
+		char digits[48];
+		int at = sizeof digits;
+		U left = value;
+		do {
+			const int digit = int(left % 10);
+			digits[--at] = char('0' + (digit < 0 ? -digit : digit));
+		} while ((left /= 10) != 0);
+		if (value < 0) digits[--at] = '-';
+		copy(into, digits + at, sizeof digits - at);
+	} else if constexpr (__is_floating_point(U))
+		into.length = __atomis_text_double(into.text, double(value));
+	else if constexpr (pointer<U>::is) show_pointer(into, static_cast<U>(value));
+	else if constexpr (array<T>::is) {
+		using item = typename array<T>::item;
+		// A char array would decay to a C string, and nothing promises a NUL
+		// inside it: its text stops at the first NUL or at its declared
+		// length. One that is volatile is not text to read.
+		if constexpr (is_char<plain<item>> && !is_volatile<item>) {
+			const char *text = reinterpret_cast<const char *>(value);
+			__atomis_size length = 0;
+			while (length < sizeof value && text[length] != '\0') ++length;
+			copy(into, text, length);
+		} else if constexpr (is_integer<plain<item>> || __is_floating_point(plain<item>)) {
+			constexpr int kind = __is_floating_point(plain<item>) ? __ATOMIS_FLOATING
+			                     : is_signed<plain<item>>         ? __ATOMIS_SIGNED
+			                                                      : __ATOMIS_UNSIGNED;
+			into.length = __atomis_text_array(into.text, value, kind, sizeof(item),
+			                                  sizeof value, &into.cut);
+		} else show_pointer(into, &value[0]);
+	} else if constexpr (is_streamed<T>())
+		stream(into, write<T>, __builtin_addressof(value));
+	else if constexpr (text_like<U> && !is_volatile<T>) {
+		if constexpr (requires { value.capacity(); }) copy(into, value.data(), value.size());
+		else copy_view(into, value.data(), value.size());
+	} else if constexpr (smart_pointer<U> && !is_volatile<T>)
+		show_pointer(into, value.get());
+	else if constexpr (is_std<U> && !is_volatile<T>) {
+		if constexpr (is_item<U>())
+			if (owned) {
+				if (!add_item(into, value)) add_cut(into);
+				return;
 			}
-			const int hit = site.hit.load(std::memory_order_relaxed);
-			const int line = site.line.load(std::memory_order_relaxed);
-			const int col = site.col.load(std::memory_order_relaxed);
-			const char *name = site.name.load(std::memory_order_relaxed);
-			const char *type = site.type.load(std::memory_order_relaxed);
-			const std::size_t type_length = site.type_length.load(std::memory_order_relaxed);
-			const int size = site.size.load(std::memory_order_relaxed);
-			const int align = site.align.load(std::memory_order_relaxed);
-			const int bits = site.bits.load(std::memory_order_relaxed);
-			const bool truncated = site.truncated.load(std::memory_order_relaxed);
-			const std::size_t length = site.length.load(std::memory_order_relaxed);
-			std::uint64_t words[preview_words];
-			for (std::size_t i = 0; i < preview_words; ++i)
-				words[i] = site.preview[i].load(std::memory_order_relaxed);
-			std::atomic_thread_fence(std::memory_order_acquire);
-			if (site.version.load(std::memory_order_relaxed) != version) continue;
-			if (hit > site.sent.load(std::memory_order_relaxed) &&
-			    (round == 0 || final || spend())) {
-				char preview[sizeof words];
-				std::memcpy(preview, words, sizeof preview);
-				site.sent.store(hit, std::memory_order_relaxed);
-				send(site.id.load(std::memory_order_relaxed), line, col, name,
-				     std::string_view(type, type_length),
-				     std::string_view(preview, std::min(length, sizeof preview)),
-				     truncated, size, align, bits, hit);
-			}
-			break;
-		}
+		if constexpr (container<U>) {
+			add(into, "<", 1);
+			add_item(into, value.size());
+			add(into, " items>", 7);
+		} else if constexpr (requires { value.load(); }) show(into, value.load());
+		else into.length = -1;
 	}
-}
-
-// Sends the latest value of every probe that has one waiting: within the
-// run's budget while the program runs, all of them at exit. A hit while it
-// sends (a signal handler, another thread) is sent by a further pass at
-// exit; a few at most, so it always ends.
-inline void flush(bool final) {
-	for (int pass = 0; pass < (final ? 3 : 1); ++pass) {
-		bool sent_any = false;
-		for (slot &site : slots) {
-			if (site.snapshot.load(std::memory_order_seq_cst) <=
-			    site.sent.load(std::memory_order_relaxed))
-				continue;
-			if (!final && !spend()) return;
-			drain(site, final);
-			sent_any = true;
-		}
-		if (!sent_any) return;
-	}
-}
-
-inline void emit(const char *id, int line, int col, const char *name,
-                 std::string_view type, std::string_view preview,
-                 bool truncated, int size, int align, int bits) {
-	slot *site = slot_of(id);
-	// A full table leaves only the run-wide bound.
-	if (site == nullptr) {
-		if (spend()) send(id, line, col, name, type, preview, truncated, size, align, bits, 1);
-		return;
-	}
-	const int hits = site->hits.fetch_add(1, std::memory_order_relaxed) + 1;
-	// Every hit is stored, and its first ones are sent as they happen; past
-	// those, with the others at most every flush_interval. What is sent is
-	// the slot's latest: this hit's own, unless another thread's newer one
-	// came in between.
-	const bool now = hits <= max_hits_per_probe && spend();
-	store(*site, hits, line, col, name, type, preview, truncated, size, align, bits);
-	if (now) {
-		drain(*site, false);
-		return;
-	}
-	const long long clock = std::chrono::steady_clock::now().time_since_epoch().count();
-	long long due = next_flush.load(std::memory_order_relaxed);
-	// One thread wins each tick; the others go on.
-	if (clock >= due && next_flush.compare_exchange_strong(
-	                        due, clock + flush_interval.count(), std::memory_order_relaxed))
-		flush(false);
-}
-
-// Every translation unit has one; the first to run sends it all.
-[[maybe_unused]] __attribute__((destructor)) static void flush_at_exit() {
-	flush(true);
-}
-
-// Keeps the first 2 * max_preview characters and refuses the rest: now
-// that every hit is formatted, a container streamed whole would be built in
-// full on each one to keep 512 bytes of it. Twice the preview, so the cut
-// is still seen (and marked) below. A refused write sets badbit, so the
-// rest of the value's operator<< calls return at once.
-class bounded_buffer : public std::streambuf {
-public:
-	bounded_buffer() { setp(data, data + sizeof data); }
-	std::string text() const { return std::string(pbase(), pptr()); }
-
-protected:
-	int_type overflow(int_type) override { return traits_type::eof(); }
-
-private:
-	char data[2 * max_preview];
-};
-
-template <class T>
-constexpr bool is_char_array =
-    std::extent_v<T> > 0 && std::rank_v<T> == 1 &&
-    // A volatile array cannot be read through `const char *`; it keeps
-    // the general path.
-    !std::is_volatile_v<std::remove_extent_t<T>> &&
-    (std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, char> ||
-     std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, signed char> ||
-     std::is_same_v<std::remove_cv_t<std::remove_extent_t<T>>, unsigned char>);
-
-template <class T> std::string preview_of(const T &value, bool &truncated) {
-	bounded_buffer buffer;
-	std::ostream out(&buffer);
-	// Chars stream as digits (+value promotes) so the editor can re-format
-	// them as hex/bin; bool keeps its 1/0 rendering via the generic branch.
-	if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>)
-		out << +value;
-	// A char array would decay to a C string, and nothing promises a NUL
-	// inside it: its text stops at the first NUL or at its declared length.
-	else if constexpr (is_char_array<T>) {
-		const auto *chars = reinterpret_cast<const char *>(value);
-		std::size_t length = 0;
-		while (length < std::extent_v<T> && chars[length] != '\0') ++length;
-		out.write(chars, static_cast<std::streamsize>(length));
-	}
-	else if constexpr (requires(std::ostream &os) { os << value; }) out << value;
-	else out << "<no operator<<>";
-	std::string text = buffer.text();
-	if (text.size() > max_preview) {
-		text.resize(max_preview);
-		text += "…";
-		truncated = true;
-	}
-	return text;
-}
-
-} // namespace __atomis
-
-template <class T>
-void __atomis_probe(const char *id, int line, int col, const char *name,
-                     const T &value) {
-	bool truncated = false;
-	const std::string preview = __atomis::preview_of(value, truncated);
-	constexpr int bits =
-	    (std::is_integral_v<T> || std::is_enum_v<T>) ? int(sizeof(T)) * 8 : 0;
-	__atomis::emit(id, line, col, name, __atomis::type_name<T>(), preview,
-	                truncated, int(sizeof(T)), int(alignof(T)), bits);
-}
-
-namespace __atomis {
-
-// Markers go through C stdio, which the constructor above unbuffers. After
-// `std::ios::sync_with_stdio(false)` std::cout keeps its own buffer, so the
-// text a marker follows would arrive after it; flushing first keeps the order
-// in both modes (printf output is already out by then).
-//
-// The flush must add nothing the program did not do before: no exception
-// (a stream with `exceptions(badbit)` whose sync fails keeps its badbit),
-// and no recursion (a custom streambuf whose sync() calls printf, which
-// is instrumented, would flush again from inside its own flush).
-inline void flush_quietly(std::ostream &stream) {
-	static thread_local bool flushing = false;
-	if (flushing) return;
-	flushing = true;
-	try {
-		stream.flush();
-	} catch (...) {
-	}
-	flushing = false;
-}
-
-inline std::FILE *marker_stream(int fd) {
-	if (fd == 1) {
-		flush_quietly(std::cout);
-		return stdout;
-	}
-	flush_quietly(std::cerr);
-	return stderr;
-}
-
-inline void write_marker(std::FILE *stream, int file_id, int line, int col) {
-	std::fprintf(stream, "\x1e" "ATOMIS_LOG:%d:%d:%d\x1f", file_id, line, col);
-}
-
-inline void write_loop_marker(std::FILE *stream, int file_id, int line,
-                              int col, int loop_line, int loop_col,
-                              const char *variable, const std::string &preview) {
-	std::fprintf(stream, "\x1e" "ATOMIS_LOG:%d:%d:%d:%d:%d:%s:%s\x1f", file_id,
-	             line, col, loop_line, loop_col, variable, preview.c_str());
-}
-
-} // namespace __atomis
-
-inline void __atomis_log(int fd, int file_id, int line, int col) {
-	__atomis::write_marker(__atomis::marker_stream(fd), file_id, line, col);
+	else if constexpr (requires { +value; } && __is_enum(U))
+		into.length = __atomis_text_signed(into.text, (long long)+value);
+	else copy(into, "<no operator<<>", 15);
 }
 
 template <class T>
-void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
-                        int loop_col, const char *variable, const T &value) {
-	bool truncated = false;
-	const std::string preview = __atomis::preview_of(value, truncated);
-	__atomis::write_loop_marker(__atomis::marker_stream(fd), file_id, line, col,
-	                            loop_line, loop_col, variable, preview);
+void probe(const char *id, int line, int col, const char *name, const T &value, bool owned) {
+	using U = plain<T>;
+	static constexpr type_text type = type_name<T>();
+	constexpr int size = int(sizeof(T)), align = int(alignof(T));
+	// A number is made text only when it is sent.
+	if constexpr (is_integer<U> && is_signed<U>)
+		__atomis_put_signed(id, line, col, name, type.text, type.length, size, align,
+		                    size * 8, value);
+	else if constexpr (is_integer<U>)
+		__atomis_put_unsigned(id, line, col, name, type.text, type.length, size, align,
+		                      size * 8, value);
+	else if constexpr (__is_floating_point(U))
+		__atomis_put_double(id, line, col, name, type.text, type.length, size, align, 0,
+		                    double(value));
+	else {
+		preview text;
+		show(text, value, owned);
+		// Nothing to say of a std::mutex.
+		if (text.length < 0) return;
+		__atomis_put_text(id, line, col, name, type.text, type.length, size, align,
+		                  __is_integral(U) || __is_enum(U) ? size * 8 : 0, text.text,
+		                  __atomis_size(text.length), text.cut);
+	}
 }
 
-// Prints a thread may share with others. An instrumented statement that is
-// exactly `printf(…)`, `puts(…)` or `fprintf(stdout|stderr, …)` becomes
-// `__atomis_printf_held(…), __atomis_log_held(…)`: the print takes the
-// stream's lock and returns still holding it, and the marker is written
-// under the same lock before it is released, so another thread's line can
-// never land between a line and its marker. The FILE lock is recursive, so
-// the print itself and the marker take it again freely. Arguments are all
-// evaluated before the call; only the loop variable a loop marker reads (and
-// previews) runs between the two, as it did before.
-//
-// Nothing of the program's runs while the lock is held: a custom
-// std::cout/cerr buffer's sync() is flushed before the lock is taken (the
-// marker flushed it before; another thread it waits for may need the
-// stream), and a loop value whose preview may run the program's own
-// operator<< gives the lock up before it is previewed (see
-// __atomis_log_loop_held).
-//
-// `std::cout << …` keeps the plain marker: the stream writes each `<<` on
-// its own, so its lines interleave between threads with or without one.
-namespace __atomis {
-inline std::FILE *hold(std::FILE *stream) {
-	flush_quietly(stream == stderr ? std::cerr : std::cout);
-	flockfile(stream);
-	return stream;
-}
-} // namespace __atomis
-
-__attribute__((format(printf, 1, 2))) inline int
-__atomis_printf_held(const char *format, ...) {
-	__atomis::hold(stdout);
-	va_list args;
-	va_start(args, format);
-	const int written = std::vprintf(format, args);
-	va_end(args);
-	return written;
-}
-
-inline int __atomis_puts_held(const char *text) {
-	__atomis::hold(stdout);
-	return std::puts(text);
-}
-
-__attribute__((format(printf, 2, 3))) inline int
-__atomis_fprintf_held(std::FILE *stream, const char *format, ...) {
-	__atomis::hold(stream);
-	va_list args;
-	va_start(args, format);
-	const int written = std::vfprintf(stream, format, args);
-	va_end(args);
-	return written;
-}
-
-namespace __atomis {
-
-// Releases the lock a held print took, even when the marker throws
-// (bad_alloc): a stream left locked would stop every other thread.
-struct HeldStream {
-	int fd;
-	~HeldStream() { funlockfile(fd == 1 ? stdout : stderr); }
-};
-
-// A value whose preview runs only the standard library's formatting:
-// numbers, characters, text. Anything else (a class, an enum, a pointer)
-// may reach an operator<< of the program's own.
 template <class T>
-constexpr bool std_preview =
-    std::is_arithmetic_v<T> || is_char_array<T> ||
-    std::is_same_v<std::decay_t<T>, char *> ||
-    std::is_same_v<std::decay_t<T>, const char *> ||
-    std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>;
-
-} // namespace __atomis
-
-inline void __atomis_log_held(int fd, int file_id, int line, int col) {
-	const __atomis::HeldStream held{fd};
-	__atomis::write_marker(fd == 1 ? stdout : stderr, file_id, line, col);
+void loop(int fd, int file_id, int line, int col, int loop_line, int loop_col,
+          const char *variable, const T &value) {
+	preview text;
+	show(text, value);
+	log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
+	         text.length < 0 ? "?" : text.text);
 }
 
 // The program's own operator<< must not run under the lock: it could wait
@@ -565,19 +306,71 @@ inline void __atomis_log_held(int fd, int file_id, int line, int col) {
 // lock up first and is marked as before, after the print; only its line may
 // then be split from its marker by another thread's.
 template <class T>
-void __atomis_log_loop_held(int fd, int file_id, int line, int col,
-                             int loop_line, int loop_col,
-                             const char *variable, const T &value) {
-	std::FILE *const stream = fd == 1 ? stdout : stderr;
-	if constexpr (!__atomis::std_preview<T>) {
-		funlockfile(stream);
-		__atomis_log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
-		                  value);
+void loop_held(int fd, int file_id, int line, int col, int loop_line, int loop_col,
+               const char *variable, const T &value) {
+	if constexpr (is_streamed<T>()) {
+		__atomis_release(fd);
+		loop(fd, file_id, line, col, loop_line, loop_col, variable, value);
 	} else {
-		const __atomis::HeldStream held{fd};
-		bool truncated = false;
-		const std::string preview = __atomis::preview_of(value, truncated);
-		__atomis::write_loop_marker(stream, file_id, line, col, loop_line,
-		                            loop_col, variable, preview);
+		preview text;
+		show(text, value);
+		log_held(fd, file_id, line, col, loop_line, loop_col, variable,
+		         text.length < 0 ? "?" : text.text);
 	}
+}
+
+} // namespace
+} // namespace __atomis
+
+// What the instrumenter puts in a program is constexpr, and does nothing
+// while the compiler evaluates it: a lambda is constexpr without saying so,
+// and one with a value inside must still be good for a `constexpr`
+// variable, a `static_assert` or the size of an array.
+template <class T>
+static constexpr void __atomis_probe(const char *id, int line, int col, const char *name,
+                                     const T &value) {
+	if (!__builtin_is_constant_evaluated()) __atomis::probe(id, line, col, name, value, true);
+}
+
+// The same for a variable that is a reference.
+template <class T>
+static constexpr void __atomis_probe_ref(const char *id, int line, int col, const char *name,
+                                         const T &value) {
+	if (!__builtin_is_constant_evaluated()) __atomis::probe(id, line, col, name, value, false);
+}
+
+constexpr void __atomis_log(int fd, int file_id, int line, int col) {
+	if (!__builtin_is_constant_evaluated()) __atomis::log(fd, file_id, line, col);
+}
+
+template <class T>
+static constexpr void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
+                                        int loop_col, const char *variable, const T &value) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::loop(fd, file_id, line, col, loop_line, loop_col, variable, value);
+}
+
+// The prints that a thread may share with others: see `atomis_runtime.h`.
+// Nothing of the program's runs while the lock is held: the buffer of
+// std::cout or std::cerr, which may be the program's, is flushed before the
+// lock is taken.
+//
+// `std::cout << …` keeps the plain marker: the stream writes each `<<` on
+// its own, so its lines interleave between threads with or without one.
+int __atomis_printf_held(const char *format, ...) __attribute__((__format__(__printf__, 1, 2)));
+int __atomis_puts_held(const char *text);
+int __atomis_fprintf_held(void *stream, const char *format, ...)
+    __attribute__((__format__(__printf__, 2, 3)));
+
+constexpr void __atomis_log_held(int fd, int file_id, int line, int col) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::log_held(fd, file_id, line, col, 0, 0, nullptr, nullptr);
+}
+
+template <class T>
+static constexpr void __atomis_log_loop_held(int fd, int file_id, int line, int col,
+                                             int loop_line, int loop_col,
+                                             const char *variable, const T &value) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::loop_held(fd, file_id, line, col, loop_line, loop_col, variable, value);
 }

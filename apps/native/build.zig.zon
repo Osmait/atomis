@@ -1,0 +1,17 @@
+.{
+    .name = .atomis_gpuzi,
+    .version = "0.0.0",
+    .fingerprint = 0x174cdc8973a510c1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .blinky = .{
+            .url = "git+https://github.com/Osmait/blinky#413a47436edfb324a8f4d6e8e01efefe95860b4f",
+            .hash = "blinky-0.8.0-q3lI9bj3kQCOtv6phy96On56IJKmi6yuSUfwVBG9e_KH",
+        },
+        .gpuzi = .{
+            .url = "git+https://github.com/Osmait/gpuzi#89f4657ddc20fefcaff544df04059cdc751f725f",
+            .hash = "gpuzi-0.9.0-p4FNwXDqeQBC4hjBBmMV350X9_8yRCN0KpAk2-7Wxapx",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "packing", "src" },
+}

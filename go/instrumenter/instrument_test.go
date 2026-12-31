@@ -549,3 +549,90 @@ func main() {
 		t.Fatalf("stdout %.200q", stdout)
 	}
 }
+
+// Each of these variables is declared and not used for the compiler, or is
+// not, and the copy says the same: its probes are not a use of the first
+// ones, and every one of the others has its value.
+func TestAnUnusedVariableStaysUnused(t *testing.T) {
+	source := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+type T struct{ a, key int }
+
+func one() (int, int) { return 1, 2 }
+
+func main() {
+	plainBad := 1
+	assignedBad := 1
+	assignedBad = 2
+	(assignedBad) = 3
+	inc := 0
+	inc++
+	field := T{}
+	field.a = 1
+	closedBad := 1
+	func() { closedBad = 2 }()
+	key := 1
+	_ = T{key: 2}
+	inOther := 1
+	_ = Other{inOther: 2}
+	mapKey := 1
+	_ = map[int]int{mapKey: 2}
+	passed := os.Args
+	fmt.Fprint(os.Stderr, passed)
+	_, twoBad := one()
+	var declBad = 1
+	labelBad := 1
+	{
+		label := 2
+		_ = label
+	}
+	for rangeBad := range 3 {
+		fmt.Println("x")
+	}
+	for i := 0; i < 1; i++ {
+		fmt.Println("x")
+	}
+}
+`
+	out := Instrument(source, "file:///main.go", true, nil, 0)
+	if !out.HasGenerated {
+		t.Fatalf("no copy: %v", out.ParseDiagnostics)
+	}
+	for _, probe := range out.Probes {
+		bad := strings.HasSuffix(probe.Name, "Bad") || probe.Name == "key"
+		if shown := probe.InsertionByte >= 0; shown == bad {
+			t.Errorf("%s at line %d is shown: %v", probe.Name, probe.Range.StartLine, shown)
+		}
+	}
+	if strings.Contains(out.Generated, "rangeBad)") || !strings.Contains(out.Generated, `fmt.Sprintln("x"), i)`) {
+		t.Errorf("the variables of the loops:\n%s", out.Generated)
+	}
+}
+
+func TestTheNameOfTheLoopInALine(t *testing.T) {
+	for _, item := range []struct {
+		body  string
+		shown bool
+	}{
+		{`fmt.Println("a")`, true},
+		{`i := "shadow"; fmt.Println(i)`, false},
+		{`fmt.Println(i); i := "shadow"; _ = i`, true},
+		{`{ i := 5; _ = i }; fmt.Println("a")`, true},
+		{`if i := 5; i > 2 { fmt.Println("a") }`, false},
+		{`func(i string) { fmt.Println("a") }("b")`, false},
+		{`i := i; fmt.Println(i)`, true},
+		{`i := i; i += 10; fmt.Println(i)`, false},
+		{`i := i; p := &i; *p = 4; fmt.Println(i)`, false},
+	} {
+		source := "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfor i := range 2 {\n\t\t_ = i; " + item.body + "\n\t}\n}\n"
+		out := Instrument(source, "file:///main.go", true, nil, 0)
+		if shown := strings.Contains(out.Generated, "__atomis_print_loop("); shown != item.shown {
+			t.Errorf("%s: the loop is shown: %v", item.body, shown)
+		}
+	}
+}

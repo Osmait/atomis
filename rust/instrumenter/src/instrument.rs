@@ -117,6 +117,8 @@ struct Collector<'a> {
     /// the runtime does I/O, and I/O in a const context is a compile error
     /// injected into perfectly valid user code.
     const_depth: usize,
+    /// Where the names start that rustc refuses because nobody reads them.
+    unused: std::collections::HashSet<usize>,
 }
 
 fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -272,6 +274,12 @@ impl<'a> Collector<'a> {
 }
 
 impl<'a, 'ast> Visit<'ast> for Collector<'a> {
+    /// No item in a loop's body can name the loop's variable: a function, a
+    /// method, or one that a trait gives.
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        self.with_loop_barrier(|c| syn::visit::visit_item(c, item));
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         let test = is_test_attr(&item.attrs);
         let konst = item.sig.constness.is_some();
@@ -374,12 +382,15 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         let start = node.for_token.span.start();
         let variable = match Self::local_ident(&node.pat) {
+            Ok(Some(ident)) if self.unused.contains(&ident.ident.span().byte_range().start) => None,
             Ok(Some(ident)) => Some(ident.ident.to_string()),
             _ => None,
         };
         let body_start = node.body.brace_token.span.open().byte_range().end;
+        // Before the body, which is where the loop's value is taken.
+        self.visit_expr(&node.expr);
         self.push_loop(start.line, start.column + 1, variable, body_start);
-        syn::visit::visit_expr_for_loop(self, node);
+        self.visit_block(&node.body);
         self.pop_loop();
     }
 
@@ -387,8 +398,9 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         let start = node.while_token.span.start();
         let variable = loop_condition_variable(&node.cond);
         let body_start = node.body.brace_token.span.open().byte_range().end;
+        self.visit_expr(&node.cond);
         self.push_loop(start.line, start.column + 1, variable, body_start);
-        syn::visit::visit_expr_while(self, node);
+        self.visit_block(&node.body);
         self.pop_loop();
     }
 
@@ -443,12 +455,20 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
         let name = ident.ident.to_string();
         let range = span_range(ident.ident.span());
         let id = probe_id(self.uri, &range, &name);
-        if local.init.is_none() {
+        let unsupported = match &local.init {
+            None => Some("declaration without initializer"),
+            // `let None = f() else { … }`: with an `else` the name is a
+            // variant or a constant, and `&None` alone has no type.
+            Some(init) if init.diverge.is_some() => Some("pattern"),
+            Some(_) if self.unused.contains(&range.start_byte) => Some("unused variable"),
+            Some(_) => None,
+        };
+        if unsupported.is_some() {
             self.probes.push(Probe {
                 probe_id: id,
                 name,
                 supported: false,
-                reason: Some("declaration without initializer"),
+                reason: unsupported,
                 range,
                 insertion_byte: None,
                 mode: Mode::Auto,
@@ -605,7 +625,16 @@ pub fn instrument(
     file_id: u32,
     entry: bool,
 ) -> Output {
-    instrument_with(source, uri, auto_inspect, manual_ids, file_id, entry, false)
+    instrument_with(source, uri, auto_inspect, manual_ids, file_id, entry, &Crate::default())
+}
+
+/// What a file has to know of the rest of its crate.
+#[derive(Debug, Default)]
+pub struct Crate {
+    pub plain_prints: bool,
+    /// The inner attributes of its root that set lints (`#![deny(unused)]`),
+    /// for a file that is a module of it.
+    pub attributes: String,
 }
 
 const GENERATED_MACROS: [&str; 5] = ["atomis_probe", "atomis_log", "atomis_log_loop", "atomis_print", "atomis_print_loop"];
@@ -813,7 +842,7 @@ pub fn instrument_with(
     manual_ids: &[String],
     file_id: u32,
     entry: bool,
-    plain_prints: bool,
+    around: &Crate,
 ) -> Output {
     // syn strips a BOM before parsing, which would shift every byte offset
     // three bytes off the text we splice into. Strip it ourselves and work
@@ -871,8 +900,8 @@ pub fn instrument_with(
         replacements: Vec::new(),
         // `--plain-prints`: another file may bring a print of its own, or
         // a `std` of its own, which no path here can be proved free of.
-        std_certain: if plain_prints { (false, false) } else { std_paths_certain(&file) },
-        own_macros: if plain_prints {
+        std_certain: if around.plain_prints { (false, false) } else { std_paths_certain(&file) },
+        own_macros: if around.plain_prints {
             LOG_MACROS.iter().map(|name| name.to_string()).collect()
         } else {
             own_print_macros(&file)
@@ -881,6 +910,7 @@ pub fn instrument_with(
         loop_counter: 0,
         test_depth: 0,
         const_depth: 0,
+        unused: crate::unused::refused(&file, source, &around.attributes),
     };
     collector.visit_file(&file);
     if entry {
@@ -908,23 +938,29 @@ pub fn instrument_with(
         }
     }
 
-    let mut generated = source.to_string();
     let mut edits: Vec<(usize, usize, String)> = collector
         .insertions
         .into_iter()
+        .rev()
         .map(|(byte, text)| (byte, byte, text))
         .chain(collector.replacements)
         .collect();
-    // From the end back, so earlier offsets stay valid; at one start, a
-    // replacement (a print's path) before an insertion there (a probe for
-    // the statement just before, as in `let x=1;println!(..)`), which then
-    // lands in front of it instead of inside the replaced span.
-    edits.sort_by_key(|edit| (std::cmp::Reverse(edit.0), edit.1 == edit.0));
+    // In one pass from the start: an edit at a time moved the rest of the
+    // file for each one. At one place, the insertions go before what is
+    // replaced (a print's path, in `let x=1;println!(..)`), the last one
+    // that was made first.
+    edits.sort_by_key(|edit| (edit.0, edit.1 != edit.0));
+    let mut generated = String::with_capacity(source.len() + edits.iter().map(|edit| edit.2.len()).sum::<usize>() + RUNTIME_MODULE.len());
+    let mut done = 0;
     for (start, end, text) in edits {
-        if end <= generated.len() && generated.is_char_boundary(start) && generated.is_char_boundary(end) {
-            generated.replace_range(start..end, &text);
+        if start < done || end > source.len() || !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+            continue;
         }
+        generated.push_str(&source[done..start]);
+        generated.push_str(&text);
+        done = end;
     }
+    generated.push_str(&source[done..]);
     if entry {
         generated.push_str(RUNTIME_MODULE);
     }
@@ -1348,10 +1384,11 @@ mod tests {
         assert!(generated.contains("crate::atomis_print!("), "{generated}");
         // The server's project-wide check, which a `std::` path honours
         // too: another file may bind `std` where a glob brings it here.
-        let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        let plain = Crate { plain_prints: true, ..Crate::default() };
+        let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, &plain).generated.unwrap();
         assert!(!generated.contains("atomis_print"), "{generated}");
         let qualified = "fn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
-        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, &plain).generated.unwrap();
         assert!(!generated.contains("atomis_print"), "{generated}");
         // A glob that may bring a `std` leaves `std::` uncertain; `::std`
         // is still the extern crate.

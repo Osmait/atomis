@@ -357,6 +357,65 @@ func main() {
 	}
 }
 
+// The runtime is a file of the program's own package, so whatever the
+// program declares at the top is also what the runtime sees.
+func TestRuntimeBuildsBesideAnyNameOfTheProgram(t *testing.T) {
+	stdout, records := runWithRuntime(t, `package main
+
+import f "fmt"
+
+type (
+	atomic  struct{}
+	reflect int
+	any     interface{}
+	error   int
+)
+
+var strings = []string{"a", "b"}
+
+const os = "mac"
+
+func fmt() int            { return 1 }
+func sync() int           { return 2 }
+func log() int            { return 3 }
+func max(a, b int) int    { return a }
+func min(a, b int) int    { return b }
+func new() atomic         { return atomic{} }
+func delete(s string) int { return len(s) }
+func copy(r reflect) any  { return r }
+func append(x int) int    { return x }
+func close() error        { return 4 }
+func make(x int) int      { return x }
+func panic(x int) int     { return x }
+func print(x int) int     { return x }
+
+func main() {
+	sum := fmt() + sync() + log() + max(1, 2) + min(1, 2) + delete(os) + int(close())
+	boxed := copy(7)
+	table := map[string][]int{"x": {append(1), make(2)}}
+	for i := 0; i < 150; i++ {
+		late := table
+		_ = late
+	}
+	for word := range table {
+		f.Println(word, strings, new(), sum+panic(0)+print(0))
+	}
+	_ = boxed
+}
+`)
+	if !strings.HasPrefix(stdout, "x [a b] {} 16\n") {
+		t.Fatalf("program output changed: %q", stdout)
+	}
+	previews := previewsByName(records)
+	for name, want := range map[string]string{
+		"sum": "16", "boxed": "7", "table": `map[string][]int{"x":[]int{1, 2}}`, "late": `map[string][]int{"x":[]int{1, 2}}`,
+	} {
+		if previews[name].Preview != want {
+			t.Fatalf("%s: got %q, want %q", name, previews[name].Preview, want)
+		}
+	}
+}
+
 func TestRuntimeASlowValueCannotReplaceANewerOne(t *testing.T) {
 	_, records := runWithRuntime(t, `package main
 
@@ -401,5 +460,190 @@ func main() {
 	last := previewsByName(records)["v"]
 	if last.Preview != "slow(103)" || last.Hits != 103 {
 		t.Fatalf("last v: %+v", last)
+	}
+}
+
+// The last value of a loop is sent while the program waits, and not at its
+// next hit: a server showed hit 101 until somebody stopped it.
+func TestRuntimeSendsTheLastValueWhileTheProgramWaits(t *testing.T) {
+	stdout, records := runWithRuntime(t, `package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+)
+
+func main() {
+	for i := 0; i < 150; i++ {
+		seen := i
+		_ = seen
+	}
+	time.Sleep(400 * time.Millisecond)
+	// What the runtime wrote up to now, read where the test cannot: the
+	// next value comes after it.
+	after := "the wait"
+	fmt.Println(after)
+	os.Exit(0)
+}
+`)
+	if stdout == "" {
+		t.Fatal("no output")
+	}
+	sent := -1
+	for index, record := range records {
+		if record.Name == "seen" && record.Hits == 150 && record.Preview == "149" {
+			sent = index
+		}
+		if record.Name == "after" && (sent < 0 || sent > index) {
+			t.Fatalf("hit 150 was not sent in the wait: %+v", records[index-1])
+		}
+	}
+	if sent < 0 {
+		t.Fatal("hit 150 was not sent")
+	}
+}
+
+// No defer runs after these, main's flush neither.
+func TestRuntimeSendsTheLastValueBeforeAnExit(t *testing.T) {
+	for _, exit := range []string{"os.Exit(0)", "if true { os.Exit(0) }", "func() { defer os.Exit(0) }()"} {
+		_, records := runWithRuntime(t, `package main
+
+import "os"
+
+func main() {
+	for i := 0; i < 150; i++ {
+		seen := i
+		_ = seen
+	}
+	`+exit+`
+}
+`)
+		last := previewsByName(records)["seen"]
+		if sent := last.Hits == 150; sent == strings.Contains(exit, "defer") {
+			t.Errorf("%s: %+v", exit, last)
+		}
+	}
+	out := Instrument("package main\n\nimport l \"log\"\n\nfunc main() {\n\tl.Fatalf(\"a\")\n\tl := struct{ Fatal func() }{}\n\tl.Fatal()\n}\n", "file:///main.go", true, nil, 0)
+	if strings.Count(out.Generated, "__atomis_flush(); l.Fatal") != 1 {
+		t.Errorf("log.Fatal:\n%s", out.Generated)
+	}
+}
+
+// A program that waits for nothing still ends as Go ends it: the timer is
+// not a reason to wait.
+func TestRuntimeDoesNotHideADeadlock(t *testing.T) {
+	stdout, _ := runWithRuntime(t, `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+func main() {
+	if len(os.Args) == 1 {
+		out, _ := exec.Command(os.Args[0], "child").CombinedOutput()
+		fmt.Println(strings.Contains(string(out), "all goroutines are asleep"))
+		return
+	}
+	for i := 0; i < 150; i++ {
+		seen := i
+		_ = seen
+	}
+	select {}
+}
+`)
+	if !strings.Contains(stdout, "true") {
+		t.Fatalf("no deadlock: %q", stdout)
+	}
+}
+
+// Past the first hits a value is copied and formatted when it is sent. The
+// text is the one of its hit, whatever the program did to the value later,
+// and the same that the first hits have.
+func TestRuntimeAValueKeptIsTheOneOfItsHit(t *testing.T) {
+	_, records := runWithRuntime(t, `package main
+
+type point struct {
+	x, y int
+	name string
+}
+
+type temperature float64
+
+func (t temperature) GoString() string { return "hot" }
+
+type node struct {
+	n    int
+	next *node
+}
+
+type list []list
+
+func main() {
+	row := make([]int, 3)
+	long := make([]byte, 5000)
+	grid := [][]string{{"a"}, nil, {}}
+	p := &point{1, 2, "p"}
+	m := map[string]int{"a": 1}
+	var none []int
+	var nobody *point
+	var nothing any
+	for i := 0; i < 300; i++ {
+		row[0], long[0], grid[0][0], p.x, m["a"] = i, byte(i), string(rune('a'+i%26)), i, i
+		vRow := row
+		vLong := long
+		vGrid := grid
+		vPointer := p
+		vStruct := *p
+		vArray := [2]point{*p, *p}
+		vMap := m
+		vNone := none
+		vNobody := nobody
+		vNothing := nothing
+		vNamed := temperature(i)
+		vNamedRow := []temperature{temperature(i)}
+		vNode := &node{n: i}
+		vList := list{nil, {}}
+		vRowPointer := &row
+		vText := p.name
+		_, _, _, _, _, _, _, _ = vRow, vLong, vGrid, vPointer, vStruct, vArray, vMap, vNone
+		_, _, _, _, _, _, _, _ = vNobody, vNothing, vNamed, vNamedRow, vNode, vList, vRowPointer, vText
+	}
+	row[0], long[0], grid[0][0], p.x, p.name, m["a"] = -1, 9, "changed", -1, "changed", -1
+}
+`)
+	first, last := map[string]probeRecord{}, previewsByName(records)
+	for _, record := range records {
+		if record.Hits == 1 {
+			first[record.Name] = record
+		}
+	}
+	zeros := strings.Repeat(", 0x0", 63)
+	for name, want := range map[string][2]string{
+		"vRow":        {"[]int{0, 0, 0}", "[]int{299, 0, 0}"},
+		"vLong":       {"[]byte{0x0" + zeros + ", … (len 5000)}", "[]byte{0x2b" + zeros + ", … (len 5000)}"},
+		"vGrid":       {`[][]string{[]string{"a"}, []string(nil), []string{}}`, `[][]string{[]string{"n"}, []string(nil), []string{}}`},
+		"vPointer":    {`&main.point{x:0, y:2, name:"p"}`, `&main.point{x:299, y:2, name:"p"}`},
+		"vStruct":     {`main.point{x:0, y:2, name:"p"}`, `main.point{x:299, y:2, name:"p"}`},
+		"vMap":        {`map[string]int{"a":0}`, `map[string]int{"a":299}`},
+		"vNone":       {"[]int(nil)", "[]int(nil)"},
+		"vNobody":     {"(*main.point)(nil)", "(*main.point)(nil)"},
+		"vNothing":    {"<nil>", "<nil>"},
+		"vNamed":      {"hot", "hot"},
+		"vNamedRow":   {"[]main.temperature{hot}", "[]main.temperature{hot}"},
+		"vNode":       {"&main.node{n:0, next:(*main.node)(nil)}", "&main.node{n:299, next:(*main.node)(nil)}"},
+		"vList":       {"main.list{main.list(nil), main.list{}}", "main.list{main.list(nil), main.list{}}"},
+		"vRowPointer": {"&[]int{0, 0, 0}", "&[]int{299, 0, 0}"},
+		"vText":       {`"p"`, `"p"`},
+	} {
+		if first[name].Preview != want[0] || last[name].Preview != want[1] || last[name].Hits != 300 {
+			t.Errorf("%s:\n first %s\n last  %+v", name, first[name].Preview, last[name])
+		}
+	}
+	if !strings.HasSuffix(last["vArray"].Preview, `main.point{x:299, y:2, name:"p"}}`) {
+		t.Errorf("vArray: %+v", last["vArray"])
 	}
 }

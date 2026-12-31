@@ -273,6 +273,9 @@ export function useRuntimeEvents(options: RuntimeEventsOptions) {
 				return;
 			if (event.type === "stdin.open") {
 				setStdinRunId(event.runId);
+				// The drawer lies over the line to type in, and it may have
+				// opened by itself when the run before this one failed.
+				setDrawer(false);
 				return;
 			}
 			if (event.type === "run.state") {

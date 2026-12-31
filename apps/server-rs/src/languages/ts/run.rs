@@ -16,8 +16,8 @@ use crate::domain::session::{Session, SessionSettings, Snapshot};
 use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
 use crate::languages::common::{
-    crash_location, classify_execution, dedupe_diagnostics, execute_program, instrument_files, truncate_chars,
-    ExecuteConfig, InstrumentConfig,
+    crash_location, classify_execution, dedupe_diagnostics, editor_columns, execute_program, instrument_files, report_limit_remainder, report_timed_out_remainder,
+    truncate_chars, ColumnUnit, ExecuteConfig, InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
 
@@ -131,7 +131,7 @@ fn tap_escape(name: &str) -> String {
 /// declared in a loop fails once per pass); the others take, in order, the
 /// first entry of their name no result has taken yet — or, past those (a
 /// loop again), the first entry of their name.
-fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Option<&'c TestCase>> {
+fn catalog_places(catalog: &[TestCase], results: &[TapResult]) -> Vec<Option<usize>> {
     let named = |entry: &TestCase, result: &TapResult| tap_escape(&entry.name) == result.name;
     let mut taken = vec![false; catalog.len()];
     let mut matched: Vec<Option<usize>> = results
@@ -156,7 +156,12 @@ fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Op
         }
         *matched = unclaimed.or_else(|| catalog.iter().position(|entry| named(entry, result)));
     }
-    matched.into_iter().map(|index| index.map(|index| &catalog[index])).collect()
+    matched
+}
+
+#[cfg(test)]
+fn catalog_entries<'c>(catalog: &'c [TestCase], results: &[TapResult]) -> Vec<Option<&'c TestCase>> {
+    catalog_places(catalog, results).into_iter().map(|place| place.map(|place| &catalog[place])).collect()
 }
 
 /// Whether node's `location` (`/root/src/a.test.ts:4:1`) is this entry's
@@ -184,6 +189,7 @@ fn tap_unescape(name: &str) -> String {
     unescaped
 }
 
+#[derive(Clone)]
 struct TapResult {
     /// As node wrote it, escapes and all.
     name: String,
@@ -207,6 +213,10 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
         DURATION.get_or_init(|| Regex::new(r"^\s*duration_ms:\s*([\d.]+)").expect("static"));
     static ERROR_HEAD: OnceLock<Regex> = OnceLock::new();
     let error_re = ERROR_HEAD.get_or_init(|| Regex::new(r"^\s*error: \|-?$").expect("static"));
+    static ERROR_LINE: OnceLock<Regex> = OnceLock::new();
+    // Of one line, a string of JS in the quotes that it does not have
+    // inside: `error: 'No tests today'`, `error: "it's late"`.
+    let error_line_re = ERROR_LINE.get_or_init(|| Regex::new(r#"^\s*error:\s*(?:'(.*)'|"(.*)"|`(.*)`)\s*$"#).expect("static"));
     static KIND: OnceLock<Regex> = OnceLock::new();
     let kind_re = KIND.get_or_init(|| Regex::new(r"^\s*type:\s*'([a-z]+)'").expect("static"));
     static LOCATION: OnceLock<Regex> = OnceLock::new();
@@ -247,8 +257,8 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
             }
             // The result's own key, two spaces in from its row: a deeper
             // `location: '…'` is a line of the error message.
-            let location_line = inner_indent == row_indent + 2;
-            if let Some(found) = location_re.captures(inner).filter(|_| location_line) {
+            let own_key = inner_indent == row_indent + 2;
+            if let Some(found) = location_re.captures(inner).filter(|_| own_key) {
                 // A YAML single-quoted string: `''` is one quote.
                 location = found.get(1).map(|m| m.as_str().replace("''", "'"));
             }
@@ -256,6 +266,10 @@ fn parse_tap_output(stdout: &str) -> Vec<TapResult> {
                 if let Some(value) = duration.get(1).and_then(|m| m.as_str().parse().ok()) {
                     duration_ms = value;
                 }
+            }
+            if let Some(found) = error_line_re.captures(inner).filter(|_| own_key) {
+                let text = found.iter().skip(1).flatten().next().map_or("", |m| m.as_str());
+                message = Some(truncate_chars(&unescape_js_string(text), 1200));
             }
             if error_re.is_match(inner) {
                 let indent = inner.len() - inner.trim_start().len() + 2;
@@ -400,6 +414,21 @@ fn typecheck_diagnostics(result: &supervisor::ProcessResult, root: &std::path::P
     }]
 }
 
+/// The compiler that checks the types: the one of the repository, or else the
+/// one that the instrumenter reads the programs with, which every package has.
+fn tsc_entry(root: &std::path::Path) -> std::path::PathBuf {
+    const PLACES: [&str; 3] = [
+        "node_modules/typescript/bin/tsc",
+        "ts/instrumenter/node_modules/typescript-ast/bin/tsc",
+        "node_modules/typescript-ast/bin/tsc",
+    ];
+    PLACES
+        .iter()
+        .map(|place| root.join(place))
+        .find(|entry| entry.is_file())
+        .unwrap_or_else(|| root.join(PLACES[0]))
+}
+
 pub async fn run(
     session: &Session,
     snapshot: &Snapshot,
@@ -416,7 +445,7 @@ pub async fn run(
     // Not as a server: the tests import main, which would start the server
     // a second time and fight it for its port.
     let test_catalog = if settings.serve { Vec::new() } else { discover_ts_tests(&snapshot.files) };
-    let mut tests = (!test_catalog.is_empty()).then(|| start_tests(session, settings, &test_catalog, &cancel));
+    let mut tests = (!test_catalog.is_empty()).then(|| start_tests(session, settings, test_catalog.clone(), &cancel));
     emit(RunnerEvent::TestCatalog(test_catalog.clone()));
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(Language::Ts);
@@ -467,7 +496,7 @@ pub async fn run(
     // arrive when tsc is done, not when the program is: a server runs for
     // up to an hour, and its type errors were hidden all that time.
     emit(RunnerEvent::State(RunState::Running));
-    let tsc_entry = packs::project_root().join("node_modules/typescript/bin/tsc");
+    let tsc_entry = tsc_entry(&packs::project_root());
     let tsc_args: [String; 5] = [
         tsc_entry.to_string_lossy().into_owned(),
         "-p".into(),
@@ -519,20 +548,19 @@ pub async fn run(
     if result.exit_code != Some(0) || result.signal.is_some() {
         let location =
             crash_location(&result.stderr, &session.root, &snapshot.files, "ts|js|mjs|cjs");
-        emit(RunnerEvent::Diagnostic {
-            owner: "runtime".to_string(),
-            diagnostics: vec![AppDiagnostic {
-                message: "Program threw or exited abnormally".to_string(),
-                path: location.as_ref().map(|(path, _, _)| path.clone()),
-                severity: Severity::Error,
-                line: location.as_ref().map_or(1, |(_, line, _)| *line),
-                column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
-                end_line: None,
-                end_column: None,
-                code: None,
-                source: Some("runtime".to_string()),
-            }],
-        });
+        let mut diagnostics = vec![AppDiagnostic {
+            message: "Program threw or exited abnormally".to_string(),
+            path: location.as_ref().map(|(path, _, _)| path.clone()),
+            severity: Severity::Error,
+            line: location.as_ref().map_or(1, |(_, line, _)| *line),
+            column: location.as_ref().and_then(|(_, _, column)| *column).unwrap_or(1),
+            end_line: None,
+            end_column: None,
+            code: None,
+            source: Some("runtime".to_string()),
+        }];
+        editor_columns(&mut diagnostics, &session.root, &snapshot.files, ColumnUnit::Utf16, true);
+        emit(RunnerEvent::Diagnostic { owner: "runtime".to_string(), diagnostics });
         run_tests(&test_catalog, tests.take(), &cancel, &events).await;
         metrics.reason = Some("abnormal exit".to_string());
         return RunnerOutcome {
@@ -572,7 +600,7 @@ async fn typecheck_and_report(
 /// `node --test` for the visible test files, started with the run rather
 /// than after the program: they import from `src/`, not the instrumented
 /// copy, so nothing the run produces is needed. Killed if the run ends early.
-struct TestRun(tokio::task::JoinHandle<supervisor::ProcessResult>);
+struct TestRun(tokio::task::JoinHandle<TestReport>);
 
 impl Drop for TestRun {
     fn drop(&mut self) {
@@ -580,41 +608,213 @@ impl Drop for TestRun {
     }
 }
 
+/// What the tests gave, in one run or in several.
+struct TestReport {
+    /// Each result, with the place of its test in the catalog.
+    results: Vec<(Option<usize>, TapResult)>,
+    /// Why a test of the catalog has no result.
+    without: Vec<(usize, TestStatus, String)>,
+    /// The end of the first run.
+    execution: supervisor::ProcessResult,
+}
+
+/// `node --test` runs each file in a process of its own, and one that ends
+/// before its tests do (`process.exit` in a test, or in a timer that one
+/// left) says nothing of it: the file passed, and the results that had not
+/// been written are lost. So each process says when all its tests have
+/// ended. Only one hook after the whole file, that does nothing with the
+/// tests: what they see is what they see without Atomis.
+const FILE_HOOK: &str = r#"import{after,beforeEach,afterEach}from"node:test";
+const write=process.stdout.write.bind(process.stdout);
+const mark=(what,name)=>write(`\x1eATOMIS_FILE:${what}:${Buffer.from(name).toString("hex")}\x1f\n`);
+after(()=>{mark("ended",process.argv[1]??"")});
+"#;
+
+/// For the runs after the first, of a file that was cut: also which test
+/// was running, by its name.
+const TEST_HOOKS: &str = r#"beforeEach((t)=>{mark("test",t.name)});
+afterEach((t)=>{mark("done",t.name)});
+"#;
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The marks of the hooks in a TAP output, as what and of whom.
+fn file_marks(stdout: &str) -> impl Iterator<Item = (&str, &str)> {
+    stdout
+        .split("\x1eATOMIS_FILE:")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('\x1f')?.0.split_once(':'))
+}
+
+/// A pattern of node for exactly these names. Whatever could have a meaning
+/// in it is written as its number.
+fn name_pattern(names: &[&str]) -> String {
+    let escaped = |name: &str| {
+        name.chars()
+            .map(|c| if c.is_ascii() && !c.is_ascii_alphanumeric() { format!("\\x{:02x}", u32::from(c)) } else { c.to_string() })
+            .collect::<String>()
+    };
+    format!("/^(?:{})$/", names.iter().map(|name| escaped(name)).collect::<Vec<_>>().join("|"))
+}
+
+/// What the process of a test file wrote around its results. Node gives it
+/// as comments, before the row of the file.
+fn words_of_file(stdout: &str, file: &str) -> String {
+    let row = format!("# Subtest: {}", tap_escape(file));
+    let mut words: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        if line == row {
+            break;
+        }
+        match line.strip_prefix("# ") {
+            Some(comment) if !comment.starts_with("Subtest: ") && !comment.contains("ATOMIS_FILE:") => words.push(tap_unescape(comment)),
+            Some(comment) if comment.starts_with("Subtest: ") => words.clear(),
+            _ => {}
+        }
+    }
+    truncate_chars(words.join("\n").trim(), 1000)
+}
+
 fn start_tests(
     session: &Session,
     settings: &SessionSettings,
-    catalog: &[TestCase],
+    catalog: Vec<TestCase>,
     cancel: &CancellationToken,
 ) -> TestRun {
-    let mut test_files: Vec<String> = Vec::new();
-    for test in catalog {
-        let path = session.root.join(&test.path).to_string_lossy().into_owned();
-        if !test_files.contains(&path) {
-            test_files.push(path);
-        }
-    }
-    let mut args: Vec<String> = vec!["--test".into(), "--test-reporter=tap".into()];
-    args.extend(test_files);
-    let cwd = session.root.join("src");
+    let root = session.root.clone();
     let timeout = (settings.timeout_ms + 5000).max(10_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout);
     let sandbox = session.program_sandbox(settings);
     let cancel = cancel.clone();
     TestRun(tokio::spawn(async move {
-        supervisor::run(
-            "node",
-            &args,
-            RunOptions {
-                cwd,
-                limits: ProcessLimits::new(timeout, 2 * 1024 * 1024, 512 * 1024),
-                cancel,
-                probe_fd: false,
-                env: Vec::new(),
-                sandbox,
-                callbacks: StreamCallbacks::default(),
-            },
-        )
-        .await
+        let run = async |hooks: String, more: Vec<String>, files: &[String]| {
+            let mut args: Vec<String> = vec![
+                "--import".into(),
+                // The words of an URL: only what would end it or be read
+                // as something else is escaped.
+                format!("data:text/javascript,{}", hooks.replace('%', "%25").replace('#', "%23").replace('\n', "%0A")),
+                "--test".into(),
+                "--test-reporter=tap".into(),
+            ];
+            args.extend(more);
+            args.extend(files.iter().cloned());
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            supervisor::run(
+                "node",
+                &args,
+                RunOptions {
+                    cwd: root.join("src"),
+                    limits: ProcessLimits::new(u64::try_from(left.as_millis()).unwrap_or(timeout).max(1), 2 * 1024 * 1024, 512 * 1024),
+                    cancel: cancel.clone(),
+                    probe_fd: false,
+                    env: Vec::new(),
+                    sandbox: sandbox.clone(),
+                    callbacks: StreamCallbacks::default(),
+                },
+            )
+            .await
+        };
+        let file_of = |test: &TestCase| root.join(&test.path).to_string_lossy().into_owned();
+        let mut files: Vec<String> = Vec::new();
+        for test in &catalog {
+            if !files.contains(&file_of(test)) {
+                files.push(file_of(test));
+            }
+        }
+        let execution = run(FILE_HOOK.to_string(), Vec::new(), &files).await;
+        let mut report = TestReport { results: Vec::new(), without: Vec::new(), execution };
+        // The row that stands for a whole file is not a test: node writes it
+        // when the process of the file gave no result or ended badly.
+        let (rows, results): (Vec<TapResult>, Vec<TapResult>) =
+            parse_tap_output(&report.execution.stdout).into_iter().partition(|result| files.iter().any(|file| tap_escape(file) == result.name));
+        // Gives the results to the tests that have none yet.
+        let take = |results: Vec<TapResult>, among: &[usize], report: &mut TestReport| -> Vec<usize> {
+            let some: Vec<TestCase> = among.iter().map(|&index| catalog[index].clone()).collect();
+            let places: Vec<Option<usize>> =
+                catalog_places(&some, &results).into_iter().map(|place| place.map(|place| among[place])).collect();
+            report.results.extend(places.iter().copied().zip(results));
+            among.iter().copied().filter(|index| !places.contains(&Some(*index))).collect()
+        };
+        let stopped = report.execution.timed_out || report.execution.cancelled || report.execution.limit.is_some();
+        let left = take(results, &(0..catalog.len()).collect::<Vec<_>>(), &mut report);
+        if stopped {
+            return report;
+        }
+        for file in &files {
+            let mut missing: Vec<usize> = left.iter().copied().filter(|&index| file_of(&catalog[index]) == *file).collect();
+            let row_name = tap_escape(file);
+            if missing.is_empty() {
+                // All its tests are known, and the process ended badly after
+                // them.
+                let row = rows.iter().find(|row| row.name == row_name && row.status == TestStatus::Failed);
+                report.results.extend(row.map(|row| (None, row.clone())));
+                continue;
+            }
+            let own = hex(file);
+            let (status, why) = if file_marks(&report.execution.stdout).any(|mark| mark == ("ended", own.as_str())) {
+                (TestStatus::Skipped, "not run: node did not get to this test (its group is skipped, or it is not declared)".to_string())
+            } else {
+                // The process was cut: the tests that have no result again,
+                // without the one that ends it, until all have one.
+                loop {
+                    let names: Vec<&str> = missing.iter().map(|&index| catalog[index].name.as_str()).collect();
+                    let pattern = format!("--test-name-pattern={}", name_pattern(&names));
+                    let again = run(format!("{FILE_HOOK}{TEST_HOOKS}"), vec![pattern], std::slice::from_ref(file)).await;
+                    if again.cancelled {
+                        return report;
+                    }
+                    let mut results = parse_tap_output(&again.stdout);
+                    results.retain(|result| names.iter().any(|name| tap_escape(name) == result.name));
+                    let before = missing.len();
+                    missing = take(results, &missing, &mut report);
+                    if missing.is_empty() {
+                        break (TestStatus::Skipped, String::new());
+                    }
+                    if again.timed_out || again.limit.is_some() {
+                        break (TestStatus::TimedOut, "not run: there was no time left".to_string());
+                    }
+                    let marks: Vec<(&str, &str)> = file_marks(&again.stdout).collect();
+                    if marks.iter().any(|(what, _)| *what == "ended") {
+                        break (TestStatus::Skipped, "not run: node did not get to this test".to_string());
+                    }
+                    if !marks.iter().any(|(what, _)| *what == "test") {
+                        let words = words_of_file(&again.stdout, file);
+                        break (TestStatus::Failed, format!("not run: the tests of this file did not start\n{words}").trim_end().to_string());
+                    }
+                    let how = exit_of_file(&again.stdout);
+                    // The test that began last and did not end.
+                    let running = marks.iter().rfind(|(what, name)| *what == "test" && !marks.contains(&("done", name)));
+                    let place = running.and_then(|(_, name)| missing.iter().position(|&index| hex(&catalog[index].name) == *name));
+                    if let Some(place) = place {
+                        let words = words_of_file(&again.stdout, file);
+                        let message = format!("{words}\nthe process ended while this test ran ({how})").trim_start().to_string();
+                        report.without.push((missing.remove(place), TestStatus::Failed, message));
+                    }
+                    if missing.is_empty() || missing.len() == before {
+                        break (TestStatus::Failed, format!("not run: the process of this file ended before this test ({how})"));
+                    }
+                }
+            };
+            report.without.extend(missing.into_iter().map(|index| (index, status, why.clone())));
+        }
+        report
     }))
+}
+
+/// How the process of a file ended, from its row: node writes no code for
+/// one that ended with 0.
+fn exit_of_file(stdout: &str) -> String {
+    let value = |key: &str| {
+        let line = stdout.lines().find_map(|line| line.trim().strip_prefix(key))?.trim().trim_matches('\'').to_string();
+        (line != "~").then_some(line)
+    };
+    match (value("signal:"), value("exitCode:")) {
+        (Some(signal), _) => format!("signal {signal}"),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "exit code 0".to_string(),
+    }
 }
 
 async fn run_tests(
@@ -628,14 +828,13 @@ async fn run_tests(
         return;
     }
     let _ = events.send(RunnerEvent::State(RunState::Testing));
-    let Ok(execution) = (&mut tests.0).await else {
+    let Ok(TestReport { results, without, execution }) = (&mut tests.0).await else {
         return;
     };
     if execution.cancelled || cancel.is_cancelled() {
         return;
     }
-    let results = parse_tap_output(&execution.stdout);
-    if results.is_empty() && execution.exit_code != Some(0) {
+    if results.is_empty() && execution.exit_code != Some(0) && !execution.stderr.is_empty() {
         let _ = events.send(RunnerEvent::Output {
             stream: Stream::Stderr,
             chunk: execution.stderr.clone(),
@@ -645,37 +844,34 @@ async fn run_tests(
     }
     let mut counts = (0u32, 0u32, 0u32);
     let mut reported = std::collections::HashSet::new();
-    for (result, matched) in results.iter().zip(catalog_entries(catalog, &results)) {
-        match result.status {
+    let mut send = |place: Option<usize>, name: String, status: TestStatus, duration_ms: f64, message: Option<String>| {
+        match status {
             TestStatus::Passed => counts.0 += 1,
-            TestStatus::Failed => counts.1 += 1,
-            _ => counts.2 += 1,
+            TestStatus::Skipped => counts.2 += 1,
+            _ => counts.1 += 1,
         }
+        let matched = place.map(|place| &catalog[place]);
         if let Some(matched) = matched {
             reported.insert(matched.test_id.clone());
         }
         let _ = events.send(RunnerEvent::TestResult {
             test_id: matched.map(|m| m.test_id.clone()),
-            name: matched.map_or_else(|| tap_unescape(&result.name), |m| m.name.clone()),
-            status: result.status,
-            duration_ms: result.duration_ms,
-            message: result.message.clone(),
+            name: matched.map_or(name, |m| m.name.clone()),
+            status,
+            duration_ms,
+            message,
         });
+    };
+    for (place, result) in results {
+        send(place, tap_unescape(&result.name), result.status, result.duration_ms, result.message);
+    }
+    for (place, status, message) in without {
+        send(Some(place), String::new(), status, 0.0, Some(message).filter(|message| !message.is_empty()));
     }
     if execution.timed_out {
-        for test in catalog {
-            if reported.contains(&test.test_id) {
-                continue;
-            }
-            counts.1 += 1;
-            let _ = events.send(RunnerEvent::TestResult {
-                test_id: Some(test.test_id.clone()),
-                name: test.name.clone(),
-                status: TestStatus::TimedOut,
-                duration_ms: 0.0,
-                message: None,
-            });
-        }
+        counts.1 += report_timed_out_remainder(catalog, &mut reported, events);
+    } else if let Some(limit) = execution.limit {
+        counts.1 += report_limit_remainder(limit, catalog, &mut reported, events);
     }
     let _ = events.send(RunnerEvent::TestSummary {
         passed: counts.0,
@@ -773,6 +969,15 @@ ok 4 - skipped one # SKIP
 "#;
 
     #[test]
+    fn an_error_of_one_line_is_the_message() {
+        let of = |error: &str| parse_tap_output(&format!("not ok 1 - x\n  ---\n  error: {error}\n  ...\n")).remove(0).message;
+        assert_eq!(of(r"'1 == 2'").as_deref(), Some("1 == 2"));
+        assert_eq!(of(r#""it's a \\ back # and""#).as_deref(), Some("it's a \\ back # and"));
+        assert_eq!(of(r#"`it's "both"`"#).as_deref(), Some(r#"it's "both""#));
+        assert_eq!(of("''"), None);
+    }
+
+    #[test]
     fn nested_subtests_report_and_the_suite_aggregate_does_not() {
         let results = parse_tap_output(REAL_TAP);
         let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
@@ -791,6 +996,7 @@ ok 4 - skipped one # SKIP
         assert_eq!(by_name("plain passes").status, TestStatus::Passed);
         assert_eq!(by_name("inner fails").status, TestStatus::Failed);
         assert_eq!(by_name("skipped one").status, TestStatus::Skipped);
+        assert_eq!(by_name("plain fails").message.as_deref(), Some("1 == 2"));
         assert!(by_name("inner fails")
             .message
             .as_deref()
@@ -1035,3 +1241,74 @@ ok 3 - a\\nb
     }
 }
 
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::{column, whole_run};
+    use crate::protocol::{Language, TestStatus};
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let late = r#"import test from 'node:test';
+import assert from 'node:assert';
+test('first', () => { setTimeout(() => process.exit(0), 0); });
+test('second', async () => { await new Promise((r) => setTimeout(r, 50)); assert.ok(false, 'from second'); });
+test('third', () => {});
+"#;
+        let direct = r#"import { describe, it, test } from 'node:test';
+test('one', () => {});
+describe('a group', () => {
+  it('two ends it', () => { process.exit(3); });
+  it("three 'fails' (+)", () => { throw new Error('from three'); });
+});
+"#;
+        let run = whole_run(
+            Language::Ts,
+            &[("main.ts", "export const x = 1;\n"), ("a.test.ts", late), ("b.test.ts", direct)],
+        )
+        .await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((3, 3, 0)), "{:#?}", run.tests);
+        assert_eq!(run.test("first").0, TestStatus::Passed);
+        let (status, message) = run.test("second");
+        assert!(status == TestStatus::Failed && message.contains("from second"), "{message}");
+        assert_eq!(run.test("third").0, TestStatus::Passed);
+        let (status, message) = run.test("two ends it");
+        assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
+        let (status, message) = run.test("three 'fails' (+)");
+        assert!(status == TestStatus::Failed && message.contains("from three"), "{message}");
+    }
+
+    /// A group that is skipped says nothing of its tests, and a file that
+    /// cannot be read says nothing of any.
+    #[tokio::test]
+    async fn a_test_that_did_not_run_says_so() {
+        let run = whole_run(
+            Language::Ts,
+            &[
+                ("main.ts", "export const x = 1;\n"),
+                ("a.test.ts", "import { describe, it, test } from 'node:test';\ntest('runs', () => {});\ndescribe.skip('later', () => {\n  it('inside', () => {});\n});\n"),
+                ("b.test.ts", "import { test } from 'node:test';\nimport './nothing.ts';\ntest('of a file that cannot start', () => {});\n"),
+            ],
+        )
+        .await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((1, 1, 1)), "{:#?}", run.tests);
+        let (status, message) = run.test("inside");
+        assert!(status == TestStatus::Skipped && message.starts_with("not run"), "{message}");
+        let (status, message) = run.test("of a file that cannot start");
+        assert!(status == TestStatus::Failed && message.starts_with("not run") && message.contains("nothing.ts"), "{message}");
+    }
+
+    /// Of the file that the user wrote: the copy that runs has more text in
+    /// the line, before and in the print.
+    #[tokio::test]
+    async fn an_error_is_where_the_user_wrote_it() {
+        let source = "const none: any = undefined;\nconst a = \"ñ😀\"; console.log(a, none.x);\n";
+        let run = whole_run(Language::Ts, &[("main.ts", source)]).await;
+        assert_eq!(run.state, TerminalState::RuntimeError, "{}", run.output);
+        let places: Vec<_> = run.diagnostics.iter().filter(|d| d.source.as_deref() == Some("runtime")).map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        assert_eq!(places, [(Some("src/main.ts"), 2, column(source, 2, "x)"))], "{}", run.output);
+    }
+}

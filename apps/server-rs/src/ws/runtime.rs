@@ -418,7 +418,8 @@ async fn send_deps_catalog(
         });
         return;
     };
-    let text = tokio::fs::read_to_string(session.root.join(support.manifest))
+    // The program can write it, and the message loop waits for this.
+    let text = crate::exec::beneath::read_text(&session.root, &session.root.join(support.manifest))
         .await
         .unwrap_or_default();
     let _ = outbox.send(ServerEvent::DepsCatalog {
@@ -751,7 +752,7 @@ async fn handle_message(
             Some(collab.edit_lock(workspace).await),
         _ => None,
     };
-    let _guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
+    let guard = match &lock { Some(lock) => Some(lock.lock().await), None => None };
     let file_operation = message.is_file_operation();
     if let Some(workspace) = session.workspace_id.as_deref() {
         if let Some((path, _, base)) = &shared {
@@ -770,6 +771,10 @@ async fn handle_message(
         (Some(_), Some(_)) => session.sync_files().await,
         _ => Ok(()),
     };
+    // A run changes no file: it needed the lock to read them. An interactive
+    // one still waits here for the run before it, and the edits of the other
+    // tabs do not.
+    let _guard = guard.filter(|_| !matches!(message, RuntimeClientMessage::RunRequest { .. }));
     let handled = match synced {
         Ok(()) => handle_message_inner(session, scheduler, outbox, deps, first_settings, message).await,
         Err(error) => Err(error),
@@ -986,7 +991,7 @@ async fn handle_message_inner(
             if interactive.unwrap_or(false) {
                 scheduler.run_interactive(version, Some(target)).await;
             } else {
-                scheduler.run(version, Some(target)).await;
+                scheduler.request_run(version, Some(target));
             }
             Ok(())
         }
@@ -1580,6 +1585,10 @@ mod message_tests {
     /// A workspace session whose `src/main.zig` says `old`, with Auto Run
     /// off and a runner that does nothing.
     async fn harness() -> Harness {
+        harness_with(Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture)).await
+    }
+
+    async fn harness_with(runner: Runner) -> Harness {
         let root = std::env::temp_dir().join(format!("atomis-message-{}", crate::util::random_hex(8)));
         tokio::fs::create_dir_all(root.join("src")).await.unwrap();
         tokio::fs::write(root.join("src/main.zig"), "old").await.unwrap();
@@ -1590,7 +1599,6 @@ mod message_tests {
         let session = Arc::new(session);
         session.refresh_files().await.expect("read the workspace");
         let (outbox, events) = crate::domain::outbox::channel();
-        let runner: Runner = Arc::new(|_, _, _, _, _, _| Box::pin(async { None }) as RunnerFuture);
         let scheduler = RunScheduler::with_runner(Arc::clone(&session), outbox.clone(), runner);
         Harness {
             session,
@@ -1631,6 +1639,73 @@ mod message_tests {
         }
     }
 
+    /// A Run waits for the one before it to end. That one can take its time
+    /// (a build, a program that does not listen), and nothing else waits.
+    #[tokio::test]
+    async fn a_run_that_waits_for_the_one_before_holds_nobody_up() {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ended = Arc::new(tokio::sync::Semaphore::new(0));
+        let runner: Runner = {
+            let (started, ended) = (Arc::clone(&started), Arc::clone(&ended));
+            Arc::new(move |_, _, _, _, _, _| {
+                let (started, ended) = (Arc::clone(&started), Arc::clone(&ended));
+                Box::pin(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // It does not look at its cancellation.
+                    ended.acquire().await.expect("open").forget();
+                    None
+                }) as RunnerFuture
+            })
+        };
+        let runs = |expected: usize| {
+            let started = Arc::clone(&started);
+            async move {
+                for _ in 0..100 {
+                    if started.load(Ordering::SeqCst) == expected {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                panic!("{} runs, and not {expected}", started.load(Ordering::SeqCst));
+            }
+        };
+        let soon = std::time::Duration::from_millis(500);
+        let run = || RuntimeClientMessage::RunRequest {
+            session_id: "test-session".into(),
+            version: 1,
+            reason: crate::protocol::RunReason::Manual,
+            language: None,
+            interactive: None,
+        };
+        let mut h = harness_with(runner).await;
+        h.send(run()).await.unwrap();
+        runs(1).await;
+
+        // The second waits for the first, and a Stop is heard meanwhile.
+        tokio::time::timeout(soon, h.send(run())).await.expect("the message loop waits for the run").unwrap();
+        let lock = h.collab.edit_lock(WORKSPACE).await;
+        assert!(lock.try_lock().is_ok(), "the edits of the workspace wait for the run");
+        let stop = RuntimeClientMessage::RunCancel { session_id: "test-session".into() };
+        tokio::time::timeout(soon, h.send(stop)).await.expect("a Stop waits for the run").unwrap();
+        ended.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1, "it was stopped before it started");
+
+        // Without a Stop it starts, and of two that wait only the last one.
+        h.send(run()).await.unwrap();
+        runs(2).await;
+        h.send(run()).await.unwrap();
+        h.send(run()).await.unwrap();
+        ended.add_permits(1);
+        runs(3).await;
+        ended.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 3);
+        ended.add_permits(10);
+        h.scheduler.close().await;
+        tokio::fs::remove_dir_all(h.root).await.unwrap();
+    }
+
     #[tokio::test]
     async fn repeated_keystrokes_reuse_the_catalog_until_a_peer_advances_it() {
         let mut h = harness().await;
@@ -1644,6 +1719,47 @@ mod message_tests {
         assert!(h.session.current().await.files.iter().any(|f| f.path == "lib.zig" && f.source == "peer"));
         assert_eq!(h.on_disk().await, "abc");
         tokio::fs::remove_dir_all(h.root).await.unwrap();
+    }
+
+    /// The program can put anything where the manifest is, and the socket
+    /// waits for the answer: nothing there may hold it.
+    #[tokio::test]
+    async fn a_manifest_that_is_no_file_is_an_empty_list() {
+        let mut h = harness().await;
+        let manifest = h.root.join("build.zig.zon");
+        let list = || RuntimeClientMessage::DepsList { session_id: "test-session".into() };
+        let count = |events: Vec<ServerEvent>| {
+            events.into_iter().find_map(|event| match event {
+                ServerEvent::DepsCatalog { dependencies, supported: true, .. } => Some(dependencies.len()),
+                _ => None,
+            })
+        };
+        let entry = ".{ .dependencies = .{ .one = .{ .url = \"https://x.org/one.tar.gz\", .hash = \"h\" } } }\n";
+        tokio::fs::write(&manifest, entry).await.unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(1));
+
+        let other = h.root.join("other");
+        std::fs::rename(&manifest, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &manifest).unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(0), "a link is not followed");
+
+        std::fs::remove_file(&manifest).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&manifest).status().unwrap().success());
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), h.send(list())).await;
+        if answered.is_err() {
+            // Lets go of whoever still waits to open it.
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(&manifest);
+        }
+        assert!(answered.is_ok(), "the socket waits for a writer of the pipe");
+        assert_eq!(count(h.drain()), Some(0));
+
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::File::create(&manifest).and_then(|file| file.set_len(1 << 40)).unwrap();
+        h.send(list()).await.unwrap();
+        assert_eq!(count(h.drain()), Some(0));
+        tokio::fs::remove_dir_all(&h.root).await.unwrap();
     }
 
     #[tokio::test]

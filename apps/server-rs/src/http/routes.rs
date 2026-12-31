@@ -39,7 +39,7 @@ pub(crate) async fn doctor_route(
     if !allowed_read(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    Json(json!({ "checks": crate::languages::doctor::run_doctor().await })).into_response()
+    Json(json!({ "checks": crate::languages::doctor::shared_doctor().await })).into_response()
 }
 
 /// Prometheus text format. Guarded like every other read: it says how busy
@@ -518,24 +518,7 @@ pub(crate) async fn ws_lsp_route(
         .get(&language)
         .is_some_and(|support| support.lsp)
     {
-        // Mirror the Node close(1011, …): accept the upgrade, close at once.
-        return upgrade.on_upgrade(move |mut socket| async move {
-            let reason = format!(
-                "{} is required",
-                crate::languages::packs::pack(language)
-                    .lsp
-                    .as_ref()
-                    .map_or("A language server", |check| check.expected)
-            );
-            let _ = socket
-                .send(axum::extract::ws::Message::Close(Some(
-                    axum::extract::ws::CloseFrame {
-                        code: 1011,
-                        reason: reason.into(),
-                    },
-                )))
-                .await;
-        });
+        return upgrade.on_upgrade(move |socket| refuse_language_server(socket, language));
     }
     let upgrade = upgrade
         .max_message_size(MAX_LSP_SOCKET_MESSAGE)
@@ -553,8 +536,21 @@ pub(crate) async fn ws_lsp_route(
                 .await;
             return;
         }
+        // Its version may not have been known when the session began.
+        if !state.sessions.can_start_language_server(language).await {
+            return refuse_language_server(socket, language).await;
+        }
         state.lsp_registry.attach(session, language, socket, attachment).await;
     })
+}
+
+/// Mirrors the Node close(1011, …): accept the upgrade, close at once.
+async fn refuse_language_server(mut socket: axum::extract::ws::WebSocket, language: Language) {
+    let check = crate::languages::packs::pack(language).lsp.as_ref();
+    let reason = format!("{} is required", check.map_or("A language server", |check| check.expected));
+    let _ = socket
+        .send(axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame { code: 1011, reason: reason.into() })))
+        .await;
 }
 
 #[cfg(test)]

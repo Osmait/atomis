@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"go/types"
 	"hash/fnv"
 	"sort"
 	"strings"
@@ -59,6 +60,8 @@ type loopMeta struct {
 	line     int
 	column   int
 	variable string
+	// What the variable is, where the checker knows it.
+	object types.Object
 }
 
 func probeID(uri string, r Range, name string) string {
@@ -105,6 +108,10 @@ type collector struct {
 	// `fmt` and `log` where the file imports the standard ones under
 	// their own names.
 	standard map[string]bool
+	// The calls that end the process, of `os` and `log` as the file
+	// imports them.
+	exits map[string]bool
+	names *names
 }
 
 func (c *collector) active(id string) bool {
@@ -112,6 +119,10 @@ func (c *collector) active(id string) bool {
 }
 
 func (c *collector) recordProbe(ident *ast.Ident, end token.Pos, unsupported string) {
+	// A probe is a use, and the program would run.
+	if unsupported == "" && c.names.unused[ident.Pos()] {
+		unsupported = "declared and not used"
+	}
 	r := spanRange(c.fset, ident.Pos(), ident.End())
 	id := probeID(c.uri, r, ident.Name)
 	probe := Probe{
@@ -191,6 +202,11 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 		if !ok {
 			return
 		}
+		if pkg.Obj == nil && c.exits[pkg.Name+"."+selector.Sel.Name] {
+			// No defer runs after it, main's flush neither.
+			c.insertions = append(c.insertions, insertion{offset: c.fset.Position(node.Pos()).Offset, text: "__atomis_flush(); "})
+			return
+		}
 		fd, ok := logTargets[pkg.Name+"."+selector.Sel.Name]
 		if !ok {
 			return
@@ -199,6 +215,10 @@ func (c *collector) visitStmt(stmt ast.Stmt) {
 		var loop *loopMeta
 		if len(c.loops) > 0 && c.loops[len(c.loops)-1].variable != "" {
 			loop = &c.loops[len(c.loops)-1]
+			// After `i := "shadow"` the name is another variable.
+			if !c.names.reads(loop.variable, node.Pos(), loop.object) || c.names.isUnused(loop.object) {
+				loop = nil
+			}
 		}
 		if c.markedPrint(call, selector, pkg, fd, position, loop) {
 			return
@@ -329,6 +349,24 @@ func standardPrintImports(file *ast.File) map[string]bool {
 	return names
 }
 
+func exitCalls(file *ast.File) map[string]bool {
+	calls := map[string]bool{}
+	for _, spec := range file.Imports {
+		path := strings.Trim(spec.Path.Value, "`\"")
+		name := path
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		switch path {
+		case "os":
+			calls[name+".Exit"] = true
+		case "log":
+			calls[name+".Fatal"], calls[name+".Fatalf"], calls[name+".Fatalln"] = true, true, true
+		}
+	}
+	return calls
+}
+
 func importedNames(file *ast.File) map[string]bool {
 	names := map[string]bool{}
 	for _, spec := range file.Imports {
@@ -346,7 +384,7 @@ func importedNames(file *ast.File) map[string]bool {
 // unary operators, parentheses, selectors and indexing down to a plain
 // name — `queue` in `queue.items[0] != nil`. A call, a builtin, a type or
 // a package gives none: only a name that can be a variable is passed on.
-func (c *collector) conditionVariable(expr ast.Expr, declared map[string]bool) string {
+func (c *collector) conditionVariable(expr ast.Expr, declared map[string]bool) *ast.Ident {
 	for {
 		switch typed := expr.(type) {
 		case *ast.ParenExpr:
@@ -363,17 +401,26 @@ func (c *collector) conditionVariable(expr ast.Expr, declared map[string]bool) s
 			expr = typed.X
 		case *ast.Ident:
 			// The loop's own `max := 2` shadows the builtin: a variable.
-			if declared[typed.Name] {
-				return typed.Name
+			if !declared[typed.Name] && (predeclared[typed.Name] || c.packages[typed.Name]) {
+				return nil
 			}
-			if predeclared[typed.Name] || c.packages[typed.Name] {
-				return ""
-			}
-			return typed.Name
+			return typed
 		default:
-			return ""
+			return nil
 		}
 	}
+}
+
+func (c *collector) walkLoop(node ast.Node, start token.Pos, variable *ast.Ident) {
+	position := c.fset.Position(start)
+	loop := loopMeta{line: position.Line, column: position.Column}
+	if variable != nil {
+		loop.variable = variable.Name
+		loop.object = c.names.object(variable)
+	}
+	c.loops = append(c.loops, loop)
+	c.walkChildren(node)
+	c.loops = c.loops[:len(c.loops)-1]
 }
 
 func (c *collector) walk(node ast.Node) {
@@ -412,26 +459,20 @@ func (c *collector) walk(node ast.Node) {
 
 	switch typed := node.(type) {
 	case *ast.ForStmt:
-		position := c.fset.Position(typed.For)
-		variable := ""
+		var variable *ast.Ident
 		if typed.Cond != nil {
 			variable = c.conditionVariable(typed.Cond, initNames(typed.Init))
 		}
-		c.loops = append(c.loops, loopMeta{position.Line, position.Column, variable})
-		c.walkChildren(node)
-		c.loops = c.loops[:len(c.loops)-1]
+		c.walkLoop(node, typed.For, variable)
 		return
 	case *ast.RangeStmt:
-		position := c.fset.Position(typed.For)
-		variable := ""
+		var variable *ast.Ident
 		if key, ok := typed.Key.(*ast.Ident); ok && key.Name != "_" {
-			variable = key.Name
+			variable = key
 		} else if value, ok := typed.Value.(*ast.Ident); ok && value.Name != "_" {
-			variable = value.Name
+			variable = value
 		}
-		c.loops = append(c.loops, loopMeta{position.Line, position.Column, variable})
-		c.walkChildren(node)
-		c.loops = c.loops[:len(c.loops)-1]
+		c.walkLoop(node, typed.For, variable)
 		return
 	}
 
@@ -459,7 +500,7 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 	// naming `__atomis_log` turned the whole file's instrumentation off.
 	// The flush is generated right after main's opening brace.
 	for _, form := range []string{
-		"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();",
+		"; __atomis_probe(\"", "; __atomis_log(", "; __atomis_log_loop(", "{ defer __atomis_flush();", "__atomis_flush(); ",
 		"__atomis_print(1, ", "__atomis_print_loop(1, ", "__atomis_logline(", "__atomis_logline_loop(",
 	} {
 		if strings.Contains(source, form) {
@@ -501,6 +542,8 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 		initStmts:   map[ast.Stmt]bool{},
 		packages:    importedNames(file),
 		standard:    standardPrintImports(file),
+		exits:       exitCalls(file),
+		names:       namesOf(fset, file),
 	}
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -517,23 +560,33 @@ func Instrument(source string, uri string, autoInspect bool, manualIDs []string,
 			})
 		}
 	}
-	// Back to front, so an edit never moves the offsets of the ones left.
-	// At one offset, a replacement goes first, then the insertions in the
-	// order they were made: each lands before the text already there
-	// (main's flush before a print rewritten right after its brace).
+	// In one pass from the start: one at a time, each moved the rest of the
+	// file. At one offset, the last insertion that was made goes first (a
+	// print rewritten right after main's brace, then main's flush), and
+	// what replaces the source goes after all of them.
+	for left, right := 0, len(c.insertions)-1; left < right; left, right = left+1, right-1 {
+		c.insertions[left], c.insertions[right] = c.insertions[right], c.insertions[left]
+	}
 	sort.SliceStable(c.insertions, func(a, b int) bool {
 		left, right := c.insertions[a], c.insertions[b]
 		if left.offset != right.offset {
-			return left.offset > right.offset
+			return left.offset < right.offset
 		}
-		return left.remove > right.remove
+		return left.remove < right.remove
 	})
-	generated := source
+	var out strings.Builder
+	out.Grow(len(source) + 100*len(c.insertions))
+	done := 0
 	for _, item := range c.insertions {
-		if item.offset+item.remove <= len(generated) {
-			generated = generated[:item.offset] + item.text + generated[item.offset+item.remove:]
+		if item.offset < done || item.offset+item.remove > len(source) {
+			continue
 		}
+		out.WriteString(source[done:item.offset])
+		out.WriteString(item.text)
+		done = item.offset + item.remove
 	}
+	out.WriteString(source[done:])
+	generated := out.String()
 	if strings.Count(source, "\n") != strings.Count(generated, "\n") {
 		return Output{
 			ParseDiagnostics: []ParseDiagnostic{{

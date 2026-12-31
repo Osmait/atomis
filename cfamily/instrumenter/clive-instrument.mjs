@@ -1,13 +1,19 @@
 // clive-instrument: the Atomis source instrumenter for C and C++. Parses
-// the file with clang's JSON AST dump using EMPTY STUBS for system includes
-// (only the syntactic shape is needed, and clang's recovery keeps VarDecls
-// with names and byte offsets even when types are unknown), then splices
-// probe/log calls into the ORIGINAL text preserving the newline count. The
+// the file with clang's JSON AST dump, then splices probe/log calls into the
+// ORIGINAL text preserving the newline count.
+//
+// The system headers come from a precompiled header that the server makes
+// (`--pch`): clang writes only what is not in it, so the dump stays small
+// and every type is known. Without one they are EMPTY STUBS. Then clang's
+// recovery keeps many VarDecls with their names and byte offsets, but not
+// `size_t n = 3;` nor a `for` over a std::vector, and prints to std::cout
+// are found in the text. The
 // probe runtime is injected at compile time with `-include`, so user files
 // never gain imports. Parse diagnostics are left to the real compile step,
 // which sees the true headers.
 import { spawnSync } from "node:child_process";
 import {
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -62,6 +68,46 @@ export function charArrayType(qualType) {
 		: undefined;
 }
 
+const newlines = (text) => (text.match(/\n/g) ?? []).length;
+
+/** What a name can be to have a value that a marker can show. */
+const VARIABLE_KINDS = new Set(["VarDecl", "ParmVarDecl", "BindingDecl"]);
+
+/** The nodes whose first child is their leftmost operand. */
+const LEFTMOST_KINDS = new Set([
+	"ParenExpr",
+	"ImplicitCastExpr",
+	"CStyleCastExpr",
+	"UnaryOperator",
+	"BinaryOperator",
+	"CompoundAssignOperator",
+	"MemberExpr",
+	"ArraySubscriptExpr",
+	"ExprWithCleanups",
+	"MaterializeTemporaryExpr",
+]);
+
+/** The parts of a node that are written in the file. clang adds copies: a
+ * template once more for each set of types that it is used with, and a
+ * lambda once more as the class of its closure (inside of the expression,
+ * or beside the variable). A probe of a copy goes to the same place as the
+ * one of the original, which then has its value taken several times for
+ * each pass. */
+function writtenChildren(node) {
+	const children = (node?.inner ?? []).filter(
+		(child) => !child?.definitionData?.isLambda,
+	);
+	if (!node?.kind) return children;
+	if (node.kind !== "FunctionTemplateDecl" && node.kind !== "ClassTemplateDecl")
+		return children;
+	const pattern = children.findIndex((child) =>
+		/^(?:Function|CXXMethod|CXXConstructor|CXXDestructor|CXXConversion|CXXDeductionGuide|CXXRecord)Decl$/.test(
+			child?.kind ?? "",
+		),
+	);
+	return pattern < 0 ? children : children.slice(0, pattern + 1);
+}
+
 function makeStubs(source) {
 	const stubDir = mkdtempSync(join(tmpdir(), "atomis-stubs-"));
 	for (const match of source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)) {
@@ -74,12 +120,94 @@ function makeStubs(source) {
 	return stubDir;
 }
 
+/** How the server compiles every program: clang refuses a precompiled
+ * header that was built with another one. As `thread_args` of run.rs. */
+export const THREAD_ARGS = process.platform === "linux" ? ["-pthread"] : [];
+
+/** clang's tree of a file, or undefined when it gave none. */
+function dumpTree(inputPath, lang, headers) {
+	const cpp = lang === "cpp";
+	const result = spawnSync(
+		cpp ? "clang++" : "clang",
+		[
+			"-x",
+			cpp ? "c++" : "c",
+			`-std=${cpp ? "c++20" : "gnu17"}`,
+			...headers,
+			"-Wno-everything",
+			"-ferror-limit=0",
+			"-fsyntax-only",
+			"-Xclang",
+			"-ast-dump=json",
+			inputPath,
+		],
+		{
+			cwd: dirname(inputPath),
+			encoding: "utf8",
+			maxBuffer: 128 * 1024 * 1024,
+		},
+	);
+	try {
+		return { dump: JSON.parse(result.stdout), stderr: result.stderr };
+	} catch {
+		return { stderr: result.stderr ?? "" };
+	}
+}
+
+/** The tree with the real headers of `pch`, or with stubs: `real` tells. */
+function parse(source, { inputPath, lang, pch }) {
+	if (pch && existsSync(pch)) {
+		const { dump, stderr } = dumpTree(inputPath, lang, [...THREAD_ARGS, "-include-pch", pch]);
+		if (dump) return { dump, real: true };
+		// A header of the system changed under it. Without its stamp the
+		// server makes it again for the next run.
+		if (/PCH file|precompiled (header|file)/.test(stderr))
+			rmSync(`${pch}.toolchain`, { force: true });
+	}
+	const stubDir = makeStubs(source);
+	try {
+		const stubs = ["-nostdinc", "-nostdinc++", "-isystem", stubDir];
+		return { dump: dumpTree(inputPath, lang, stubs).dump, real: false };
+	} finally {
+		rmSync(stubDir, { recursive: true, force: true });
+	}
+}
+
+/** The children of a node that are statements of their own, with a `;` of
+ * their own at the end: the ones of a block, and the body of an `if`, a
+ * loop or a label that has no block. */
+function ownStatements(node) {
+	const children = node.inner ?? [];
+	switch (node.kind) {
+		case "CompoundStmt":
+			return children;
+		case "IfStmt":
+			return children.slice(1 + Number(node.hasInit ?? false) + Number(node.hasVar ?? false));
+		case "DoStmt":
+			return children.slice(0, 1);
+		case "ForStmt":
+		case "WhileStmt":
+		case "CXXForRangeStmt":
+		case "CaseStmt":
+		case "DefaultStmt":
+		case "LabelStmt":
+		case "AttributedStmt":
+			return children.slice(-1);
+		default:
+			return [];
+	}
+}
+
+/** The nodes in which a declaration is still there after its statement. */
+const DECLARING_KINDS = new Set(["CompoundStmt", "CaseStmt", "DefaultStmt", "LabelStmt"]);
+
 export function instrument(source, options) {
 	const { inputPath, uri, lang, autoInspect, manualIds, fileId } = options;
 	// Exact generated forms only: merely mentioning the runtime in a comment
 	// must not silently turn instrumentation off.
 	if (
 		source.includes(' __atomis_probe("') ||
+		source.includes(' __atomis_probe_ref("') ||
 		source.includes(' __atomis_probe_array("') ||
 		source.includes(' __atomis_probe_chars("') ||
 		source.includes(", __atomis_log(") ||
@@ -95,46 +223,14 @@ export function instrument(source, options) {
 	const byteSlice = (begin, end) =>
 		sourceBytes.subarray(begin, end).toString("utf8");
 
-	const stubDir = makeStubs(source);
-	let dump;
-	try {
-		const clang = lang === "cpp" ? "clang++" : "clang";
-		const result = spawnSync(
-			clang,
-			[
-				"-x",
-				lang === "cpp" ? "c++" : "c",
-				`-std=${lang === "cpp" ? "c++20" : "gnu17"}`,
-				"-nostdinc",
-				"-nostdinc++",
-				"-isystem",
-				stubDir,
-				"-Wno-everything",
-				"-fsyntax-only",
-				"-Xclang",
-				"-ast-dump=json",
-				inputPath,
-			],
-			{
-				cwd: dirname(inputPath),
-				encoding: "utf8",
-				maxBuffer: 128 * 1024 * 1024,
-			},
-		);
-		try {
-			dump = JSON.parse(result.stdout);
-		} catch {
-			// Unparseable source: run without probes; the real compile reports.
-			return { generated: source, probes: [] };
-		}
-	} finally {
-		rmSync(stubDir, { recursive: true, force: true });
-	}
+	const { dump, real } = parse(source, options);
+	// Unparseable source: run without probes; the real compile reports.
+	if (!dump) return { generated: source, probes: [] };
 	resolveLocations(dump);
 
 	// Names the program gives its own meaning to: a print rewritten to the
-	// runtime's must be the library's. System headers are empty stubs here,
-	// so every declaration clang reports came from the program.
+	// runtime's must be the library's. System headers are precompiled or
+	// empty stubs, so every declaration clang reports came from the program.
 	const programNames = programDeclaredNames(dump);
 	for (const match of source.matchAll(/^[ \t]*#[ \t]*define[ \t]+(\w+)/gm))
 		programNames.add(match[1]);
@@ -143,9 +239,9 @@ export function instrument(source, options) {
 	const insertions = [];
 	const loops = [];
 	const loopRanges = [];
-	const markedLines = new Set();
 	const markedStatements = new Set();
 	const skipDeclStmts = new Set();
+	const headerDecls = new Set();
 	const state = { file: "", line: 0 };
 	// Inside a constexpr/consteval function (or a lambda declared so): the
 	// runtime does I/O, and a call to it there turns a valid constant
@@ -159,28 +255,37 @@ export function instrument(source, options) {
 		if (typeof spot.line === "number") state.line = spot.line;
 		return spot;
 	};
-	const inInput = () =>
-		state.file === inputPath || state.file.endsWith(`/${options.inputName}`);
+	const inInput = () => state.file === inputPath;
 
 	const sourceLineOf = () => state.line;
 
+	const probed = new Set();
 	const recordProbe = (varDecl, statementEnd, reason) => {
 		const loc = track(varDecl.loc) ?? {};
+		if (probed.has(loc.offset)) return;
+		probed.add(loc.offset);
 		const line = sourceLineOf();
 		const column = typeof loc.col === "number" ? loc.col : 1;
 		const startByte = typeof loc.offset === "number" ? loc.offset : 0;
 		const name = varDecl.name;
 		const endByte = startByte + name.length;
 		const id = probeId(uri, startByte, endByte, name);
-		const active =
-			!reason && (autoInspect || manualIds.includes(id));
 		// A type from a stubbed header is unknown to this pass: clang marks
 		// the declaration invalid and recovers its type as `int`, so a
 		// `pthread_mutex_t[2]` would look like an `int[2]`.
 		const typed = lang === "c" && !varDecl.isInvalid;
-		const arrayType = typed
-			? scalarArrayType(varDecl.type?.qualType)
-			: undefined;
+		const written = varDecl.type?.qualType;
+		// With the real headers a `uint8_t[4]` is one too. Not in a register:
+		// such an array has no address.
+		const arrayType =
+			typed && varDecl.storageClass !== "register"
+				? (scalarArrayType(written) ??
+					(real && /^[^()*[\]]+\[\d+\]$/.test(written) ? written : undefined))
+				: undefined;
+		if (typed && !arrayType && varDecl.storageClass === "register" && /\]$/.test(written))
+			reason ??= "no address";
+		const active = !reason && (autoInspect || manualIds.includes(id));
+		const probe = lang === "cpp" && /&$/.test(written ?? "") ? "__atomis_probe_ref" : "__atomis_probe";
 		// A typedef'd buffer (`typedef char name_t[8]`) is still a char
 		// array; it keeps its own name in the preview.
 		const charsType =
@@ -191,11 +296,11 @@ export function instrument(source, options) {
 		if (active)
 			insertions.push({
 				offset: statementEnd,
-				text: arrayType
-					? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
-					: charsType
-						? ` __atomis_probe_chars("${id}", ${line}, ${column}, "${name}", "${charsType}", ${name});`
-						: ` __atomis_probe("${id}", ${line}, ${column}, "${name}", ${name});`,
+				text: charsType
+					? ` __atomis_probe_chars("${id}", ${line}, ${column}, "${name}", "${charsType}", ${name});`
+					: arrayType
+						? ` __atomis_probe_array("${id}", ${line}, ${column}, "${name}", "${arrayType}", ${name});`
+						: ` ${probe}("${id}", ${line}, ${column}, "${name}", ${name});`,
 			});
 		probes.push({
 			probeId: id,
@@ -239,25 +344,60 @@ export function instrument(source, options) {
 		};
 	};
 
-	const firstDeclRefName = (node) => {
-		if (node?.kind === "DeclRefExpr" && node.referencedDecl?.name)
-			return node.referencedDecl.name;
-		for (const child of node?.inner ?? []) {
-			const found = firstDeclRefName(child);
-			if (found) return found;
+	// The variable a loop's header is about: the leftmost operand, through
+	// casts, unary operators, members and indexing down to a plain name —
+	// `queue` in `queue.left > 0`, as in the other languages. The first name
+	// anywhere used to be taken: the `j` of a loop inside a `do` body, which
+	// is not in scope at the print, or a function, which has no value. A
+	// call gives none, nor does a name the header writes with its namespace,
+	// which on its own is no name at all.
+	const conditionVariable = (expression) => {
+		let node = expression;
+		while (node?.kind && node.kind !== "DeclRefExpr") {
+			if (node.kind === "CXXOperatorCallExpr") node = node.inner?.[1];
+			else if (LEFTMOST_KINDS.has(node.kind)) node = node.inner?.[0];
+			else return "";
 		}
-		return "";
+		const { kind, name } = node?.referencedDecl ?? {};
+		const { begin, end } = node?.range ?? {};
+		if (!name || !VARIABLE_KINDS.has(kind)) return "";
+		if (begin?.expansionLoc || typeof begin?.offset !== "number") return "";
+		return byteSlice(begin.offset, end.offset + (end.tokLen ?? 0)) === name ? name : "";
 	};
+
+	// Where each loop keeps what its passes change. clang writes `{}` for a
+	// part that is not there.
+	const headerVariable = (node) => {
+		const parts = node.inner ?? [];
+		if (node.kind === "DoStmt") return conditionVariable(parts[1]);
+		if (node.kind === "WhileStmt") return conditionVariable(parts[0]);
+		if (node.kind !== "ForStmt") return "";
+		const [init, , condition, increment] = parts;
+		return (
+			conditionVariable(init) ||
+			conditionVariable(condition) ||
+			conditionVariable(increment)
+		);
+	};
+
+	// The last statement of `({ … })` is its value, and a marker after it
+	// would be the value then.
+	const valueStatements = new Set();
 
 	const visit = (node, parent) => {
 		if (!node || typeof node !== "object" || !node.kind) {
 			track(node?.loc);
-			for (const child of node?.inner ?? []) visit(child, parent);
+			for (const child of writtenChildren(node)) visit(child, parent);
 			return;
 		}
 		const range = rangeOf(node);
 		track(node.loc);
 		const inMain = inInput();
+
+		if (node.kind === "StmtExpr") {
+			const value = node.inner?.[0]?.inner?.at(-1);
+			if (value) valueStatements.add(value);
+		}
 
 		if (node.kind === "IfStmt" || node.kind === "SwitchStmt") {
 			// C++17 `if (init; cond)` / `switch (init; cond)`: the DeclStmt
@@ -284,7 +424,7 @@ export function instrument(source, options) {
 				typeof bodyBegin === "number" &&
 				/\bconst(?:expr|eval)\b/.test(byteSlice(range.begin, bodyBegin));
 			if (constLambda) constDepth += 1;
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			if (constLambda) constDepth -= 1;
 			loops.length = depth;
 			return;
@@ -292,13 +432,12 @@ export function instrument(source, options) {
 
 		if (
 			node.constexpr === true &&
-			!parent?.definitionData?.isLambda &&
 			/^(?:Function|CXXMethod|CXXConstructor|CXXDestructor|CXXConversion)Decl$/.test(
 				node.kind,
 			)
 		) {
 			constDepth += 1;
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			constDepth -= 1;
 			return;
 		}
@@ -313,6 +452,7 @@ export function instrument(source, options) {
 			for (const child of node.inner ?? []) {
 				if (child?.kind !== "DeclStmt") continue;
 				skipDeclStmts.add(child);
+				for (const inner of child.inner ?? []) headerDecls.add(inner);
 				// clang's implicit __range1/__begin1/__end1 are not names the
 				// user can write: referencing one does not compile.
 				const decl = (child.inner ?? []).find(
@@ -329,10 +469,9 @@ export function instrument(source, options) {
 			}
 			// A range-for's own variable is declared after any init-statement
 			// (`for (int i = 0; auto x : v)`); it is the one each pass changes.
-			let variable =
-				(node.kind === "CXXForRangeStmt" ? names.at(-1) : names[0]) ?? "";
-			if (!variable && node.kind !== "CXXForRangeStmt")
-				variable = firstDeclRefName(node.inner?.[0]);
+			const variable =
+				(node.kind === "CXXForRangeStmt" ? names.at(-1) : names[0]) ??
+				headerVariable(node);
 			const meta = {
 				line: range?.beginLine ?? sourceLineOf(),
 				column: range?.beginCol ?? 1,
@@ -340,36 +479,55 @@ export function instrument(source, options) {
 			};
 			loops.push(meta);
 			if (inMain && range)
-				loopRanges.push({
-					...meta,
-					beginLine: meta.line,
-					endLine: sourceLineOf(),
-				});
-			for (const child of node.inner ?? []) visit(child, node);
+				loopRanges.push({ ...meta, begin: range.begin, end: range.end });
+			for (const child of writtenChildren(node)) visit(child, node);
 			loops.pop();
 			return;
 		}
+
+		// A name declared again inside the loop is not the loop's any more,
+		// up to the end of its block.
+		if (node.kind === "CompoundStmt") {
+			const loop = loops.at(-1);
+			const variable = loop?.variable;
+			for (const child of writtenChildren(node)) visit(child, node);
+			if (loop) loop.variable = variable;
+			return;
+		}
+		if (
+			node.kind.endsWith("Decl") &&
+			node.name &&
+			node.name === loops.at(-1)?.variable &&
+			!headerDecls.has(node) &&
+			!headerDecls.has(parent)
+		)
+			loops.at(-1).variable = "";
 
 		if (
 			node.kind === "DeclStmt" &&
 			inMain &&
 			range &&
-			!range.macro &&
+			// Its type may be a macro (`bool` of <stdbool.h>): only the
+			// name and the end have to be written here.
+			!node.range.end.expansionLoc &&
+			DECLARING_KINDS.has(parent?.kind) &&
+			// Where clang only guesses what a statement is, its end may be
+			// in the middle of it.
+			byteSlice(range.end - 1, range.end) === ";" &&
 			!skipDeclStmts.has(node)
 		) {
 			const varDecls = (node.inner ?? []).filter(
 				(child) => child?.kind === "VarDecl",
 			);
-			if (varDecls.length === 1 && varDecls[0].name) {
+			if (varDecls.some((decl) => decl.loc?.expansionLoc)) {
+				// `DECL(count);`
+			} else if (varDecls.length === 1 && varDecls[0].name) {
 				// clang ≤18 drops the recovered initializer of an unknown-type
 				// VarDecl from the JSON dump entirely (newer clangs keep a
 				// RecoveryExpr and the init marker), so fall back to the
 				// statement text to tell `T x = …;` from `T x;` — including
 				// C++ direct-initialization `Foo x(5);`.
-				const statementText = byteSlice(range.begin, range.end);
-				const afterName = statementText.slice(
-					statementText.indexOf(varDecls[0].name),
-				);
+				const afterName = byteSlice(varDecls[0].loc?.offset ?? range.begin, range.end);
 				const initialized =
 					varDecls[0].init !== undefined || /[={(]/.test(afterName);
 				if (constDepth > 0)
@@ -386,10 +544,12 @@ export function instrument(source, options) {
 		}
 
 		if (
-			parent?.kind === "CompoundStmt" &&
+			parent &&
+			ownStatements(parent).includes(node) &&
+			!valueStatements.has(node) &&
 			// A comma marker can only extend an expression, never a control
 			// statement (e.g. a try/catch containing cout/cerr further inside).
-			(node.kind.endsWith("Expr") || node.kind.endsWith("Operator")) &&
+			/(?:Expr|Operator|ExprWithCleanups)$/.test(node.kind) &&
 			inMain &&
 			range &&
 			!range.macro &&
@@ -402,12 +562,11 @@ export function instrument(source, options) {
 			else if (/\bcout\b|\bprintf\s*\(|\bputs\s*\(/.test(text)) fd = 1;
 			const held = heldPrint(text, programNames);
 			if (held) fd = held.fd;
-			// clang dumps a lambda's body twice (under the LambdaExpr and
-			// under its closure class): one marker per statement, and a held
-			// print's lock released once.
+			// `std::cout.rdbuf(…)` prints nothing, and what a marker does to
+			// the stream may not be done before the next such call.
+			else if (/^(?:std\s*::\s*)?c(?:out|err)\s*\.\s*(?!(?:write|put)\b)/.test(text)) fd = 0;
 			if (fd && !markedStatements.has(range.begin)) {
 				markedStatements.add(range.begin);
-				markedLines.add(range.beginLine);
 				const enclosing = loops.at(-1);
 				const suffix = held ? "_held" : "";
 				const marker =
@@ -426,45 +585,34 @@ export function instrument(source, options) {
 			}
 		}
 
-		for (const child of node.inner ?? []) visit(child, node);
+		for (const child of writtenChildren(node)) visit(child, node);
 	};
 	visit(dump, undefined);
 
 	// Statements built on stream objects from stubbed headers (std::cout,
-	// std::cerr) vanish from the recovered AST, so single-line stream
-	// statements are matched textually and get their marker via the same
-	// comma-operator insertion before the closing semicolon. Byte offsets,
-	// like everything else, and never inside a raw string or a comment —
-	// splicing there rewrites the user's DATA, not their code.
-	{
-		const unsafe = linesInsideStringsOrComments(source);
-		const lines = source.split("\n");
-		let byteOffset = 0;
-		for (const [index, lineText] of lines.entries()) {
-			const lineNumber = index + 1;
-			const lineBytes = Buffer.byteLength(lineText, "utf8");
-			const match =
-				/^(\s*)(?:std\s*::\s*)?(cout|cerr)\s*<<.*;\s*$/.exec(lineText);
-			if (match && !markedLines.has(lineNumber) && !unsafe.has(lineNumber)) {
-				const fd = match[2] === "cerr" ? 2 : 1;
-				const semicolon = lineText.lastIndexOf(";");
-				const semicolonByte = Buffer.byteLength(
-					lineText.slice(0, semicolon),
-					"utf8",
-				);
-				const enclosing = loopRanges
-					.filter(
-						(loop) =>
-							loop.beginLine <= lineNumber && loop.endLine >= lineNumber,
-					)
-					.at(-1);
-				const marker = enclosing?.variable
-					? `, __atomis_log_loop(${fd}, ${fileId}, ${lineNumber}, ${(match[1]?.length ?? 0) + 1}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
-					: `, __atomis_log(${fd}, ${fileId}, ${lineNumber}, ${(match[1]?.length ?? 0) + 1})`;
-				insertions.push({ offset: byteOffset + semicolonByte, text: marker });
-			}
-			byteOffset += lineBytes + 1;
-		}
+	// std::cerr) vanish from the recovered AST, so they are found in the text
+	// and get their marker via the same comma operator, before the semicolon
+	// that ends them.
+	const byteAt = byteOffsets(source);
+	for (const found of real ? [] : streamStatements(source)) {
+		if (!found.qualified && programNames.has(found.name)) continue;
+		const { byte: begin, line, column } = byteAt(found.begin);
+		if (markedStatements.has(begin)) continue;
+		const end = begin + Buffer.byteLength(source.slice(found.begin, found.end), "utf8");
+		// The loop's variable is only a name here when the loop is in the
+		// same function: a lambda or a local class between the two has not
+		// captured it.
+		const inScope = begin - Buffer.byteLength(source.slice(found.scope, found.begin), "utf8");
+		const enclosing = loopRanges
+			.filter((loop) => loop.begin <= begin && loop.end >= end && loop.begin >= inScope)
+			.at(-1);
+		const fd = found.name === "cerr" ? 2 : 1;
+		insertions.push({
+			offset: end,
+			text: enclosing?.variable
+				? `, __atomis_log_loop(${fd}, ${fileId}, ${line}, ${column}, ${enclosing.line}, ${enclosing.column}, "${enclosing.variable}", ${enclosing.variable})`
+				: `, __atomis_log(${fd}, ${fileId}, ${line}, ${column})`,
+		});
 	}
 
 	// From the end back; at one offset the later text is spliced first and
@@ -474,16 +622,15 @@ export function instrument(source, options) {
 			right.offset - left.offset ||
 			Number(right.first ?? false) - Number(left.first ?? false),
 	);
-	let generatedBytes = sourceBytes;
-	for (const item of insertions)
-		if (item.offset <= generatedBytes.length)
-			generatedBytes = Buffer.concat([
-				generatedBytes.subarray(0, item.offset),
-				Buffer.from(item.text, "utf8"),
-				generatedBytes.subarray(item.offset),
-			]);
-	const generated = generatedBytes.toString("utf8");
-	const newlines = (text) => (text.match(/\n/g) ?? []).length;
+	const pieces = [];
+	let at = 0;
+	for (const item of insertions.reverse()) {
+		if (item.offset > sourceBytes.length) continue;
+		pieces.push(sourceBytes.subarray(at, item.offset), Buffer.from(item.text, "utf8"));
+		at = item.offset;
+	}
+	pieces.push(sourceBytes.subarray(at));
+	const generated = Buffer.concat(pieces).toString("utf8");
 	if (newlines(source) !== newlines(generated))
 		return { generated: source, probes: [] };
 	return { generated, probes };
@@ -572,113 +719,164 @@ export function heldPrint(text, programNames = new Set()) {
 	return { name: match[1], fd: HELD_STREAMS[stream[1]] };
 }
 
-/** The index of the parenthesis closing the one at `open`, skipping string
- * and character literals (raw strings too) and comments; -1 if none. */
+/** The index of the last character of the literal (raw strings too) or the
+ * comment that starts at `index`; `index` itself when none does, and -1 when
+ * it never ends. The `'` of `1'000` separates digits and starts nothing. */
+function skipLiteral(text, index) {
+	const char = text[index];
+	if (char === "/" && text[index + 1] === "/") {
+		const end = text.indexOf("\n", index);
+		return end < 0 ? text.length - 1 : end;
+	}
+	if (char === "/" && text[index + 1] === "*") {
+		const end = text.indexOf("*/", index + 2);
+		return end < 0 ? -1 : end + 1;
+	}
+	if (char !== '"' && char !== "'") return index;
+	if (char === "'" && /(?:^|[^\w'])\d[\w.']*$/.test(text.slice(Math.max(0, index - 64), index)))
+		return index;
+	const raw =
+		char === '"' && text[index - 1] === "R"
+			? /^"([^ ()\\\t\v\f\n]{0,16})\(/.exec(text.slice(index, index + 20))
+			: null;
+	if (raw) {
+		const end = text.indexOf(`)${raw[1]}"`, index + raw[0].length);
+		return end < 0 ? -1 : end + raw[1].length + 1;
+	}
+	for (let at = index + 1; at < text.length; at++) {
+		if (text[at] === "\\") at += 1;
+		else if (text[at] === char) return at;
+	}
+	return -1;
+}
+
+/** The index of the parenthesis closing the one at `open`; -1 if none. */
 function closingParen(text, open) {
 	let depth = 0;
 	for (let index = open; index < text.length; index++) {
-		const char = text[index];
-		if (char === "(") depth += 1;
-		else if (char === ")") {
+		if (text[index] === "(") depth += 1;
+		else if (text[index] === ")") {
 			depth -= 1;
 			if (depth === 0) return index;
-		} else if (text.startsWith("//", index)) {
-			const end = text.indexOf("\n", index);
-			if (end < 0) return -1;
-			index = end;
-		} else if (text.startsWith("/*", index)) {
-			const end = text.indexOf("*/", index + 2);
-			if (end < 0) return -1;
-			index = end + 1;
-		} else if (char === '"' || char === "'") {
-			const raw =
-				char === '"' && text[index - 1] === "R"
-					? /^"([^ ()\\\t\v\f\n]{0,16})\(/.exec(text.slice(index))
-					: null;
-			if (raw) {
-				const end = text.indexOf(`)${raw[1]}"`, index + raw[0].length);
-				if (end < 0) return -1;
-				index = end + raw[1].length + 1;
-				continue;
-			}
-			index += 1;
-			while (index < text.length && text[index] !== char) {
-				if (text[index] === "\\") index += 1;
-				index += 1;
-			}
-			if (index >= text.length) return -1;
+		} else {
+			index = skipLiteral(text, index);
+			if (index < 0) return -1;
 		}
 	}
 	return -1;
 }
 
-// Which lines BEGIN inside a raw string, a regular string that a line
-// continuation carried over, a block comment, or a `#define` continued from
-// the line before. The textual cout pass must not touch those: `std::cout <<
-// x;` inside R"( … )" is content, and inside a macro body it would be
-// spliced into every expansion.
-function linesInsideStringsOrComments(source) {
-	const unsafe = new Set();
-	let line = 1;
-	let mode = "code"; // code | block_comment | line_comment | string | char | raw
-	let rawDelimiter = "";
+/** The index of the semicolon that ends the statement at `begin`; -1 when a
+ * bracket it did not open closes first. */
+function statementEnd(text, begin) {
+	let depth = 0;
+	for (let index = begin; index < text.length; index++) {
+		const char = text[index];
+		if (char === ";" && depth === 0) return index;
+		if ("([{".includes(char)) depth += 1;
+		else if (")]}".includes(char)) {
+			depth -= 1;
+			if (depth < 0) return -1;
+		} else {
+			index = skipLiteral(text, index);
+			if (index < 0) return -1;
+		}
+	}
+	return -1;
+}
+
+/** Turns indexes of the text, each past the one before, into clang's terms:
+ * the byte of the file, the line, and the column in bytes. */
+function byteOffsets(source) {
+	let [at, byte, line, lineByte] = [0, 0, 1, 0];
+	return (index) => {
+		const between = source.slice(at, index);
+		const newline = between.lastIndexOf("\n");
+		if (newline >= 0) {
+			line += newlines(between);
+			lineByte = byte + Buffer.byteLength(between.slice(0, newline + 1), "utf8");
+		}
+		byte += Buffer.byteLength(between, "utf8");
+		at = index;
+		return { byte, line, column: byte - lineByte + 1 };
+	};
+}
+
+/** What may come before a statement: another one, a block, a label or the
+ * header of an `if` or a loop. After anything else (`return`, `=`, `,`) the
+ * text is a part of a statement. */
+const BEFORE_STATEMENT = new Set(["", ";", "{", "}", ")", ":", "else", "do"]);
+const BEFORE_BLOCK = new Set(["", ";", "{", "}", ":", "else", "do", "try"]);
+
+/** The statements of the text that begin with `cout <<` or `cerr <<`. One in
+ * a string, a comment or a `#define` is the program's data, not its code.
+ * `scope` is where the innermost lambda or class around it opens, or 0. */
+export function streamStatements(source) {
+	const found = [];
+	const scopes = [];
+	const parens = [];
+	let previous = "";
+	let beforeParen = "";
 	let lineStart = true;
-	let directive = false;
 	for (let index = 0; index < source.length; index++) {
 		const char = source[index];
 		if (char === "\n") {
-			line += 1;
-			const continued = /\\\r?$/.test(source.slice(Math.max(0, index - 2), index));
-			if (mode === "line_comment") mode = "code";
-			else if (mode === "string" || mode === "char") mode = "code"; // unterminated: clang would reject anyway
-			directive &&= continued;
-			if (mode !== "code" || directive) unsafe.add(line);
 			lineStart = true;
 			continue;
 		}
-		if (lineStart && mode === "code" && char === "#") directive = true;
-		if (char !== " " && char !== "\t") lineStart = false;
-		switch (mode) {
-			case "code": {
-				const pair = source.slice(index, index + 2);
-				if (pair === "//") mode = "line_comment";
-				else if (pair === "/*") mode = "block_comment";
-				else if (char === '"') {
-					const raw = /^R"([^ ()\\\t\v\f\n]{0,16})\(/.exec(
-						source.slice(index - 1, index + 20),
-					);
-					if (source[index - 1] === "R" && raw) {
-						mode = "raw";
-						rawDelimiter = `)${raw[1]}"`;
-						index += raw[1].length + 1;
-					} else mode = "string";
-				} else if (char === "'") mode = "char";
-				break;
+		if (/\s/.test(char)) continue;
+		if (lineStart && char === "#") {
+			// To the end of the directive, over the lines it goes on in.
+			do {
+				index = source.indexOf("\n", index + 1);
+				if (index < 0) return found;
+			} while (/\\\r?$/.test(source.slice(index - 2, index)));
+			continue;
+		}
+		lineStart = false;
+		const literalEnd = skipLiteral(source, index);
+		if (literalEnd < 0) return found;
+		if (literalEnd > index) {
+			if (char !== "/") previous = "literal";
+			index = literalEnd;
+			// The newline of a `//` comment ends it.
+			lineStart = source[index] === "\n";
+			continue;
+		}
+		const word = /^\w+/.exec(source.slice(index, index + 128))?.[0];
+		if (word) {
+			if (BEFORE_STATEMENT.has(previous)) {
+				const stream = /^(std\s*::\s*)?(cout|cerr)\s*<</.exec(source.slice(index, index + 64));
+				const end = stream ? statementEnd(source, index) : -1;
+				if (end >= 0)
+					found.push({
+						begin: index,
+						end,
+						name: stream[2],
+						qualified: Boolean(stream[1]),
+						scope: scopes.findLast((scope) => scope.own)?.begin ?? 0,
+					});
 			}
-			case "block_comment":
-				if (source.slice(index, index + 2) === "*/") {
-					mode = "code";
-					index += 1;
-				}
-				break;
-			case "string":
-			case "char": {
-				if (char === "\\") index += 1;
-				else if (char === '"' && mode === "string") mode = "code";
-				else if (char === "'" && mode === "char") mode = "code";
-				break;
-			}
-			case "raw":
-				if (source.startsWith(rawDelimiter, index)) {
-					mode = "code";
-					index += rawDelimiter.length - 1;
-				}
-				break;
-			default:
-				break;
+			previous = word;
+			index += word.length - 1;
+			continue;
+		}
+		if (char === "(") parens.push(previous);
+		else if (char === ")") beforeParen = parens.pop() ?? "";
+		else if (char === "{") {
+			// A plain block follows a statement or a header; `[…](…) {`,
+			// `-> int {` and `struct Name {` open a scope of their own.
+			const plain =
+				previous === ")" ? beforeParen !== "]" : BEFORE_BLOCK.has(previous);
+			scopes.push({ begin: index, own: !plain });
+		} else if (char === "}") scopes.pop();
+		previous = char;
+		if (source.startsWith("::", index)) {
+			previous = "::";
+			index += 1;
 		}
 	}
-	return unsafe;
+	return found;
 }
 
 export function render(result, output, sourceMap, version) {
@@ -713,6 +911,7 @@ export function runCli(argv) {
 		else if (arg === "--uri") options.uri = next() ?? options.uri;
 		else if (arg === "--version") options.version = Number(next() ?? 1);
 		else if (arg === "--file-id") options.fileId = Number(next() ?? 0);
+		else if (arg === "--pch") options.pch = next();
 		else if (arg === "--manual") options.manual.push(next() ?? "");
 		else {
 			process.stderr.write(`clive-instrument: invalid argument: ${arg}\n`);
@@ -734,7 +933,7 @@ export function runCli(argv) {
 	const source = readFileSync(options.input, "utf8");
 	const result = instrument(source, {
 		inputPath: options.input,
-		inputName: options.input.split("/").at(-1) ?? options.input,
+		pch: options.pch,
 		uri: options.uri,
 		lang: options.lang,
 		autoInspect: options.autoInspect,

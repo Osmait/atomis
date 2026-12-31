@@ -2,8 +2,8 @@
 
 ## Environment baseline
 
-- Zig: 0.16.x, verified through `zig version`.
-- ZLS: 0.16.x, launched per session over stdio.
+- Zig: 0.17.x, verified through `zig version`.
+- ZLS: 0.17.x, launched per session over stdio.
 - Node: maintained releases from 22 through 24 are accepted by the developer tooling; Node 22 is the production baseline.
 - Host: Linux and macOS only.
 

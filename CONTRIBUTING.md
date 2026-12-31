@@ -7,7 +7,7 @@ what your sessions can use. `pnpm run doctor` tells you what it found and what
 that disables.
 
 Required: Node 22 (23/24 fine for development), pnpm 11 via corepack, Rust
-1.85+ (the dependency tree needs Cargo's 2024 edition support), and Zig 0.16.x with ZLS 0.16.x.
+1.85+ (the dependency tree needs Cargo's 2024 edition support), and Zig 0.17.x with ZLS 0.17.x.
 
 Optional, each enabling its language: Go 1.22+ with gopls, Python 3.9+ with
 pyright, clang 15+ with clangd, and `typescript-language-server`. A missing one

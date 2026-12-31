@@ -33,7 +33,7 @@ var sequence: std.atomic.Value(u64) = .init(0);
 // count reaches a power of two, and once more when main returns (the
 // instrumenter defers `flush` there), so the editor ends on the last value
 // with the true hit count. A count, not a clock: reading one takes an `Io`
-// in Zig 0.16. MAX_RECORDS bounds what a run sends while it runs (a
+// in Zig 0.17. MAX_RECORDS bounds what a run sends while it runs (a
 // program with very many probes); the final flush is one per probe.
 // `std.process.exit`, a crash or a signal lose what is still waiting.
 const MAX_HITS_PER_PROBE = 100;
@@ -106,7 +106,7 @@ extern "c" fn write(fd: c_int, buffer: [*]const u8, count: usize) isize;
 
 /// One write(2). On Linux without libc, straight to the kernel: the
 /// server's incremental compile server builds sessions without libc, which
-/// Zig 0.16 cannot yet link incrementally. Everywhere else, through libc.
+/// Zig 0.17 cannot yet link incrementally. Everywhere else, through libc.
 fn writeSome(fd: c_int, bytes: []const u8) isize {
     const builtin = @import("builtin");
     if (builtin.os.tag == .linux and !builtin.link_libc) {
@@ -137,7 +137,10 @@ fn writeAllFd3(bytes: []const u8) void {
     writeAllFd(3, bytes);
 }
 
-pub inline fn logSource(comptime meta: LogMeta) void {
+// None of the functions that the instrumenter calls is `inline`: with
+// `-fincremental` on Linux, Zig 0.17 takes what comes after an inlined call
+// for lines of this file, so a panic was told at the wrong place.
+pub fn logSource(comptime meta: LogMeta) void {
     // A function instrumented here may be evaluated at comptime through
     // its call site; emitting there is a compile error injected into valid
     // code. Comptime evaluation simply observes nothing.
@@ -215,11 +218,11 @@ fn comptimeOnly(comptime T: type) bool {
         .array => |array| comptimeOnly(array.child),
         .optional => |optional| comptimeOnly(optional.child),
         .error_union => |error_union| comptimeOnly(error_union.payload),
-        .@"struct" => |structure| inline for (structure.fields) |field| {
-            if (!field.is_comptime and comptimeOnly(field.type)) break true;
+        .@"struct" => |structure| inline for (structure.field_types, structure.field_attrs) |Field, attributes| {
+            if (!attributes.@"comptime" and comptimeOnly(Field)) break true;
         } else false,
-        .@"union" => |tagged| inline for (tagged.fields) |field| {
-            if (comptimeOnly(field.type)) break true;
+        .@"union" => |tagged| inline for (tagged.field_types) |Field| {
+            if (comptimeOnly(Field)) break true;
         } else false,
         else => false,
     };
@@ -238,7 +241,7 @@ fn IntCarrier(comptime value: comptime_int) ?type {
 // formatting lives in ordinary functions, so their buffers (~70 KB) take
 // stack once, at the innermost call, instead of in every frame of the
 // user's function: a 200-deep recursion with two probes overflowed.
-pub inline fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
+pub fn logSourceLoop(comptime meta: LogLoopMeta, value: anytype) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
         // `const limit = 1 << 200;` named by a loop condition is valid
@@ -286,7 +289,7 @@ fn emitLogSourceLoop(comptime meta: LogLoopMeta, value_ptr: anytype) void {
     writeAllFd(2, marker_writer.buffered());
 }
 
-pub inline fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
+pub fn probe(comptime probe_id: []const u8, value: anytype, comptime meta: ProbeMeta) void {
     if (@inComptime()) return;
     switch (@typeInfo(@TypeOf(value))) {
         .comptime_int => if (comptime IntCarrier(value)) |Carrier| {
@@ -322,21 +325,21 @@ fn appendLayout(event_writer: *std.Io.Writer, value_ptr: anytype) !void {
         else => {},
     }
     switch (@typeInfo(T)) {
-        .@"struct" => |structure| if (structure.layout != .@"packed" and !structure.is_tuple and structure.fields.len > 0 and structure.fields.len <= 12) {
+        .@"struct" => |structure| if (structure.layout != .@"packed" and !structure.is_tuple and structure.field_names.len > 0 and structure.field_names.len <= 12) {
             try event_writer.writeAll(",\"fields\":[");
             comptime var first = true;
-            inline for (structure.fields) |field| {
-                if (!field.is_comptime) {
+            inline for (structure.field_names, structure.field_types, structure.field_attrs) |name, Field, attributes| {
+                if (!attributes.@"comptime") {
                     if (!first) try event_writer.writeByte(',');
                     first = false;
                     try event_writer.writeAll("{\"name\":");
-                    try appendJsonString(event_writer, field.name);
+                    try appendJsonString(event_writer, name);
                     try event_writer.writeAll(",\"typeName\":");
-                    try appendJsonString(event_writer, @typeName(field.type));
-                    try event_writer.print(",\"offset\":{d},\"size\":{d},\"preview\":", .{ @offsetOf(T, field.name), @sizeOf(field.type) });
+                    try appendJsonString(event_writer, @typeName(Field));
+                    try event_writer.print(",\"offset\":{d},\"size\":{d},\"preview\":", .{ @offsetOf(T, name), @sizeOf(Field) });
                     var field_buffer: [256]u8 = undefined;
                     var field_writer: std.Io.Writer = .fixed(field_buffer[0 .. field_buffer.len - 8]);
-                    renderPreview(&field_writer, &@field(value_ptr.*, field.name)) catch {};
+                    renderPreview(&field_writer, &@field(value_ptr.*, name)) catch {};
                     try appendJsonString(event_writer, field_writer.buffered());
                     try event_writer.writeByte('}');
                 }
@@ -419,7 +422,7 @@ fn store(probe_state: *Probe, hit: u32, event: []const u8) void {
     if (hit <= probe_state.snapshot.load(.monotonic)) return;
     const len = if (event.len <= MAX_PENDING_EVENT) event.len else 0;
     // Odd: a copy taken from here on is thrown away. A read-modify-write,
-    // so the stores below cannot move before it (Zig 0.16 has no fences).
+    // so the stores below cannot move before it (Zig 0.17 has no fences).
     const version = probe_state.version.fetchAdd(1, .acq_rel);
     var word: usize = 0;
     while (word * @sizeOf(usize) < len) : (word += 1) {
@@ -452,7 +455,7 @@ fn readSnapshot(probe_state: *Probe, copy: *[EVENT_WORDS]usize) ?Snapshot {
         const words = (len + @sizeOf(usize) - 1) / @sizeOf(usize);
         for (copy[0..words], probe_state.event[0..words]) |*to, *from| to.* = @atomicLoad(usize, from, .monotonic);
         // A read-modify-write that changes nothing: unlike a load, it keeps
-        // the copy above from moving after it (Zig 0.16 has no fences).
+        // the copy above from moving after it (Zig 0.17 has no fences).
         if (probe_state.version.fetchAdd(0, .acq_rel) != version) continue;
         return .{ .hit = hit, .len = len };
     }

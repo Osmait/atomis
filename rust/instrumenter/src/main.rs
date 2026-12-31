@@ -3,6 +3,7 @@
 //! pipeline: read one source file, splice probe/log calls into a generated
 //! copy, and print the probe catalog plus parse diagnostics to stdout.
 mod instrument;
+mod unused;
 
 use instrument::{instrument_with, Mode, Output};
 use std::fs;
@@ -20,7 +21,7 @@ struct Options {
     file_id: u32,
     auto_inspect: bool,
     entry: bool,
-    plain_prints: bool,
+    around: instrument::Crate,
     manual_ids: Vec<String>,
 }
 
@@ -121,7 +122,8 @@ fn parse_args() -> Result<Options, String> {
         match arg.as_str() {
             "--no-auto-inspect" => options.auto_inspect = false,
             "--entry" => options.entry = true,
-            "--plain-prints" => options.plain_prints = true,
+            "--plain-prints" => options.around.plain_prints = true,
+            "--crate-attributes" => options.around.attributes = value_for("--crate-attributes")?,
             "--input" => options.input = Some(value_for("--input")?),
             "--output" => options.output = Some(value_for("--output")?),
             "--source-map" => options.source_map = Some(value_for("--source-map")?),
@@ -186,7 +188,7 @@ fn main() -> ExitCode {
         &options.manual_ids,
         options.file_id,
         options.entry,
-        options.plain_prints,
+        &options.around,
     );
     let json = render(&result, &options);
     if let Some(generated) = &result.generated {

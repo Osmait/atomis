@@ -2,22 +2,17 @@
 //! run `python3 -u generated/main.py` with the sitecustomize runtime on
 //! PYTHONPATH, tests via the custom stdlib runner emitting NDJSON on fd 3.
 
-use std::sync::{Arc, Mutex as StdMutex};
-
 use tokio_util::sync::CancellationToken;
 
-use crate::languages::ndjson::{RawTestEvent, RawTestStatus, TestReader};
 use crate::languages::packs;
+use crate::languages::test_run::{self, TestRun};
 use crate::protocol::{
-    AppDiagnostic, Language, OutputCategory, RunResult, RunState, Severity, Stream, TestCase,
-    TestStatus,
+    AppDiagnostic, Language, RunResult, RunState, Severity, TestCase,
 };
 use crate::domain::session::{Session, SessionSettings, Snapshot};
-use crate::exec::supervisor::{self, ProcessLimits, RunOptions, StreamCallbacks};
 
-use crate::languages::common::report_aborted_tests;
 use crate::languages::common::{
-    classify_execution, execute_program, instrument_files, truncate_chars, ExecuteConfig,
+    classify_execution, execute_program, instrument_files, tail_chars, ExecuteConfig,
     InstrumentConfig,
 };
 use crate::languages::runtime::{cancelled_outcome, reset_generated, Events, RunnerEvent, RunnerOutcome, TerminalState};
@@ -27,96 +22,259 @@ pub fn is_py_test_file(path: &str) -> bool {
     (name.starts_with("test_") && name.ends_with(".py")) || name.ends_with("_test.py")
 }
 
-pub fn discover_py_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase> {
-    let mut tests = Vec::new();
-    for file in files {
-        if !is_py_test_file(&file.path) {
-            continue;
-        }
-        // The runner executes module-level `test_*` functions AND the
-        // methods of `unittest.TestCase` classes; the catalog has to know
-        // both or class-based tests report as rows with no source line.
-        let mut current_class: Option<String> = None;
-        for (index, line) in file.source.split('\n').enumerate() {
-            if let Some(rest) = line.strip_prefix("class ") {
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                current_class = (!name.is_empty()).then_some(name);
-                continue;
-            }
-            // Any statement back at column 0 ends the class body.
-            if !line.is_empty() && !line.starts_with(char::is_whitespace) {
-                current_class = None;
-            }
-            let trimmed = line.trim_start();
-            let indent = line.len() - trimmed.len();
-            let Some(rest) = trimmed.strip_prefix("def test") else {
-                continue;
-            };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            let after = &rest[name.len()..];
-            if !after.trim_start().starts_with('(') {
-                continue;
-            }
-            let qualified = match (&current_class, indent) {
-                // A module-level function must start with `test_` exactly.
-                (_, 0) if name.starts_with('_') => format!("test{name}"),
-                (_, 0) => continue,
-                (Some(class), _) => format!("{class}.test{name}"),
-                (None, _) => continue,
-            };
-            tests.push(TestCase {
-                test_id: format!("{}:{}", file.path, index + 1),
-                path: format!("src/{}", file.path),
-                name: qualified,
-                line: (index + 1) as u32,
-                column: 1,
-            });
-        }
-    }
-    tests
+/// A class at the left margin of a file, as its text says.
+struct PyClass {
+    file: usize,
+    line: u32,
+    name: String,
+    /// The last word of each base: `TestCase` of `unittest.TestCase`.
+    bases: Vec<String>,
+    /// The test methods of its own body, with their lines.
+    methods: Vec<(String, u32)>,
 }
 
-pub fn match_py_test_name<'a>(catalog: &'a [TestCase], runner_name: &str) -> Option<&'a TestCase> {
-    // The runner reports `module.test_x` or `module.Class.test_x`; the
-    // catalog knows `test_x` and `Class.test_x`. Match by dotted suffix,
-    // then break ties between files on the module stem.
-    let by_suffix: Vec<&TestCase> = catalog
-        .iter()
-        .filter(|c| {
-            runner_name == c.name
-                || runner_name
-                    .strip_suffix(&c.name)
-                    .is_some_and(|head| head.ends_with('.'))
+/// Whether the runner takes the tests of a class.
+#[derive(Clone, Copy, PartialEq)]
+enum IsTestCase {
+    Yes,
+    No,
+    /// A base is of a library.
+    Perhaps,
+}
+
+/// `from shared.cases import Base as Other`.
+struct PyImport {
+    file: usize,
+    line: u32,
+    /// The last word of the module: `cases`.
+    module: String,
+    name: String,
+    /// The name it has in this file.
+    known_as: String,
+}
+
+struct PyClasses<'a> {
+    files: &'a [crate::protocol::ProjectFile],
+    classes: Vec<PyClass>,
+    imports: Vec<PyImport>,
+}
+
+impl PyClasses<'_> {
+    /// The base with this name: of the same file, or of another one, with
+    /// the name that it has there.
+    fn base(&self, of: usize, name: &str) -> Option<usize> {
+        let file = self.classes[of].file;
+        let here = self.classes.iter().enumerate().position(|(index, class)| index != of && class.file == file && class.name == name);
+        here.or_else(|| match self.imports.iter().find(|import| import.file == file && import.known_as == name) {
+            Some(import) => self.imported(import),
+            None => self.classes.iter().position(|class| class.file != file && class.name == name),
+        })
+    }
+
+    fn imported(&self, import: &PyImport) -> Option<usize> {
+        let mut found = self.classes.iter().enumerate().filter(|(_, class)| class.file != import.file && class.name == import.name);
+        let of_module = |class: &PyClass| {
+            let path = self.files[class.file].path.trim_end_matches("/__init__.py").trim_end_matches(".py");
+            path.rsplit('/').next() == Some(&import.module)
+        };
+        found.clone().find(|(_, class)| of_module(class)).or_else(|| found.next()).map(|(index, _)| index)
+    }
+
+    /// The class and its bases, each one once, in the order in which Python
+    /// looks for a method (without what a diamond changes).
+    fn line_of(&self, class: usize, seen: &mut Vec<usize>) {
+        if seen.contains(&class) {
+            return;
+        }
+        seen.push(class);
+        for name in &self.classes[class].bases {
+            if let Some(base) = self.base(class, name) {
+                self.line_of(base, seen);
+            }
+        }
+    }
+
+    fn is_test_case(&self, line: &[usize]) -> IsTestCase {
+        let mut found = IsTestCase::No;
+        for &class in line {
+            for name in self.classes[class].bases.iter().filter(|name| self.base(class, name).is_none()) {
+                if name.ends_with("TestCase") {
+                    return IsTestCase::Yes;
+                }
+                if name != "object" && name != "ABC" {
+                    found = IsTestCase::Perhaps;
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The name that `rest` begins with, and what follows it.
+fn py_name(rest: &str) -> (&str, &str) {
+    rest.split_at(rest.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len()))
+}
+
+/// The runner executes module-level `test_*` functions and the methods of
+/// `unittest.TestCase` classes, the inherited ones too. An inherited test
+/// has its row at the class that runs it: one that fails in one class and
+/// passes in another needs two.
+pub fn discover_py_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase> {
+    let mut tests = Vec::new();
+    let mut row = |file: usize, line: u32, name: String, suffix: &str| {
+        let path = &files[file].path;
+        tests.push((
+            file,
+            TestCase { test_id: format!("{path}:{line}{suffix}"), path: format!("src/{path}"), name, line, column: 1 },
+        ));
+    };
+    let mut classes = PyClasses { files, classes: Vec::new(), imports: Vec::new() };
+    for (file, source) in files.iter().enumerate().filter(|(_, file)| file.path.ends_with(".py")) {
+        let is_test_file = is_py_test_file(&source.path);
+        let lines: Vec<&str> = source.source.split('\n').collect();
+        let mut in_class = false;
+        for (index, line) in lines.iter().enumerate() {
+            let number = (index + 1) as u32;
+            if let Some(rest) = line.strip_prefix("class ") {
+                let (name, rest) = py_name(rest.trim_start());
+                in_class = !name.is_empty();
+                if in_class {
+                    // `class A(B, unittest.TestCase):`, perhaps of more lines.
+                    let mut header = rest.to_string();
+                    for more in lines.iter().skip(index + 1).take(20) {
+                        if !header.trim_start().starts_with('(') || header.contains(')') {
+                            break;
+                        }
+                        header.push_str(more.split('#').next().unwrap_or(""));
+                    }
+                    let bases = header.trim_start().strip_prefix('(').and_then(|rest| rest.split_once(')')).map_or("", |(bases, _)| bases);
+                    classes.classes.push(PyClass {
+                        file,
+                        line: number,
+                        name: name.to_string(),
+                        bases: bases
+                            .split(',')
+                            .filter(|base| !base.contains('=') && !base.trim().is_empty())
+                            .map(|base| py_name(base.trim().rsplit('.').next().unwrap_or("")).0.to_string())
+                            .collect(),
+                        methods: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some((module, names)) = line.strip_prefix("from ").and_then(|rest| rest.split_once(" import ")) {
+                // `from a import (b, c as d)`, perhaps of more lines.
+                let mut text = names.to_string();
+                for more in lines.iter().skip(index + 1).take(40) {
+                    if !text.trim_start().starts_with('(') || text.contains(')') {
+                        break;
+                    }
+                    text.push_str(more.split('#').next().unwrap_or(""));
+                }
+                let module = module.trim().rsplit('.').next().unwrap_or("").to_string();
+                for item in text.split('#').next().unwrap_or("").split([',', '(', ')']).map(str::trim).filter(|item| !item.is_empty()) {
+                    let (name, known_as) = item.split_once(" as ").unwrap_or((item, item));
+                    classes.imports.push(PyImport {
+                        file,
+                        line: number,
+                        module: module.clone(),
+                        name: name.trim().to_string(),
+                        known_as: known_as.trim().to_string(),
+                    });
+                }
+            }
+            let trimmed = line.trim_start();
+            // Any statement back at column 0 ends the class body; the end of
+            // its own header does not.
+            if !line.is_empty() && trimmed.len() == line.len() && !line.starts_with([')', '#', '@']) {
+                in_class = false;
+            }
+            let definition = trimmed.strip_prefix("async ").map_or(trimmed, str::trim_start);
+            let Some((name, after)) = definition.strip_prefix("def ").map(|rest| py_name(rest.trim_start())) else {
+                continue;
+            };
+            // `def test[T](…)` has its types before the arguments.
+            if !name.starts_with("test") || !after.trim_start().starts_with(['(', '[']) {
+                continue;
+            }
+            if trimmed.len() == line.len() {
+                // A module-level function must start with `test_` exactly.
+                if is_test_file && name.starts_with("test_") {
+                    row(file, number, name.to_string(), "");
+                }
+            } else if let Some(class) = classes.classes.last_mut().filter(|_| in_class) {
+                class.methods.push((name.to_string(), number));
+            }
+        }
+    }
+    let ancestors: Vec<Vec<usize>> = (0..classes.classes.len())
+        .map(|class| {
+            let mut line = Vec::new();
+            classes.line_of(class, &mut line);
+            line
         })
         .collect();
-    if by_suffix.len() <= 1 {
-        return by_suffix.first().copied();
+    for (index, class) in classes.classes.iter().enumerate().filter(|(_, class)| is_py_test_file(&files[class.file].path)) {
+        let is_test_case = classes.is_test_case(&ancestors[index]);
+        // A class that only lends its tests to others has none of its own.
+        let lends = ancestors.iter().enumerate().any(|(other, line)| {
+            other != index && line.contains(&index) && classes.is_test_case(line) != IsTestCase::No
+        });
+        if is_test_case == IsTestCase::No && lends {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (name, line) in &class.methods {
+            if seen.insert(name) {
+                row(class.file, *line, format!("{}.{name}", class.name), "");
+            }
+        }
+        if is_test_case == IsTestCase::No {
+            continue;
+        }
+        for &base in &ancestors[index][1..] {
+            for (name, _) in &classes.classes[base].methods {
+                if seen.insert(name) {
+                    row(class.file, class.line, format!("{}.{name}", class.name), &format!(":{name}"));
+                }
+            }
+        }
     }
-    by_suffix
-        .iter()
-        .find(|candidate| {
-            let stem = candidate
-                .path
-                .strip_prefix("src/")
-                .unwrap_or(&candidate.path)
-                .strip_suffix(".py")
-                .unwrap_or(&candidate.path)
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
-            runner_name
-                .strip_suffix(&candidate.name)
-                .and_then(|head| head.strip_suffix('.'))
-                == Some(stem)
-        })
-        .copied()
-        .or_else(|| by_suffix.first().copied())
+    // A `TestCase` of a file that has no tests of its own runs where a file
+    // of tests imports it. The row is there.
+    let mut shared = std::collections::HashSet::new();
+    for import in classes.imports.iter().filter(|import| is_py_test_file(&files[import.file].path)) {
+        let Some(class) = classes.imported(import).filter(|&class| !is_py_test_file(&files[classes.classes[class].file].path)) else {
+            continue;
+        };
+        if classes.is_test_case(&ancestors[class]) == IsTestCase::No || !shared.insert((import.file, class)) {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &base in &ancestors[class] {
+            for (name, _) in &classes.classes[base].methods {
+                if seen.insert(name) {
+                    let name = format!("{}.{name}", classes.classes[class].name);
+                    let suffix = format!(":{name}");
+                    row(import.file, import.line, name, &suffix);
+                }
+            }
+        }
+    }
+    tests.sort_by_key(|(file, test)| (*file, test.line));
+    tests.into_iter().map(|(_, test)| test).collect()
+}
+
+/// The runner names a test by its file and its place there:
+/// `pkg.test_shapes.SquareTests.test_area` is `SquareTests.test_area` of
+/// `src/pkg/test_shapes.py`.
+pub fn match_py_test_name<'a>(catalog: &'a [TestCase], runner_name: &str) -> Option<&'a TestCase> {
+    let of_name = |test: &&TestCase| {
+        let module = runner_name.strip_suffix(&test.name).and_then(|head| head.strip_suffix('.'));
+        let path = test.path.strip_prefix("src/").unwrap_or(&test.path);
+        module.is_some_and(|module| path.strip_suffix(".py").is_some_and(|path| path.replace('/', ".") == module))
+    };
+    catalog.iter().find(of_name)
 }
 
 /// The interpreter a run should use: the workspace's own virtualenv when
@@ -312,88 +470,6 @@ async fn run_tests(
     cancel: &CancellationToken,
     events: &Events,
 ) {
-    if catalog.is_empty() || cancel.is_cancelled() {
-        return;
-    }
-    let _ = events.send(RunnerEvent::State(RunState::Testing));
-
-    struct TestState {
-        started: std::collections::HashMap<u32, String>,
-        counts: (u32, u32, u32),
-        stderr_buffer: String,
-        reported: std::collections::HashSet<String>,
-        summary: Option<(u32, u32, u32)>,
-    }
-    let state = Arc::new(StdMutex::new(TestState {
-        started: std::collections::HashMap::new(),
-        counts: (0, 0, 0),
-        stderr_buffer: String::new(),
-        reported: std::collections::HashSet::new(),
-        summary: None,
-    }));
-
-    let reader_state = Arc::clone(&state);
-    let reader_events = events.clone();
-    let catalog_owned = catalog.to_vec();
-    let mut reader = TestReader::new(Box::new(move |event| {
-        let mut state = reader_state.lock().expect("py test state");
-        match event {
-            RawTestEvent::TestStart { index, name } => {
-                state.started.insert(index, name);
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestResult {
-                index,
-                name,
-                status,
-                duration_ns,
-                error,
-            } => {
-                state.started.remove(&index);
-                let status = match status {
-                    RawTestStatus::Passed => TestStatus::Passed,
-                    RawTestStatus::Skipped => TestStatus::Skipped,
-                    _ => TestStatus::Failed,
-                };
-                match status {
-                    TestStatus::Passed => state.counts.0 += 1,
-                    TestStatus::Failed => state.counts.1 += 1,
-                    _ => state.counts.2 += 1,
-                }
-                let matched = match_py_test_name(&catalog_owned, &name);
-                if let Some(matched) = matched {
-                    state.reported.insert(matched.test_id.clone());
-                }
-                let tail = state.stderr_buffer.trim().to_string();
-                let message = if status == TestStatus::Failed {
-                    if tail.is_empty() {
-                        error
-                    } else {
-                        Some(truncate_chars(&tail, 1200))
-                    }
-                } else {
-                    None
-                };
-                let _ = reader_events.send(RunnerEvent::TestResult {
-                    test_id: matched.map(|m| m.test_id.clone()),
-                    name: matched.map(|m| m.name.clone()).unwrap_or(name),
-                    status,
-                    duration_ms: duration_ns / 1_000_000.0,
-                    message,
-                });
-                state.stderr_buffer.clear();
-            }
-            RawTestEvent::TestSummary {
-                passed,
-                failed,
-                skipped,
-                ..
-            } => {
-                state.summary = Some((passed, failed, skipped));
-            }
-        }
-    }));
-
     let runner = packs::project_root().join("python/test-runner/atomis_test_runner.py");
     let mut args: Vec<String> = vec!["-u".into(), runner.to_string_lossy().into_owned()];
     let mut seen = std::collections::HashSet::new();
@@ -403,93 +479,21 @@ async fn run_tests(
             args.push(path);
         }
     }
-    let stderr_state = Arc::clone(&state);
-    let execution = {
-        let reader_ref = &mut reader;
-        supervisor::run(
-            &python_command(&session.root),
-            &args,
-            RunOptions {
-                cwd: session.root.join("src"),
-                limits: ProcessLimits::for_test_runner(settings.timeout_ms),
-                cancel: cancel.clone(),
-                probe_fd: true,
-                env: py_env(&session.root, false),
-                sandbox: session.program_sandbox(settings),
-                callbacks: StreamCallbacks {
-                    stdout: None,
-                    stderr: Some(Box::new(move |chunk: &str| {
-                        stderr_state
-                            .lock()
-                            .expect("py stderr")
-                            .stderr_buffer
-                            .push_str(chunk);
-                    })),
-                    probe: Some(Box::new(move |chunk: &[u8]| reader_ref.push(chunk))),
-                    probe_capped: None,
-                    quiet: None,
-                },
-            },
-        )
-        .await
-    };
-    reader.end();
-    let read_error = reader.error.clone();
-    if execution.cancelled || cancel.is_cancelled() {
-        return;
-    }
-    let mut state = state.lock().expect("py test state");
-    let started: Vec<String> = state.started.values().cloned().collect();
-    let state = &mut *state;
-    state.counts.1 += report_aborted_tests(
-        started,
-        &mut state.stderr_buffer,
-        &execution.stderr,
-        execution.timed_out,
-        events,
-        &|name| match_py_test_name(catalog, name).map(|c| (c.test_id.clone(), c.name.clone())),
-        &mut state.reported,
-    );
-    if execution.timed_out {
-        state.counts.1 += crate::languages::common::report_timed_out_remainder(
+    test_run::run(
+        TestRun {
+            session,
+            settings,
             catalog,
-            &mut state.reported,
-            events,
-        );
-    }
-    if let Some(limit) = execution.limit {
-        // Stopped at a limit: what the runner summed up so far is not the
-        // run's result.
-        state.counts.1 += crate::languages::common::report_limit_remainder(limit, catalog, &mut state.reported, events);
-        state.summary = None;
-    }
-    if state.summary.is_none()
-        && execution.exit_code != Some(0)
-        && !state.stderr_buffer.trim().is_empty()
-    {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: state.stderr_buffer.clone(),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    if let Some(message) = read_error {
-        let _ = events.send(RunnerEvent::Output {
-            stream: Stream::Stderr,
-            chunk: format!("test channel error: {message}\n"),
-            category: OutputCategory::Error,
-            source_location: None,
-        });
-    }
-    let (passed, failed, skipped) = state.summary.unwrap_or(state.counts);
-    let _ = events.send(RunnerEvent::TestSummary {
-        passed,
-        failed,
-        skipped,
-        leaked: 0,
-        duration_ms: execution.duration_ms,
-    });
+            command: python_command(&session.root),
+            args,
+            env: py_env(&session.root, false),
+            matching: match_py_test_name,
+            shorten: tail_chars,
+        },
+        cancel,
+        events,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -591,10 +595,7 @@ mod probe_limit_tests {
         let file = ProjectFile { path: "test_many.py".into(), uri: "file:///x/test_many.py".into(), source };
         let catalog = super::discover_py_tests(std::slice::from_ref(&file));
         assert_eq!(catalog.len(), 4000);
-        let mut session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
-        // The runner script lives in the repository, as it does when served.
-        std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
-            std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        let session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
         let settings = SessionSettings::default();
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         super::run_tests(&session, &settings, &catalog, &tokio_util::sync::CancellationToken::new(), &events).await;
@@ -643,9 +644,7 @@ def test_never():\n    pass\n"
         let file = ProjectFile { path: "test_twice.py".into(), uri: "file:///x/test_twice.py".into(), source };
         let catalog = super::discover_py_tests(std::slice::from_ref(&file));
         assert_eq!(catalog.len(), 2);
-        let mut session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
-        std::sync::Arc::get_mut(&mut session).expect("one owner").sandbox_policy =
-            std::sync::Arc::new(crate::exec::sandbox::policy_for(&root, &crate::languages::packs::project_root(), None));
+        let session = crate::domain::scheduler::tests::test_session_for(Language::Py, SessionSettings::default(), root.clone());
         let settings = SessionSettings { timeout_ms: 1000, ..SessionSettings::default() };
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         super::run_tests(&session, &settings, &catalog, &tokio_util::sync::CancellationToken::new(), &events).await;
@@ -665,4 +664,159 @@ def test_never():\n    pass\n"
         assert_eq!(summary, Some((0, 2)));
     }
 
+}
+
+#[cfg(test)]
+mod whole_run_tests {
+    use crate::languages::runtime::TerminalState;
+    use crate::languages::whole_run::whole_run;
+    use crate::protocol::{Language, TestStatus};
+
+    #[tokio::test]
+    async fn a_test_that_ends_the_process_does_not_hide_the_others() {
+        let source = r#"import os, sys
+import unittest
+
+def test_a_passes(): pass
+def test_b_says():
+    print("from b", file=sys.stderr)
+    assert 1 == 2
+def test_c_ends_it(): os._exit(0)
+def test_d_quiet(): sys.exit(4)
+
+class Shared(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): cls.value = 7
+    def test_e_ends_it(self):
+        print("last words", file=sys.stderr)
+        os._exit(3)
+    def test_f_uses_it(self): self.assertEqual(self.value, 7)
+
+def test_g_fails(): raise ValueError("g")
+"#;
+        let run = whole_run(Language::Py, &[("main.py", "x = 1\n"), ("test_main.py", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((2, 5, 0)), "{:#?}", run.tests);
+        assert_eq!(run.test("test_a_passes").0, TestStatus::Passed);
+        let (status, message) = run.test("test_b_says");
+        assert!(status == TestStatus::Failed && message.starts_with("from b") && message.ends_with("AssertionError"), "{message}");
+        let (status, message) = run.test("test_c_ends_it");
+        assert!(status == TestStatus::Failed && message.contains("the process ended while this test ran"), "{message}");
+        assert_eq!(run.test("test_d_quiet"), (TestStatus::Failed, "SystemExit(4)".into()));
+        assert_eq!(
+            run.test("Shared.test_e_ends_it"),
+            (TestStatus::Failed, "last words\nthe process ended while this test ran (exit code 3)".into())
+        );
+        assert_eq!(run.test("Shared.test_f_uses_it").0, TestStatus::Passed);
+        let (_, message) = run.test("test_g_fails");
+        assert!(message.ends_with("ValueError: g") && !message.contains("last words"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn inherited_tests_run_once_in_each_class() {
+        let shared = r#"import unittest
+
+class Contract:
+    def test_area(self): self.assertEqual(self.area(), self.expected)
+    def test_name(self): self.assertTrue(type(self).__name__)
+
+class Base(unittest.TestCase):
+    side = 1
+    def test_side(self): self.assertEqual(self.side, 1)
+"#;
+        let shapes = r#"import unittest
+from shared import Contract, Base as TheBase
+from test_other import OtherTests, test_other
+
+class SquareTests(Contract, unittest.TestCase):
+    expected = 4
+    def area(self): return 4
+
+class WrongTests(
+    Contract,
+    unittest.TestCase,
+):
+    expected = 4
+    def area(self): return 5
+    def test_name(self): pass
+
+class SideTests(TheBase):
+    side = 2
+
+class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waits(self): self.assertTrue(True)
+
+async def test_alone(): assert 1 == 2
+"#;
+        let other = "import unittest\n\nclass OtherTests(unittest.TestCase):\n    def test_o(self): pass\n\ndef test_other(): pass\n";
+        let run = whole_run(
+            Language::Py,
+            &[("main.py", "x = 1\n"), ("shared.py", shared), ("test_other.py", other), ("test_shapes.py", shapes)],
+        )
+        .await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((7, 3, 0)), "{:#?}", run.tests);
+        let mut seen: Vec<(&str, TestStatus)> = run.tests.iter().map(|(_, name, status, _)| (name.as_str(), *status)).collect();
+        seen.sort_by_key(|(name, _)| *name);
+        assert_eq!(
+            seen,
+            [
+                ("AsyncTests.test_waits", TestStatus::Passed),
+                // `unittest` runs a TestCase of a shared file too.
+                ("Base.test_side", TestStatus::Passed),
+                ("OtherTests.test_o", TestStatus::Passed),
+                ("SideTests.test_side", TestStatus::Failed),
+                ("SquareTests.test_area", TestStatus::Passed),
+                ("SquareTests.test_name", TestStatus::Passed),
+                ("WrongTests.test_area", TestStatus::Failed),
+                ("WrongTests.test_name", TestStatus::Passed),
+                ("test_alone", TestStatus::Failed),
+                ("test_other", TestStatus::Passed),
+            ]
+        );
+        assert!(run.test("WrongTests.test_area").1.contains("5 != 4"), "{:?}", run.test("WrongTests.test_area"));
+    }
+
+    #[tokio::test]
+    async fn tests_of_all_the_folders_run_and_a_file_that_cannot_be_imported_says_so() {
+        let run = whole_run(
+            Language::Py,
+            &[
+                ("main.py", "def add(a, b): return a + b\n"),
+                ("test_main.py", "from main import add\nfrom shapes.helper import name\ndef test_add(): assert add(1, 2) == 3\ndef test_same(): assert name == 'shapes'\n"),
+                ("shapes/helper.py", "name = 'shapes'\n"),
+                ("shapes/test_same.py", "from main import add\nimport helper\ndef test_same(): assert helper.name == 'shapes'\n"),
+                ("words/helper.py", "name = 'words'\n"),
+                ("words/test_same.py", "import helper\nfrom .helper import name\ndef test_same(): assert (helper.name, name) == ('words', 'words'), helper.name\n"),
+                ("words/test_broken.py", "from main import nothing_like_this\ndef test_one(): pass\nclass Two: pass\n"),
+                ("words/test_typo.py", "def test_typo(): pass\nx = = 1\n"),
+                ("words/test_exits.py", "import sys\nsys.exit(3)\ndef test_after_exit(): pass\n"),
+                ("words/test_z.py", "def test_last(): pass\n"),
+            ],
+        )
+        .await;
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((5, 3, 0)), "{:#?}", run.tests);
+        for (id, _, status, message) in run.tests.iter().filter(|(_, name, ..)| name == "test_same") {
+            assert_eq!(*status, TestStatus::Passed, "{id:?} {message:?}");
+        }
+        let (status, message) = run.test("test_one");
+        assert!(status == TestStatus::Failed && message.starts_with("not run") && message.contains("nothing_like_this"), "{message}");
+        let (status, message) = run.test("test_typo");
+        assert!(status == TestStatus::Failed && message.contains("SyntaxError"), "{message}");
+        let (status, message) = run.test("test_after_exit");
+        assert!(status == TestStatus::Failed && message.contains("SystemExit: 3"), "{message}");
+        assert_eq!(run.test("test_last").0, TestStatus::Passed);
+    }
+
+    /// The end of a traceback says what happened; a long one was cut there.
+    #[tokio::test]
+    async fn the_message_ends_with_the_error() {
+        let source = "def deep(n):\n    if n == 0: raise ValueError('at the bottom')\n    (deep)(n - 1); return 'a line that is long enough to fill the message of the test'\ndef other(n): deep(n)\ndef test_deep():\n    try: other(1)\n    except ValueError as e: raise KeyError('x' * 1500) from e\n";
+        let run = whole_run(Language::Py, &[("main.py", "x = 1\n"), ("test_main.py", source)]).await;
+        let (_, message) = run.test("test_deep");
+        assert!(message.contains("KeyError") || message.trim_end().ends_with("x'"), "{message}");
+        assert!(!message.contains("atomis_test_runner"), "{message}");
+    }
 }

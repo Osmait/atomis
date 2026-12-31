@@ -194,6 +194,11 @@ fn resolve_program(program: &str) -> Option<PathBuf> {
     })
 }
 
+/// Whether a command is there, without running it.
+pub fn is_installed(program: &str) -> bool {
+    resolve_program(program).is_some()
+}
+
 /// The same policy, plus read+execute on the directory the program lives
 /// in.
 ///
@@ -716,7 +721,8 @@ mod tests {
         let install = |dir: &Path| {
             std::fs::create_dir_all(dir).expect("bin dir");
             let program = dir.join("lang");
-            std::fs::copy("/bin/true", &program).expect("copy");
+            // Any program: it is not run. A Mac has no `/bin/true`.
+            std::fs::copy("/bin/sh", &program).expect("copy");
             program
         };
 

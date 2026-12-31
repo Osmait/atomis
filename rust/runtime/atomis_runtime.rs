@@ -63,7 +63,9 @@ pub struct Hit {
     pub line: u32,
     pub column: u32,
     pub preview: String,
-    pub type_name: String,
+    /// With its whole path: made short when it is sent, and most hits of a
+    /// loop never are.
+    pub type_name: &'static str,
     pub size: usize,
     pub align: usize,
 }
@@ -232,21 +234,21 @@ fn truncate_preview(preview: String) -> (String, bool) {
 pub struct Wrap<T>(pub T);
 
 pub trait DebugProbe {
-    fn atomis_preview(&self) -> (String, String);
+    fn atomis_preview(&self) -> (String, &'static str);
 }
 pub trait FallbackProbe {
-    fn atomis_preview(&self) -> (String, String);
+    fn atomis_preview(&self) -> (String, &'static str);
 }
 
 /// Collects formatted text up to a bound, then refuses the rest: `{:?}` of
 /// a ten-million-element Vec used to build ~100 MB to keep 512 bytes of it,
-/// and in a loop that was quadratic. Twice the preview, so the cut is still
-/// seen (and marked) by `truncate_preview`.
+/// and in a loop that was quadratic. A little more than the preview, so the
+/// cut is still seen (and marked) by `truncate_preview`.
 struct Bounded(String);
 
 impl std::fmt::Write for Bounded {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        let room = (2 * MAX_PREVIEW).saturating_sub(self.0.len());
+        let room = (MAX_PREVIEW + 4).saturating_sub(self.0.len());
         if text.len() <= room {
             self.0.push_str(text);
             return Ok(());
@@ -269,14 +271,14 @@ fn bounded_debug<T: std::fmt::Debug + ?Sized>(value: &T) -> String {
 }
 
 impl<T: std::fmt::Debug> DebugProbe for Wrap<&T> {
-    fn atomis_preview(&self) -> (String, String) {
-        (bounded_debug(self.0), short_type(std::any::type_name::<T>()))
+    fn atomis_preview(&self) -> (String, &'static str) {
+        (bounded_debug(self.0), std::any::type_name::<T>())
     }
 }
 impl<T> FallbackProbe for &Wrap<&T> {
-    fn atomis_preview(&self) -> (String, String) {
-        let name = short_type(std::any::type_name::<T>());
-        (format!("<no Debug: {name}>"), name)
+    fn atomis_preview(&self) -> (String, &'static str) {
+        let name = std::any::type_name::<T>();
+        (format!("<no Debug: {}>", short_type(name)), name)
     }
 }
 
@@ -288,7 +290,7 @@ fn emit_probe(site: &Site, hit: Hit, hits: u64) {
     record.push_str("\",\"name\":\"");
     push_json_escaped(&mut record, hit.name);
     record.push_str(&format!("\",\"line\":{},\"column\":{},\"typeName\":\"", hit.line, hit.column));
-    push_json_escaped(&mut record, &hit.type_name);
+    push_json_escaped(&mut record, &short_type(hit.type_name));
     record.push_str("\",\"preview\":\"");
     push_json_escaped(&mut record, &preview);
     let guard = LOCK.lock();

@@ -8,9 +8,11 @@
 
 pub mod cfamily;
 pub mod common;
+pub mod instrument_cache;
 pub mod instrument_worker;
 pub mod deps;
 pub mod doctor;
+pub mod fallback;
 pub mod go;
 pub mod markers;
 pub mod ndjson;
@@ -18,5 +20,9 @@ pub mod packs;
 pub mod py;
 pub mod runtime;
 pub mod rust;
+pub mod test_run;
+pub mod toml;
 pub mod ts;
+#[cfg(test)]
+pub(crate) mod whole_run;
 pub mod zig;

@@ -192,6 +192,96 @@ impl Utf8Carry {
     }
 }
 
+/// How a mark starts that a runtime writes after what a line printed, and
+/// with what it ends (see `languages/markers.rs`).
+pub const MARK_PREFIX: &str = "\u{1e}ATOMIS_LOG:";
+const MARK_END: u8 = 0x1f;
+/// More than this after the prefix is no mark: the largest has a value of
+/// 4 KiB.
+pub const MAX_MARK: usize = 8192;
+
+/// Counts what a program wrote, without the marks that Atomis adds to it.
+/// They are three quarters of a short line, and the program does not know
+/// of them.
+#[derive(Default)]
+pub struct TextCount {
+    text: usize,
+    /// Bytes of what may be a mark, from its start.
+    mark: usize,
+}
+
+impl TextCount {
+    /// The bytes of text up to the end of `chunk`. A mark that is not whole
+    /// yet does not count; one that turns out to be no mark does.
+    pub fn add(&mut self, chunk: &[u8]) -> usize {
+        let prefix = MARK_PREFIX.as_bytes();
+        let mut rest = chunk;
+        while let Some(&byte) = rest.first() {
+            if self.mark == 0 {
+                let plain = rest.iter().position(|byte| *byte == prefix[0]).unwrap_or(rest.len());
+                self.text += plain;
+                rest = &rest[plain..];
+                if !rest.is_empty() {
+                    self.mark = 1;
+                    rest = &rest[1..];
+                }
+            } else if self.mark < prefix.len() && byte != prefix[self.mark] {
+                // Not taken from the rest: it can be the start of the next.
+                self.text += std::mem::take(&mut self.mark);
+            } else {
+                rest = &rest[1..];
+                self.mark += 1;
+                if self.mark > prefix.len() && byte == MARK_END {
+                    self.mark = 0;
+                } else if self.mark > MAX_MARK {
+                    self.text += std::mem::take(&mut self.mark);
+                }
+            }
+        }
+        self.text
+    }
+}
+
+/// The time that this thread had the processor, for a test that looks how its
+/// work grows: the clock also counts the programs that other tests compile.
+#[cfg(test)]
+pub fn thread_time() -> std::time::Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `time` is a whole timespec, and the call only writes in it.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+    std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+#[cfg(test)]
+mod text_count_tests {
+    use super::*;
+
+    fn count(chunks: &[&[u8]]) -> usize {
+        let mut count = TextCount::default();
+        chunks.iter().map(|chunk| count.add(chunk)).last().unwrap_or(0)
+    }
+
+    #[test]
+    fn the_marks_do_not_count_wherever_a_read_ends() {
+        let text = "one\n\u{1e}ATOMIS_LOG:1:4:9\u{1f}dos \u{1e}\u{1e}ATOMIS_LOG:1:4:9:3:5:k:año\u{1f}\u{1e}ATOMIS_LOX\u{1f}!".as_bytes();
+        // `one\n`, `dos `, a start alone, and what is no mark.
+        let expected = 4 + 4 + 1 + 13;
+        assert_eq!(count(&[text]), expected);
+        for at in 0..=text.len() {
+            assert_eq!(count(&[&text[..at], &text[at..]]), expected, "cut at {at}");
+        }
+        let bytes: Vec<&[u8]> = text.chunks(1).collect();
+        assert_eq!(count(&bytes), expected);
+    }
+
+    #[test]
+    fn a_mark_that_never_ends_is_text() {
+        let text = format!("{MARK_PREFIX}{}", "x".repeat(3 * MAX_MARK));
+        assert_eq!(count(&[text.as_bytes()]), text.len());
+        assert_eq!(count(&[MARK_PREFIX.as_bytes()]), 0, "not known yet");
+    }
+}
+
 /// The shared secret every API call must carry, when one is configured.
 ///
 /// Unset — the default, and how a loopback install runs — leaves the Origin

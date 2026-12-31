@@ -1,5 +1,6 @@
 const std = @import("std");
 const Ast = std.zig.Ast;
+const Zir = std.zig.Zir;
 
 pub const Range = struct {
     start_line: usize,
@@ -12,7 +13,10 @@ pub const Range = struct {
 
 pub const Probe = struct {
     probe_id: [32]u8,
+    /// As it is read: `type` for `@"type"`.
     name: []const u8,
+    /// As it is written, a piece of the source.
+    expression: []const u8,
     supported: bool,
     reason: ?[]const u8,
     range: Range,
@@ -33,6 +37,66 @@ pub const Result = struct {
 };
 
 const Position = struct { line: usize, column: usize };
+
+/// What an identifier says: `@"a \"b\""` is `a "b"`.
+fn readName(allocator: std.mem.Allocator, written: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, written, "@\"")) {
+        return std.zig.string_literal.parseAlloc(allocator, written[1..]) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidLiteral => allocator.dupe(u8, written),
+        };
+    }
+    return allocator.dupe(u8, written);
+}
+
+/// Whether the compiler refuses the file for what it says alone: a variable
+/// that never changes, a discard too many. In the copy `_ = &x` might change
+/// `x`, and a probe is a use: with them it would compile, and run a program
+/// that is not valid.
+///
+/// A name that nobody uses is no reason: `const x = 7;` is written here to see
+/// the 7, and its probe is the use. Where nothing looks at the name, the
+/// compiler still says it, about the copy.
+///
+/// The compiler asks with a function that calls itself for each expression
+/// inside another, in a thread with a stack of 60 MiB. The frames here have
+/// the checks of a safe build, so the stack is bigger; what is not touched
+/// takes no memory. Without a thread the file is taken as good, as it was
+/// before anybody asked.
+const Refusal = struct {
+    allocator: std.mem.Allocator,
+    tree: Ast,
+    refused: bool = false,
+
+    const stack_size = 512 * 1024 * 1024;
+
+    fn ask(allocator: std.mem.Allocator, tree: Ast) bool {
+        var refusal: Refusal = .{ .allocator = allocator, .tree = tree };
+        const thread = std.Thread.spawn(.{ .stack_size = stack_size }, run, .{&refusal}) catch return false;
+        thread.join();
+        return refusal.refused;
+    }
+
+    fn run(refusal: *Refusal) void {
+        var zir = std.zig.AstGen.generate(refusal.allocator, refusal.tree) catch return;
+        defer zir.deinit(refusal.allocator);
+        if (!zir.hasCompileErrors()) return;
+        const errors = zir.extraData(Zir.Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
+        var at = errors.end;
+        for (0..errors.data.items_len) |_| {
+            const item = zir.extraData(Zir.Inst.CompileErrors.Item, at);
+            at = item.end;
+            if (!isUnusedName(zir.nullTerminatedString(item.data.msg))) refusal.refused = true;
+        }
+    }
+
+    fn isUnusedName(message: []const u8) bool {
+        for ([_][]const u8{ "unused local constant", "unused local variable", "unused capture" }) |known| {
+            if (std.mem.eql(u8, message, known)) return true;
+        }
+        return false;
+    }
+};
 
 /// Byte offset of every line's start, so a position is a binary search and
 /// a walk along one line rather than along the whole file.
@@ -274,9 +338,19 @@ const Index = struct {
 
     fn enclosingLoop(index: Index, node: Ast.Node.Index) ?LoopContext {
         const at = index.loops.around(index.tree, node) orelse return null;
+        // A function of a container declared in the loop cannot use the
+        // variable of the loop: "'i' not accessible from inner function".
+        if (index.functions.around(index.tree, node)) |function| {
+            if (index.functions.first[function] > index.loops.first[at]) return null;
+        }
         const loop = index.loops.payload[at];
         const loop_pos = index.position(index.tree.tokenStart(index.tree.nodeMainToken(loop)));
-        return .{ .line = loop_pos.line, .column = loop_pos.column, .variable = index.tree.tokenSlice(index.loops.extra[at]) };
+        return .{
+            .line = loop_pos.line,
+            .column = loop_pos.column,
+            .variable = index.tree.tokenSlice(index.loops.extra[at]),
+            .variable_byte = index.tree.tokenStart(index.loops.extra[at]),
+        };
     }
 };
 
@@ -284,6 +358,8 @@ const LoopContext = struct {
     line: usize,
     column: usize,
     variable: []const u8,
+    /// Where the loop names it.
+    variable_byte: usize,
 };
 
 fn plainIdentifier(value: []const u8) bool {
@@ -486,7 +562,7 @@ fn namesAllocatorType(tree: Ast, type_node: Ast.Node.Index) bool {
 }
 
 fn allocatorName(name: []const u8) bool {
-    return std.ascii.indexOfIgnoreCase(name, "allocator") != null or std.mem.eql(u8, name, "alloc") or
+    return std.ascii.findIgnoreCase(name, "allocator") != null or std.mem.eql(u8, name, "alloc") or
         std.mem.eql(u8, name, "gpa");
 }
 
@@ -611,7 +687,10 @@ fn selected(id: *const [32]u8, manual_ids: []const []const u8) bool {
 
 /// Put at the top of `main`: past its first hits a probe keeps only its
 /// latest value, and this sends what is still waiting when main returns.
-const flush_snippet = " defer @import(\"runzig_runtime.zig\").flush();";
+const flush_call = "runzig_runtime.zig\").flush();";
+
+/// The runtime as a file beside it imports it.
+const sibling_runtime = "runzig_runtime.zig";
 
 pub fn instrument(
     allocator: std.mem.Allocator,
@@ -621,10 +700,27 @@ pub fn instrument(
     manual_ids: []const []const u8,
     file_id: u32,
 ) !Result {
-    if (std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").probe(") != null or
-        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSource(") != null or
-        std.mem.indexOf(u8, source, "@import(\"runzig_runtime.zig\").logSourceLoop(") != null or
-        std.mem.indexOf(u8, source, flush_snippet) != null)
+    return instrumentWith(allocator, source, uri, auto_inspect, manual_ids, file_id, sibling_runtime);
+}
+
+/// `runtime_import` is the runtime's path from the folder the generated file
+/// is written to: Zig resolves an import from the file that has it, and the
+/// runtime is only at the top of the generated copy, so `utils/math.zig`
+/// has to import `../runzig_runtime.zig`.
+pub fn instrumentWith(
+    allocator: std.mem.Allocator,
+    source: [:0]const u8,
+    uri: []const u8,
+    auto_inspect: bool,
+    manual_ids: []const []const u8,
+    file_id: u32,
+    runtime_import: []const u8,
+) !Result {
+    // Whatever the folder: the end of the import is the same in all.
+    if (std.mem.indexOf(u8, source, "runzig_runtime.zig\").probe(") != null or
+        std.mem.indexOf(u8, source, "runzig_runtime.zig\").logSource(") != null or
+        std.mem.indexOf(u8, source, "runzig_runtime.zig\").logSourceLoop(") != null or
+        std.mem.indexOf(u8, source, flush_call) != null)
     {
         return .{
             .generated = try allocator.dupe(u8, source[0..source.len]),
@@ -632,7 +728,7 @@ pub fn instrument(
             .parse_diagnostics = try allocator.alloc(ParseDiagnostic, 0),
         };
     }
-    var tree = try Ast.parse(allocator, source, .zig);
+    var tree = try Ast.parse(allocator, source, .{ .mode = .zig });
     defer tree.deinit(allocator);
     // The index and its tables live only for this call.
     var scratch_arena = std.heap.ArenaAllocator.init(allocator);
@@ -716,7 +812,8 @@ pub fn instrument(
         const active = supported and (auto_inspect or is_manual);
         try probes.append(allocator, .{
             .probe_id = id,
-            .name = try allocator.dupe(u8, name),
+            .name = try readName(allocator, name),
+            .expression = name,
             .supported = supported,
             .reason = reason,
             .range = .{
@@ -763,7 +860,8 @@ pub fn instrument(
         const is_manual = selected(&id, manual_ids);
         try probes.append(allocator, .{
             .probe_id = id,
-            .name = try allocator.dupe(u8, name),
+            .name = try readName(allocator, name),
+            .expression = name,
             .supported = true,
             .reason = null,
             .range = .{
@@ -779,9 +877,19 @@ pub fn instrument(
         });
     }
 
+    // The copy is then the file as it is, and the compiler says why.
+    if (Refusal.ask(allocator, tree)) {
+        for (probes.items) |*probe| probe.insertion_byte = null;
+        return .{
+            .generated = try allocator.dupe(u8, source[0..source.len]),
+            .probes = try probes.toOwnedSlice(allocator),
+            .parse_diagnostics = &.{},
+        };
+    }
+
     const Insertion = struct {
         offset: usize,
-        kind: enum { probe, comment_open, log_block_open, log_marker, flush },
+        kind: enum { probe, discard_address, log_block_open, log_marker, flush },
         probe_index: usize = 0,
         line: usize = 0,
         column: usize = 0,
@@ -838,14 +946,22 @@ pub fn instrument(
         });
     }
 
-    // Zig 0.16 diagnoses `_ = value;` as a pointless discard once a probe also
-    // observes value. Comment only those exact AST assignments in the generated
-    // copy; all original bytes remain present and line counts stay unchanged.
-    // Active probes by name, then position: one binary search per discard.
+    // Zig 0.17 refuses `_ = value;` as a pointless discard once a probe or a
+    // marker also uses value. In the generated copy those become
+    // `_ = &value;`, which is a use like any other: right whether the value
+    // is used somewhere else or not, so a name taken for another variable of
+    // the same name costs nothing. (They were commented, which left the
+    // other variable unused, and could not be done before more text of the
+    // line.)
+    // What is observed by name, then position: one binary search per discard.
     const Observed = struct { name: []const u8, start_byte: usize };
     var observed_names: std.ArrayList(Observed) = .empty;
     for (probes.items) |probe| {
-        if (probe.insertion_byte != null) try observed_names.append(scratch, .{ .name = probe.name, .start_byte = probe.range.start_byte });
+        if (probe.insertion_byte != null) try observed_names.append(scratch, .{ .name = probe.expression, .start_byte = probe.range.start_byte });
+    }
+    for (insertions.items) |insertion| {
+        const loop = insertion.loop orelse continue;
+        try observed_names.append(scratch, .{ .name = loop.variable, .start_byte = loop.variable_byte });
     }
     const ObservedOrder = struct {
         fn lessThan(_: void, left: Observed, right: Observed) bool {
@@ -880,18 +996,11 @@ pub fn instrument(
         if (at == observed_names.items.len) continue;
         const candidate = observed_names.items[at];
         if (!std.mem.eql(u8, candidate.name, rhs_name) or candidate.start_byte > scope.last) continue;
-        const first = tree.tokenStart(tree.firstToken(node));
-        var last_token = tree.lastToken(node);
-        if (tree.tokenTag(last_token + 1) == .semicolon) last_token += 1;
-        const last = tree.tokenStart(last_token) + tree.tokenSlice(last_token).len;
-        const line_end = std.mem.indexOfScalarPos(u8, source, last, '\n') orelse source.len;
-        if (std.mem.trim(u8, source[last..line_end], " \t\r").len != 0) continue;
-        try insertions.append(allocator, .{ .offset = first, .kind = .comment_open });
+        try insertions.append(allocator, .{ .offset = tree.tokenStart(tree.firstToken(rhs)), .kind = .discard_address });
     }
     // Built front to back: inserting into the copy moved the whole tail once
     // per insertion. The sort is stable, so insertions at one offset keep
-    // the order they were found in (a probe before the commented discard
-    // right after it, not inside the comment).
+    // the order they were found in.
     std.mem.sort(Insertion, insertions.items, {}, struct {
         fn lessThan(_: void, left: Insertion, right: Insertion) bool {
             return left.offset < right.offset;
@@ -905,23 +1014,19 @@ pub fn instrument(
         try generated.appendSlice(allocator, source[copied..insertion.offset]);
         copied = insertion.offset;
         switch (insertion.kind) {
-            .comment_open => try generated.appendSlice(allocator, "// atomis: observed discard "),
-            .flush => try generated.appendSlice(allocator, flush_snippet),
+            .discard_address => try generated.append(allocator, '&'),
+            .flush => try generated.print(allocator, " defer @import(\"{s}\").flush();", .{runtime_import}),
             .log_block_open => try generated.appendSlice(allocator, "{ "),
             .log_marker => {
-                var snippet: [384]u8 = undefined;
                 const suffix: []const u8 = if (insertion.closes_loop_block) " }" else "";
-                const text = if (insertion.loop) |loop|
-                    try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{s}\" }}, {s});{s}", .{ file_id, insertion.line, insertion.column, loop.line, loop.column, loop.variable, loop.variable, suffix })
+                if (insertion.loop) |loop|
+                    try generated.print(allocator, " @import(\"{s}\").logSourceLoop(.{{ .file_id = {d}, .line = {d}, .column = {d}, .loop_line = {d}, .loop_column = {d}, .loop_name = \"{f}\" }}, {s});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, loop.line, loop.column, std.zig.fmtString(try readName(scratch, loop.variable)), loop.variable, suffix })
                 else
-                    try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").logSource(.{{ .file_id = {d}, .line = {d}, .column = {d} }});{s}", .{ file_id, insertion.line, insertion.column, suffix });
-                try generated.appendSlice(allocator, text);
+                    try generated.print(allocator, " @import(\"{s}\").logSource(.{{ .file_id = {d}, .line = {d}, .column = {d} }});{s}", .{ runtime_import, file_id, insertion.line, insertion.column, suffix });
             },
             .probe => {
                 const probe = probes.items[insertion.probe_index];
-                var snippet: [512]u8 = undefined;
-                const text = try std.fmt.bufPrint(&snippet, " @import(\"runzig_runtime.zig\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{s}\" }});", .{ &probe.probe_id, probe.name, probe.range.start_line, probe.range.start_column, probe.name });
-                try generated.appendSlice(allocator, text);
+                try generated.print(allocator, " @import(\"{s}\").probe(\"{s}\", {s}, .{{ .line = {d}, .column = {d}, .name = \"{f}\" }});", .{ runtime_import, &probe.probe_id, probe.expression, probe.range.start_line, probe.range.start_column, std.zig.fmtString(probe.name) });
             },
         }
     }
@@ -949,13 +1054,33 @@ test "main sends what its probes still hold when it returns" {
         std.testing.allocator.free(result.probes);
     }
     const generated = result.generated.?;
-    try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn main() !void {" ++ flush_snippet ++ "\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn main() !void { defer @import(\"runzig_runtime.zig\").flush();\n") != null);
     // Only the file's own main: a method named main is not the program's.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "flush()"));
     try std.testing.expectEqual(std.mem.count(u8, source, "\n"), std.mem.count(u8, generated, "\n"));
-    const generated_z = try std.testing.allocator.dupeZ(u8, generated);
+    const generated_z = try std.testing.allocator.dupeSentinel(u8, generated, 0);
     defer std.testing.allocator.free(generated_z);
     const again = try instrument(std.testing.allocator, generated_z, "file:///main.zig", true, &.{}, 0);
+    defer std.testing.allocator.free(again.generated.?);
+    try std.testing.expectEqualStrings(generated, again.generated.?);
+}
+
+test "a file in a folder imports the runtime from above it" {
+    const source: [:0]const u8 = "const std = @import(\"std\");\npub fn main() void {\n    const x: i32 = 2;\n    std.debug.print(\"{d}\\n\", .{x});\n    for (0..2) |i| std.debug.print(\"{d}\\n\", .{i});\n}\n";
+    const result = try instrumentWith(std.testing.allocator, source, "file:///a/b/c.zig", true, &.{}, 0, "../../runzig_runtime.zig");
+    defer {
+        if (result.generated) |generated| std.testing.allocator.free(generated);
+        for (result.probes) |probe| std.testing.allocator.free(probe.name);
+        std.testing.allocator.free(result.probes);
+    }
+    const generated = result.generated.?;
+    // The probe, both kinds of marker and the flush: none beside the file.
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, generated, "@import(\"../../runzig_runtime.zig\")."));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "@import(\"runzig_runtime.zig\")"));
+    // And such a copy is known for what it is.
+    const generated_z = try std.testing.allocator.dupeSentinel(u8, generated, 0);
+    defer std.testing.allocator.free(generated_z);
+    const again = try instrument(std.testing.allocator, generated_z, "file:///a/b/c.zig", true, &.{}, 0);
     defer std.testing.allocator.free(again.generated.?);
     try std.testing.expectEqualStrings(generated, again.generated.?);
 }
@@ -1172,8 +1297,8 @@ test "a container member const is never probed and the output parses" {
             try std.testing.expectEqualStrings("container-level declaration", probe.reason.?);
         }
     }
-    const sentinel = try arena.allocator().dupeZ(u8, generated);
-    var tree = try Ast.parse(arena.allocator(), sentinel, .zig);
+    const sentinel = try arena.allocator().dupeSentinel(u8, generated, 0);
+    var tree = try Ast.parse(arena.allocator(), sentinel, .{ .mode = .zig });
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     _ = &tree;
 }
@@ -1191,10 +1316,9 @@ test "a discard in another function keeps its name" {
     defer arena.deinit();
     const result = try instrument(arena.allocator(), source, "file:///discard.zig", true, &.{}, 0);
     const generated = result.generated.?;
-    // a's discard is now pointless (the probe observes y) and is commented;
-    // b's discards a PARAMETER a whole function away — commenting it was an
-    // "unused function parameter" build error on valid code.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "// atomis: observed discard"));
+    // a's discard is now pointless (the probe observes y) and takes the
+    // address; b's discards a PARAMETER a whole function away.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, generated, "_ = &y;"));
     try std.testing.expect(std.mem.indexOf(u8, generated, "pub fn b(y: i32) void {\n    _ = y;\n}") != null);
 }
 
@@ -1245,14 +1369,14 @@ test "freshly allocated memory is catalogued but never rendered" {
 }
 
 test "generated code is not reinstrumented" {
-    const source: [:0]const u8 = "pub fn main() void { const x = 1; }";
+    const source: [:0]const u8 = "pub fn main() void { const x = 1; _ = x; }";
     const first = try instrument(std.testing.allocator, source, "file:///once.zig", true, &.{}, 0);
     defer {
         for (first.probes) |probe| std.testing.allocator.free(probe.name);
         std.testing.allocator.free(first.probes);
         std.testing.allocator.free(first.generated.?);
     }
-    const sentinel = try std.testing.allocator.dupeZ(u8, first.generated.?);
+    const sentinel = try std.testing.allocator.dupeSentinel(u8, first.generated.?, 0);
     defer std.testing.allocator.free(sentinel);
     const second = try instrument(std.testing.allocator, sentinel, "file:///once.zig", true, &.{}, 0);
     defer {
@@ -1359,17 +1483,32 @@ test "a while condition passes only a plain variable" {
     try std.testing.expect(std.mem.indexOf(u8, generated, ".loop_line = 14, .loop_column = 5, .loop_name = \"outer\" }, outer);") != null);
 }
 
+test "a marker in a function of the loop's body does not name the loop's variable" {
+    const source: [:0]const u8 =
+        "const std = @import(\"std\");\npub fn main() void {\n" ++
+        "    for (0..3) |i| {\n" ++
+        "        const S = struct {\n            fn f() void {\n                std.debug.print(\"x\\n\", .{});\n            }\n        };\n" ++
+        "        S.f();\n        _ = i; std.debug.print(\"y\\n\", .{});\n    }\n}\n";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try instrument(arena.allocator(), source, "file:///nested.zig", true, &.{}, 0);
+    const generated = result.generated.?;
+    try std.testing.expect(std.mem.indexOf(u8, generated, "print(\"x\\n\", .{}); @import(\"runzig_runtime.zig\").logSource(") != null);
+    // The body itself still shows it, and its discard gives way.
+    try std.testing.expect(std.mem.indexOf(u8, generated, "_ = &i; std.debug.print(\"y\\n\", .{}); @import(\"runzig_runtime.zig\").logSourceLoop(") != null);
+}
+
 test "a probe and the discard right after it keep their order" {
     // Both insert at the same byte. Built front to back, the probe goes
-    // first, so commenting the discard cannot comment the probe out too.
+    // first, and the discard after it is still whole.
     const source: [:0]const u8 = "pub fn main() void {\n    const y = 1;_ = y;\n}\n";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = try instrument(arena.allocator(), source, "file:///tie.zig", true, &.{}, 0);
     const generated = result.generated.?;
     const probe_at = std.mem.indexOf(u8, generated, "probe(").?;
-    const comment_at = std.mem.indexOf(u8, generated, "// atomis: observed discard").?;
-    try std.testing.expect(probe_at < comment_at);
+    const discard_at = std.mem.indexOf(u8, generated, "_ = &y;\n}").?;
+    try std.testing.expect(probe_at < discard_at);
 }
 
 test "positions and scopes hold across a large file" {
@@ -1378,9 +1517,10 @@ test "positions and scopes hold across a large file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena.allocator(), "const std = @import(\"std\");");
     for (0..300) |k| try source.print(arena.allocator(),
-        \\fn f{d}(y: u32) u32 {{
-        \\    var total: u32 = y;
+        \\fn fun{d}(y: u32) u32 {{
+        \\    var total: u32 = 0;
         \\    for (0..2) |j| {{
         \\        total += 1;
         \\        std.debug.print("{{d}}", .{{j}});
@@ -1392,7 +1532,7 @@ test "positions and scopes hold across a large file" {
         \\}}
         \\
     , .{k});
-    const sentinel = try arena.allocator().dupeZ(u8, source.items);
+    const sentinel = try arena.allocator().dupeSentinel(u8, source.items, 0);
     const result = try instrument(arena.allocator(), sentinel, "file:///large.zig", true, &.{}, 0);
     const generated = result.generated.?;
     try std.testing.expectEqual(std.mem.count(u8, sentinel, "\n"), std.mem.count(u8, generated, "\n"));
@@ -1400,8 +1540,8 @@ test "positions and scopes hold across a large file" {
     try std.testing.expect(std.mem.indexOf(u8, generated, ".line = 3294, .column = 9, .loop_line = 3292, .loop_column = 5, .loop_name = \"j\" }, j);") != null);
     // Every `_ = z;` is commented (z is probed); no `_ = y;` is (a
     // parameter, never probed, even though `y` is a name in scope).
-    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, generated, "// atomis: observed discard _ = z;"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "// atomis: observed discard _ = y;"));
+    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, generated, "_ = &z;"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, generated, "_ = &y;"));
 }
 
 test "a left-deep operator chain is indexed in linear time" {
@@ -1414,7 +1554,7 @@ test "a left-deep operator chain is indexed in linear time" {
     try source.appendSlice(arena.allocator(), "pub fn main() void {\n    var x: u64 = 1;\n    _ = &x;\n    const y = x");
     for (1..40_000) |_| try source.appendSlice(arena.allocator(), " + x");
     try source.appendSlice(arena.allocator(), ";\n    _ = y;\n}\n");
-    const sentinel = try arena.allocator().dupeZ(u8, source.items);
+    const sentinel = try arena.allocator().dupeSentinel(u8, source.items, 0);
     const started = std.Io.Clock.awake.now(std.testing.io);
     const result = try instrument(arena.allocator(), sentinel, "file:///chain.zig", true, &.{}, 0);
     const elapsed = started.durationTo(std.Io.Clock.awake.now(std.testing.io)).toMilliseconds();
@@ -1540,4 +1680,49 @@ test "slots of a managed list and a realloc through any receiver are not probed 
         if (probe.insertion_byte != null) lines[probe.range.start_line] = true;
     }
     try std.testing.expect(!lines[4] and !lines[6]);
+}
+
+test "a file that the compiler refuses is copied as it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][:0]const u8{
+        "pub fn main() void {\n    const unused = 1;\n    var never: u8 = 1;\n    _ = never;\n}\n",
+        "pub fn main() void {\n    var never: u8 = 1;\n    _ = never;\n}\n",
+        "pub fn main() void {\n    const used: u8 = 1;\n    _ = used;\n    f(used);\n}\nfn f(_: u8) void {}\n",
+    }) |source| {
+        const result = try instrument(arena.allocator(), source, "file:///bad.zig", true, &.{}, 0);
+        try std.testing.expectEqualStrings(source, result.generated.?);
+        for (result.probes) |probe| try std.testing.expectEqual(null, probe.insertion_byte);
+    }
+}
+
+test "a name that nobody uses has its probe, which is the use" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][2][:0]const u8{
+        .{ "pub fn main() void { const x: i32 = 7; }\n", ".probe(" },
+        .{ "pub fn main() void {\n    for (0..2) |i| {\n        std.debug.print(\"\", .{});\n    }\n}\nconst std = @import(\"std\");\n", ".logSourceLoop(" },
+    }) |row| {
+        const result = try instrument(arena.allocator(), row[0], "file:///unused.zig", true, &.{}, 0);
+        try std.testing.expect(std.mem.indexOf(u8, result.generated.?, row[1]) != null);
+    }
+}
+
+test "a name in quotes is written as it is and read without them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const letters: [300]u8 = @splat('n');
+    const long: []const u8 = &letters;
+    const source = try std.fmt.allocPrintSentinel(
+        arena.allocator(),
+        "pub fn main() void {{\n    var @\"a \\\"b\\\"\": u8 = 1;\n    @\"a \\\"b\\\"\" = 2;\n    const {s}: u8 = 3;\n    _ = {s};\n}}\n",
+        .{ long, long },
+        0,
+    );
+    const result = try instrument(arena.allocator(), source, "file:///names.zig", true, &.{}, 0);
+    try std.testing.expectEqualStrings("a \"b\"", result.probes[0].name);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.generated.?, ", @\"a \\\"b\\\"\", .{"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.generated.?, ".name = \"a \\\"b\\\"\" }"));
+    const named = try std.fmt.allocPrint(arena.allocator(), ".name = \"{s}\"", .{long});
+    try std.testing.expect(std.mem.indexOf(u8, result.generated.?, named) != null);
 }
