@@ -25,9 +25,12 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <mach-o/ldsyms.h>
+#include <mach-o/loader.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #elif defined(__linux__)
+#include <link.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
@@ -120,6 +123,71 @@ static int copy_from(char *to, uintptr_t from, size_t size) {
 #endif
 }
 
+/* Where the constants of the program are, its string literals above all: the
+ * pieces of its own file that it cannot write to. They are there for as long
+ * as it runs, so a read of them needs no kernel. That costs 0.5 us, which a
+ * loop of some million turns feels, and most texts of a loop are literals. */
+static struct {
+	uintptr_t start, end;
+} constants[4];
+
+#if defined(__APPLE__)
+/* For the first thread the system is asked each time. */
+static size_t main_stack;
+
+static void find_constants(void) {
+	main_stack = pthread_get_stacksize_np(pthread_self());
+	const char *command = (const char *)(&_mh_execute_header + 1);
+	for (uint32_t left = _mh_execute_header.ncmds; left > 0; left--) {
+		const struct segment_command_64 *segment = (const void *)command;
+		/* The one that starts with the header, and has the program. */
+		if (segment->cmd == LC_SEGMENT_64 && segment->fileoff == 0 && segment->filesize > 0) {
+			constants[0].start = (uintptr_t)&_mh_execute_header;
+			constants[0].end = constants[0].start + segment->vmsize;
+			return;
+		}
+		command += segment->cmdsize;
+	}
+}
+#elif defined(__linux__)
+static int find_in(struct dl_phdr_info *file, size_t size, void *data) {
+	(void)size; (void)data;
+	size_t found = 0;
+	for (size_t at = 0; at < file->dlpi_phnum; at++) {
+		const ElfW(Phdr) *piece = &file->dlpi_phdr[at];
+		if (piece->p_type != PT_LOAD || (piece->p_flags & (PF_R | PF_W)) != PF_R) continue;
+		if (found == sizeof constants / sizeof *constants) break;
+		constants[found].start = file->dlpi_addr + piece->p_vaddr;
+		constants[found++].end = file->dlpi_addr + piece->p_vaddr + piece->p_memsz;
+	}
+	/* The program is the first file: no more. */
+	return 1;
+}
+
+static void find_constants(void) {
+	dl_iterate_phdr(find_in, NULL);
+}
+#else
+static void find_constants(void) {}
+#endif
+
+/* The end of the memory around `at` that cannot go away while this looks at
+ * it, or 0: the constants, and what the functions that wait for this one have
+ * on the stack. A coroutine that runs on a stack of its own is not on the one
+ * of its thread, and only a Mac tells the bounds of that for nothing. */
+static uintptr_t end_of_what_stays(uintptr_t at) {
+	for (size_t piece = 0; piece < sizeof constants / sizeof *constants; piece++)
+		if (at >= constants[piece].start && at < constants[piece].end) return constants[piece].end;
+#if defined(__APPLE__)
+	const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+	const uintptr_t base = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+	if (at >= here && at < base &&
+	    base - here <= (pthread_main_np() ? main_stack : pthread_get_stacksize_np(pthread_self())))
+		return base;
+#endif
+	return 0;
+}
+
 #define MAX_STRING 500
 
 int __atomis_text_copy(char *out, const void *from, __atomis_size size) {
@@ -133,13 +201,24 @@ int __atomis_text_string(char *out, const void *value, int *cut) {
 	const uintptr_t start = (uintptr_t)value;
 	size_t used = 0;
 	int ended = 0;
+	const uintptr_t end = end_of_what_stays(start);
+	if (end != 0) {
+		const char *text = value;
+		const size_t room = end - start < MAX_STRING ? end - start : MAX_STRING;
+		while (used < room && !ended) {
+			out[used] = text[used];
+			if (out[used] == '\0') ended = 1;
+			else used++;
+		}
+		if (!ended && used < MAX_STRING) return -1;
+	}
 	/* By pieces that never cross a page: one that cannot be read must not
 	 * hide a text that ends before it. */
 	while (used < MAX_STRING && !ended) {
 		size_t piece = 4096 - ((start + used) & 4095);
 		if (piece > MAX_STRING - used) piece = MAX_STRING - used;
 		if (!copy_from(out + used, start + used, piece)) return -1;
-		for (size_t end = used + piece; used < end && !ended;)
+		for (const size_t stop = used + piece; used < stop && !ended;)
 			if (out[used] == '\0') ended = 1;
 			else used++;
 	}
@@ -655,6 +734,7 @@ __attribute__((constructor)) static void start(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 	real_write = (writer)dlsym(RTLD_NEXT, "write");
+	find_constants();
 	pthread_sigmask(SIG_SETMASK, NULL, &mask_at_start);
 	pthread_atfork(before_fork, after_fork_in_parent, after_fork);
 }

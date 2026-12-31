@@ -1292,6 +1292,54 @@ int main(void) {
 	assert.deepEqual(sent.map((probe) => [probe.probeId, probe.preview, probe.hits]), [["whole", "kept", 1]]);
 });
 
+test("C: a text that cannot go away is read without the kernel, and says the same", () => {
+	// A safe read of the kernel is 0.5 us, and a loop does millions.
+	const sent = runInsideRuntime(`#include <stdlib.h>
+#include <string.h>
+static double read_for(const char *text, const char *expected) {
+	char out[__ATOMIS_PREVIEW_ROOM];
+	int cut = 0;
+	struct timespec from, to;
+	double best = 1e9;
+	for (int round = 0; round < 5; round++) {
+		clock_gettime(CLOCK_MONOTONIC, &from);
+		for (int i = 0; i < 20000; i++)
+			if (__atomis_text_string(out, text, &cut) != (int)length_of(expected)) abort();
+		clock_gettime(CLOCK_MONOTONIC, &to);
+		const double took = (to.tv_sec - from.tv_sec) * 1e3 + (to.tv_nsec - from.tv_nsec) / 1e6;
+		if (took < best) best = took;
+	}
+	for (size_t at = 0; at <= length_of(expected); at++) if (out[at] != expected[at]) abort();
+	if (cut) abort();
+	return best;
+}
+static char kept[] = "a text";
+static void *in_a_thread(void *result) {
+	char own[] = "a text";
+	*(double *)result = read_for(own, "a text");
+	return NULL;
+}
+int main(void) {
+	char own[] = "a text", *heap = strdup("a text");
+	const char *literal = "a text";
+	double thread;
+	pthread_t other;
+	pthread_create(&other, NULL, in_a_thread, &thread);
+	pthread_join(other, NULL);
+	if (end_of_what_stays((uintptr_t)heap) || end_of_what_stays((uintptr_t)kept) || end_of_what_stays(1)) abort();
+	dprintf(3, "{\\"heap\\":%f,\\"literal\\":%f,\\"stack\\":%f,\\"thread\\":%f}\\n",
+	        read_for(heap, "a text"), read_for(literal, "a text"), read_for(own, "a text"), thread);
+	return 0;
+}
+`);
+	const { heap, literal, stack, thread } = sent[0];
+	assert.ok(literal * 2 < heap, `${literal} ms, and ${heap} ms with the kernel`);
+	if (process.platform === "darwin") {
+		assert.ok(stack * 2 < heap, `${stack} ms, and ${heap} ms with the kernel`);
+		assert.ok(thread * 2 < heap, `${thread} ms, and ${heap} ms with the kernel`);
+	}
+});
+
 test("C++: a value takes no memory with the program's own operator new", (t) => {
 	// A program that counts its allocations must count its own, and one that
 	// has none left must go on.
