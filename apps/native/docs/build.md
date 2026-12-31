@@ -2,26 +2,23 @@
 
 All of this is done in `apps/native`.
 
-It needs Zig 0.17.1, `glslc`, and the libraries of Wayland and Vulkan. Nothing is downloaded: the three packages
-that gpuzi asks for must already be in the cache of Zig.
+It needs Zig 0.17.1, `glslc`, and the libraries of Wayland and Vulkan. On Ubuntu:
+
+```sh
+sudo apt-get install glslc libvulkan-dev libwayland-dev wayland-protocols libharfbuzz-dev libfreetype-dev \
+  libfontconfig-dev libxkbcommon-dev xkb-data libx11-data mesa-vulkan-drivers
+```
 
 ## The two dependencies
 
-They are copies in `deps/`, which git ignores. Each one is a commit of another repository. gpuzi is public; Blinky is not yet, and
-until it is this app only builds with a copy of it, and it is not in the CI. Then both become dependencies of `build.zig.zon`, with their address and their hash.
-
-| Folder | Commit | Version |
-| --- | --- | --- |
-| `deps/gpuzi` | `89f4657`, `main` of gpuzi | 0.9.0 |
-| `deps/blinky` | `317ff756` of Blinky | 0.8.0 |
+[gpuzi](https://github.com/Osmait/gpuzi) makes the window and [Blinky](https://github.com/Osmait/blinky) the text. `build.zig.zon` names
+one commit of each, with its hash, and Zig downloads them the first time. To go to another commit:
 
 ```sh
-mkdir -p deps/gpuzi deps/blinky
-git -C GPUZI archive 89f4657 | tar -x -C deps/gpuzi
-git -C BLINKY archive 317ff756 | tar -x -C deps/blinky
+zig fetch --save=blinky git+https://github.com/Osmait/blinky#COMMIT
 ```
 
-Nobody changes what is in `deps/`. What they lack is in `gaps.md`.
+Nobody changes them here. What they lack is in `gaps.md`.
 
 ## On a Mac
 

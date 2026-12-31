@@ -24,6 +24,10 @@ A local-first **Zig, Rust, Go, TypeScript/JavaScript, Python, C and C++** playgr
   </tbody>
 </table>
 
+## Native version
+
+[`apps/native`](apps/native/README.md) is the same Atomis without a browser: a window in Zig for Linux (Wayland) and macOS, with the server of this repository. It is new, and it has to be built from source.
+
 ## Requirements
 
 - Linux or macOS

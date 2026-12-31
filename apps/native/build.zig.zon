@@ -4,8 +4,14 @@
     .fingerprint = 0x174cdc8973a510c1,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .blinky = .{ .path = "deps/blinky" },
-        .gpuzi = .{ .path = "deps/gpuzi" },
+        .blinky = .{
+            .url = "git+https://github.com/Osmait/blinky#72d89a63a4a6a88aecea897e6f9d1f26d8710817",
+            .hash = "blinky-0.8.0-q3lI9cO1kQCHp6prF-ohaJDCPQidFPwF9TYN5tCnwhpZ",
+        },
+        .gpuzi = .{
+            .url = "git+https://github.com/Osmait/gpuzi#89f4657ddc20fefcaff544df04059cdc751f725f",
+            .hash = "gpuzi-0.9.0-p4FNwXDqeQBC4hjBBmMV350X9_8yRCN0KpAk2-7Wxapx",
+        },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .paths = .{ "build.zig", "build.zig.zon", "packing", "src" },
 }

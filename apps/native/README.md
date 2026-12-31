@@ -2,7 +2,7 @@
 
 The same Atomis without a browser: a window in Zig that uses the server of `apps/server-rs`, so the languages, the workspaces and
 the settings are the ones of the web version. The window is made with [gpuzi](https://github.com/Osmait/gpuzi), and the text with
-Blinky, an editor core in C with Vim, language servers and many cursors.
+[Blinky](https://github.com/Osmait/blinky), an editor core in C with Vim, language servers and many cursors.
 
 | Page | What it has |
 | --- | --- |
