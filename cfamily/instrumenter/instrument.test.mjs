@@ -1583,7 +1583,7 @@ int main() {
 	assert.match(built.stdout, /^9 4 3\n/);
 	// Run as a function, it still has its value.
 	const doubled = built.probes.filter((probe) => probe.name === "doubled");
-	assert.deepEqual([...new Set(doubled.map((probe) => probe.preview))], ["4"]);
+	assert.deepEqual(doubled.map((probe) => probe.preview), ["4"]);
 });
 
 test("C: a program may have the names that the runtime needs", (t) => {
@@ -1708,3 +1708,60 @@ int main(void) {
 		assert.ok(built.probes.some((probe) => probe.name === "seen" && probe.hits >= 300));
 	});
 }
+
+test("C++: templates and lambdas have one probe for each place", (t) => {
+	// clang writes a template again for each type it is used with, and a
+	// lambda again as its class: a value was taken once for each copy.
+	const source = `#include <cstdio>
+template <class T> T twice(T v) {
+	T r = v * 2;
+	std::printf("twice\\n");
+	return r;
+}
+template <> long twice<long>(long v) {
+	long special = v * 3;
+	return special;
+}
+template <class T> struct Box {
+	T value;
+	T half() {
+		T h = value / 2;
+		return h;
+	}
+};
+template <class T> constexpr T square(T v) {
+	T s = v * v;
+	return s;
+}
+int main() {
+	twice(1);
+	twice(2);
+	twice(1.5);
+	twice(7L);
+	Box<int>{8}.half();
+	Box<double>{9}.half();
+	auto add = [](auto x) {
+		auto d = x + 1;
+		return d;
+	};
+	add(1);
+	add(2.5);
+	auto plain = [n = 4](int x) {
+		int e = x + n;
+		return e;
+	};
+	plain(1);
+	int from = [](int x) { int inner = x; return inner; }(5);
+	return square(from) == 25 ? 0 : 1;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	const names = built.results["main.cpp"].probes.map((probe) => probe.name).sort();
+	assert.deepEqual(names, ["add", "d", "e", "from", "h", "inner", "plain", "r", "s", "special"]);
+	const last = lastOf(built.probes);
+	assert.deepEqual(
+		[last.r, last.special, last.h, last.d, last.e, last.inner],
+		[["3", 3], ["21", 1], ["4.5", 2], ["3.5", 2], ["5", 1], ["5", 1]],
+	);
+});

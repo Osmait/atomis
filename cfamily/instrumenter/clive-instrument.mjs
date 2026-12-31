@@ -81,6 +81,27 @@ const LEFTMOST_KINDS = new Set([
 	"MaterializeTemporaryExpr",
 ]);
 
+/** The parts of a node that are written in the file. clang adds copies: a
+ * template once more for each set of types that it is used with, and a
+ * lambda once more as the class of its closure (inside of the expression,
+ * or beside the variable). A probe of a copy goes to the same place as the
+ * one of the original, which then has its value taken several times for
+ * each pass. */
+function writtenChildren(node) {
+	const children = (node?.inner ?? []).filter(
+		(child) => !child?.definitionData?.isLambda,
+	);
+	if (!node?.kind) return children;
+	if (node.kind !== "FunctionTemplateDecl" && node.kind !== "ClassTemplateDecl")
+		return children;
+	const pattern = children.findIndex((child) =>
+		/^(?:Function|CXXMethod|CXXConstructor|CXXDestructor|CXXConversion|CXXDeductionGuide|CXXRecord)Decl$/.test(
+			child?.kind ?? "",
+		),
+	);
+	return pattern < 0 ? children : children.slice(0, pattern + 1);
+}
+
 function makeStubs(source) {
 	const stubDir = mkdtempSync(join(tmpdir(), "atomis-stubs-"));
 	for (const match of source.matchAll(/^\s*#\s*include\s*<([^>]+)>/gm)) {
@@ -183,8 +204,11 @@ export function instrument(source, options) {
 
 	const sourceLineOf = () => state.line;
 
+	const probed = new Set();
 	const recordProbe = (varDecl, statementEnd, reason) => {
 		const loc = track(varDecl.loc) ?? {};
+		if (probed.has(loc.offset)) return;
+		probed.add(loc.offset);
 		const line = sourceLineOf();
 		const column = typeof loc.col === "number" ? loc.col : 1;
 		const startByte = typeof loc.offset === "number" ? loc.offset : 0;
@@ -297,7 +321,7 @@ export function instrument(source, options) {
 	const visit = (node, parent) => {
 		if (!node || typeof node !== "object" || !node.kind) {
 			track(node?.loc);
-			for (const child of node?.inner ?? []) visit(child, parent);
+			for (const child of writtenChildren(node)) visit(child, parent);
 			return;
 		}
 		const range = rangeOf(node);
@@ -329,7 +353,7 @@ export function instrument(source, options) {
 				typeof bodyBegin === "number" &&
 				/\bconst(?:expr|eval)\b/.test(byteSlice(range.begin, bodyBegin));
 			if (constLambda) constDepth += 1;
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			if (constLambda) constDepth -= 1;
 			loops.length = depth;
 			return;
@@ -337,13 +361,12 @@ export function instrument(source, options) {
 
 		if (
 			node.constexpr === true &&
-			!parent?.definitionData?.isLambda &&
 			/^(?:Function|CXXMethod|CXXConstructor|CXXDestructor|CXXConversion)Decl$/.test(
 				node.kind,
 			)
 		) {
 			constDepth += 1;
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			constDepth -= 1;
 			return;
 		}
@@ -386,7 +409,7 @@ export function instrument(source, options) {
 			loops.push(meta);
 			if (inMain && range)
 				loopRanges.push({ ...meta, begin: range.begin, end: range.end });
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			loops.pop();
 			return;
 		}
@@ -396,7 +419,7 @@ export function instrument(source, options) {
 		if (node.kind === "CompoundStmt") {
 			const loop = loops.at(-1);
 			const variable = loop?.variable;
-			for (const child of node.inner ?? []) visit(child, node);
+			for (const child of writtenChildren(node)) visit(child, node);
 			if (loop) loop.variable = variable;
 			return;
 		}
@@ -461,9 +484,6 @@ export function instrument(source, options) {
 			else if (/\bcout\b|\bprintf\s*\(|\bputs\s*\(/.test(text)) fd = 1;
 			const held = heldPrint(text, programNames);
 			if (held) fd = held.fd;
-			// clang dumps a lambda's body twice (under the LambdaExpr and
-			// under its closure class): one marker per statement, and a held
-			// print's lock released once.
 			if (fd && !markedStatements.has(range.begin)) {
 				markedStatements.add(range.begin);
 				const enclosing = loops.at(-1);
@@ -484,7 +504,7 @@ export function instrument(source, options) {
 			}
 		}
 
-		for (const child of node.inner ?? []) visit(child, node);
+		for (const child of writtenChildren(node)) visit(child, node);
 	};
 	visit(dump, undefined);
 
