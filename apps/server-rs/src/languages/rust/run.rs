@@ -1467,4 +1467,25 @@ fn h_waits() {}
         assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
         assert_eq!(run.values["last"], [("7".to_string(), 1)]);
     }
+
+    /// Past its first hits a value keeps less, and reads the same: cut at
+    /// 512 bytes and marked, and with the short name of its type.
+    #[tokio::test]
+    async fn the_last_value_of_a_loop_reads_like_the_first() {
+        let source = "struct Hidden;\nfn main() {\n    for i in 0..150 {\n        let text = \"é\".repeat(300);\n        let exact = \"a\".repeat(510);\n        let hidden = std::sync::Arc::new(vec![Some(i)]);\n        let secret = Hidden;\n    }\n}\n";
+        let run = whole_run(Language::Rust, &[("main.rs", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        for (name, last) in [
+            ("text", format!("\"{}…", "é".repeat(255))),
+            ("exact", format!("\"{}\"", "a".repeat(510))),
+            ("hidden", "[Some(149)]".to_string()),
+            ("secret", "<no Debug: Hidden>".to_string()),
+        ] {
+            let values = &run.values[name];
+            assert_eq!(values.last(), Some(&(last, 150)), "{name}");
+            if name != "hidden" {
+                assert_eq!(values[0].0, values[values.len() - 1].0, "{name}");
+            }
+        }
+    }
 }
