@@ -83,6 +83,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 	const manual = new Set(manualIds);
 	const probes = [];
 	const insertions = [];
+	// The loops around the node being visited, the innermost last.
 	const loops = [];
 
 	const position = (pos) => {
@@ -199,6 +200,82 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 		return "";
 	};
 
+	// The names a node declares for what is inside of it, each found once.
+	const declaredIn = new Map();
+	const declaredNames = (scope) => {
+		const known = declaredIn.get(scope);
+		if (known) return known;
+		const names = new Set();
+		const bind = (name) => {
+			if (!name) return;
+			if (ts.isIdentifier(name)) names.add(name.text);
+			else
+				for (const element of name.elements)
+					if (ts.isBindingElement(element)) bind(element.name);
+		};
+		const bindList = (list) => {
+			for (const declaration of list.declarations) bind(declaration.name);
+		};
+		const bindStatements = (statements) => {
+			for (const statement of statements) {
+				// A `var` is of its function, and in a loop of the same
+				// function it is the loop's own variable.
+				if (
+					ts.isVariableStatement(statement) &&
+					statement.declarationList.flags & ts.NodeFlags.BlockScoped
+				)
+					bindList(statement.declarationList);
+				else if (
+					ts.isFunctionDeclaration(statement) ||
+					ts.isClassDeclaration(statement) ||
+					ts.isEnumDeclaration(statement)
+				)
+					bind(statement.name);
+			}
+		};
+		// The `var`s of a function, wherever they are in it.
+		const bindVars = (node) => {
+			if (ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node)) return;
+			if (
+				ts.isVariableDeclarationList(node) &&
+				!(node.flags & ts.NodeFlags.BlockScoped)
+			)
+				bindList(node);
+			ts.forEachChild(node, bindVars);
+		};
+		if (ts.isBlock(scope) || ts.isModuleBlock(scope)) bindStatements(scope.statements);
+		else if (ts.isCaseBlock(scope))
+			for (const clause of scope.clauses) bindStatements(clause.statements);
+		else if (ts.isCatchClause(scope)) bind(scope.variableDeclaration?.name);
+		else if (
+			(ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope)) &&
+			scope.initializer &&
+			ts.isVariableDeclarationList(scope.initializer) &&
+			scope.initializer.flags & ts.NodeFlags.BlockScoped
+		)
+			bindList(scope.initializer);
+		else if (ts.isClassLike(scope)) bind(scope.name);
+		else if (ts.isClassStaticBlockDeclaration(scope)) ts.forEachChild(scope, bindVars);
+		else if (ts.isFunctionLike(scope)) {
+			if (ts.isFunctionExpression(scope)) bind(scope.name);
+			if (!ts.isArrowFunction(scope)) names.add("arguments");
+			for (const parameter of scope.parameters) bind(parameter.name);
+			if (scope.body) ts.forEachChild(scope.body, bindVars);
+		}
+		declaredIn.set(scope, names);
+		return names;
+	};
+
+	// Whether `variable` is, where `node` is, still the one of the loop: a
+	// declaration of the same name between the two hides it. A marker that
+	// reads the name then shows another value, or throws a ReferenceError
+	// when that declaration comes after it.
+	const readsLoopVariable = (node, loop) => {
+		for (let at = node.parent; at && at !== loop.node; at = at.parent)
+			if (declaredNames(at).has(loop.variable)) return false;
+		return true;
+	};
+
 	const visit = (node) => {
 		if (
 			ts.isForStatement(node) ||
@@ -208,12 +285,17 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 			ts.isDoStatement(node)
 		) {
 			const at = position(node.getStart(sourceFile));
-			// A condition's variable is read inside the body, where a
-			// declaration of the same name may shadow it (and still be in its
-			// temporal dead zone); its read must never throw.
+			// The body of a `do` runs before its condition, whose variable
+			// may not be there yet; its read must never throw.
 			const variable = loopVariable(node);
 			const conditional = ts.isWhileStatement(node) || ts.isDoStatement(node);
+			// Only the body is in the loop: the list of a `for … of` and the
+			// start of a `for` run when its variable is not there yet.
+			ts.forEachChild(node, (child) => {
+				if (child !== node.statement) visit(child);
+			});
 			loops.push({
+				node,
 				line: at.line,
 				column: at.column,
 				variable,
@@ -221,7 +303,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 					? `(() => { try { return ${variable}; } catch { return void 0; } })()`
 					: variable,
 			});
-			ts.forEachChild(node, visit);
+			visit(node.statement);
 			loops.pop();
 			return;
 		}
@@ -252,7 +334,7 @@ export function instrument(source, uri, autoInspect, manualIds, fileId) {
 			const fd = consoleFd(node.expression);
 			const at = position(node.getStart(sourceFile));
 			const enclosing = loops.at(-1);
-			if (enclosing?.variable)
+			if (enclosing?.variable && readsLoopVariable(node, enclosing))
 				appendStatement(
 					node,
 					`__atomis_log_loop(${fd}, ${fileId}, ${at.line}, ${at.column}, ${enclosing.line}, ${enclosing.column}, ${JSON.stringify(enclosing.variable)}, ${enclosing.value});`,

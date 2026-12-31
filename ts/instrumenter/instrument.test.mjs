@@ -165,6 +165,43 @@ do { console.log("in"); const x = 0; const undefined = 0; } while (x-- > 0);
 	assert.deepEqual(shadowed.logs, ["in", "in"]);
 });
 
+test("a marker never reads a loop variable that is another one there", () => {
+	// Each of these threw a ReferenceError only once instrumented: where the
+	// print is, the name is a later declaration, not the loop's variable.
+	const run = runInstrumented(`
+const users = ["a", "b"];
+for (const user of users) {
+	const handle = () => { console.log("closure"); const user = "inner"; return user; };
+	handle();
+}
+for (const user of users) { console.log("block"); const user = "inner"; }
+for (const user of users) { switch (1) { case 1: console.log("case"); let user = 1; } }
+for (const user of users) { (function () { { console.log("var"); } if (user) { var user = 1; } })(); }
+for (const user of users) { console.log("function"); class user {} }
+for (const user of users) { const C = class user { static { console.log("class"); } }; }
+for (const user of users) { const f = (user) => { console.log("parameter"); }; f("p"); }
+for (const user of users) { try { throw "e"; } catch (user) { console.log("catch"); } }
+for (const user of users.map((name) => { console.log("iterable"); return name; })) {}
+for (let i = (() => { console.log("start"); return 0; })(); i < 1; i++) {}
+for (const user of users) { for (const [user] of [["x"]].map((e) => { console.log("nested"); return e; })) {} }
+`);
+	assert.deepEqual(run.logs, [
+		...["closure", "block", "case", "var", "function", "class", "parameter", "catch", "iterable"].flatMap((name) => [name, name]),
+		"start", "nested", "nested",
+	]);
+	// None of them shows the value of the other variable.
+	assert.deepEqual(run.loopValues, []);
+});
+
+test("a closure in a loop still shows the loop's variable", () => {
+	const run = runInstrumented(`
+for (const user of ["a", "b"]) { const f = () => { const other = 1; console.log("hi"); }; f(); }
+let left = 2;
+while (left > 0) { [1].forEach((x) => { console.log(x); }); left--; }
+`);
+	assert.deepEqual(run.loopValues, ["a", "b", 2, 1]);
+});
+
 test("markers after a brace-less if, else or loop body stay inside it", () => {
 	const run = runInstrumented(`
 const ok = false;
