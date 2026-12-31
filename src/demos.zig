@@ -44,6 +44,7 @@ pub const Kind = struct {
             .input = kind.input,
             .dependencies = version.dependencies,
             .serves = kind.serves,
+            .types = kind.is_typed,
         };
     }
 };
@@ -119,6 +120,7 @@ test "the demos that somebody looks for" {
     try std.testing.expect(seed.serves and seed.files[0].source.len > 1000);
     try std.testing.expectEqualStrings("main.c", seed.files[0].path);
     try std.testing.expectEqual(null, kinds[3].seed(.zig, &file));
+    try std.testing.expect(!seed.types and kinds[0].seed(.py, &file).?.types);
 }
 
 test "the routes of the demos that serve" {

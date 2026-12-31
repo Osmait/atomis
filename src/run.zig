@@ -286,6 +286,7 @@ pub const Run = struct {
 
     fn finish(run: *Run, ended: *const wire.Result) void {
         if (ended.cancelled) return;
+        if (ended.did_run()) run.drop_older_values();
         const summary: ?*const wire.Summary = if (run.summary) |*one| &one.value else null;
         const is_failing = if (summary) |one| one.failed + one.leaked > 0 else false;
         run.runs += 1;
@@ -302,6 +303,17 @@ pub const Run = struct {
         run.was_failing = is_failing;
     }
 
+    /// What this run did not make was made by another program, or with another input.
+    fn drop_older_values(run: *Run) void {
+        var index = run.values.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!run.is_older(&run.values.items[index])) continue;
+            var gone = run.values.orderedRemove(index);
+            gone.deinit(run.gpa);
+        }
+    }
+
     /// Nothing will say how the run ended.
     pub fn lose(run: *Run) void {
         if (run.state.is_active() or run.state == .debouncing) run.state = .cancelled;
@@ -313,6 +325,11 @@ pub const Run = struct {
     pub fn value_of(run: *const Run, probe_id: []const u8) ?*Value {
         for (run.values.items) |*one| if (std.mem.eql(u8, one.now.value.probeId, probe_id)) return one;
         return null;
+    }
+
+    /// An older run made it, and this one did not come there: not yet, or never.
+    pub fn is_older(run: *const Run, value: *const Value) bool {
+        return !run.is_current(value.now.value.runId);
     }
 
     pub fn probe_of(run: *const Run, probe_id: []const u8) ?*const wire.Probe {
@@ -487,6 +504,43 @@ test "a run from its start to its end" {
         \\{"type":"probe.catalog","documentVersion":2,"probes":[{"probeId":"q"}]}
     );
     try testing.expectEqual(0, run.values.items.len);
+}
+
+test "a value of the run before is old, and goes away when the program ends" {
+    var run: Run = .init(testing.allocator);
+    defer run.deinit();
+    const start =
+        \\{"type":"run.state","documentVersion":1,"runId":"RUN","state":"instrumenting"}
+    ;
+    const value =
+        \\{"type":"probe_value","documentVersion":1,"runId":"RUN","probeId":"p","line":2,"preview":"35","count":1}
+    ;
+    const end =
+        \\{"type":"run.finished","documentVersion":1,"runId":"RUN","result":{"executionMs":1,"exitCode":0,"signal":null,"timedOut":false,"cancelled":false}}
+    ;
+    // The compiler refused it, or somebody stopped it, so no program said that the line does not run.
+    const refused =
+        \\{"type":"run.finished","documentVersion":1,"runId":"RUN","result":{"executionMs":0,"exitCode":1,"signal":null,"timedOut":false,"cancelled":false}}
+    ;
+    const stopped =
+        \\{"type":"run.finished","documentVersion":1,"runId":"RUN","result":{"executionMs":1,"exitCode":0,"signal":null,"timedOut":false,"cancelled":true}}
+    ;
+    for ([_][]const u8{ start, value, end }) |event| try say_of(&run, "a", event);
+    try testing.expect(!run.is_older(run.value_of("p").?));
+    for ([_][]const u8{ "b", "c" }, [_][]const u8{ refused, stopped }) |id, last| {
+        try say_of(&run, id, start);
+        try testing.expect(run.is_older(run.value_of("p").?));
+        try say_of(&run, id, last);
+        try testing.expect(run.is_older(run.value_of("p").?));
+    }
+    for ([_][]const u8{ start, end }) |event| try say_of(&run, "d", event);
+    try testing.expectEqual(null, run.value_of("p"));
+}
+
+fn say_of(run: *Run, id: []const u8, event: []const u8) !void {
+    const text = try std.mem.replaceOwned(u8, testing.allocator, event, "RUN", id);
+    defer testing.allocator.free(text);
+    try say(run, 1, text);
 }
 
 test "a program that reads: the server says it before the run starts" {

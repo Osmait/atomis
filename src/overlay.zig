@@ -114,7 +114,7 @@ const Maker = struct {
             try line.notes.append(maker.arena, .{
                 .tone = .value,
                 .text = try std.fmt.allocPrint(maker.arena, "{s} : {s}{s}", .{ output_zig.first_line(text), now.typeName, times }),
-                .is_old = from.run.is_stale,
+                .is_old = from.run.is_stale or from.run.is_older(value),
                 .more = more.written(),
                 .probe = probe.probeId,
             });

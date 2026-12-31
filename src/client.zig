@@ -59,6 +59,7 @@ pub const Seed = struct {
     input: []const u8 = "",
     dependencies: []const []const u8 = &.{},
     serves: bool = false,
+    types: bool = false,
 };
 
 const Opening = struct {
@@ -67,6 +68,7 @@ const Opening = struct {
     workspace: []u8,
     is_recovery: bool,
     serves: bool,
+    types: bool = false,
     tries: u32 = 0,
 
     fn deinit(opening: *const Opening, gpa: Allocator) void {
@@ -118,6 +120,8 @@ pub const Client = struct {
     /// The program of the run reads no more: somebody ended its input.
     input_ended_of: []u8 = &.{},
     serves: bool = false,
+    /// Somebody types for the programs of this session, whatever the preference says.
+    types: bool = false,
     probes: paths.List = .{},
     /// The language of the last run that was asked for here.
     run_language: ?Language = null,
@@ -423,6 +427,7 @@ pub const Client = struct {
             .input = if (seed.input.len > 0) @as(?[]const u8, seed.input) else null,
             .dependencies = if (seed.dependencies.len > 0) @as(?[]const []const u8, seed.dependencies) else null,
         }, "", false, seed.serves);
+        if (client.opening) |*opening| opening.types = seed.types;
     }
 
     const Source = struct { path: []const u8, source: []const u8 };
@@ -529,6 +534,7 @@ pub const Client = struct {
         client.run = .init(gpa);
         client.phase = .ready;
         client.serves = opening.serves or (is_recovery and client.serves);
+        client.types = opening.types or (is_recovery and client.types);
         client.was_open = false;
         client.tries = 0;
         client.drop_opening();
@@ -815,7 +821,7 @@ pub const Client = struct {
             .version = session.version,
             .reason = if (is_by_hand) "manual" else "auto",
             .language = @tagName(own),
-            .interactive = if (is_by_hand and client.preferences.now.input == .terminal) @as(?bool, true) else null,
+            .interactive = if (is_by_hand and client.is_typed()) @as(?bool, true) else null,
         });
     }
 
@@ -867,6 +873,11 @@ pub const Client = struct {
     pub fn set_serving(client: *Client, is_on: bool) void {
         client.serves = is_on;
         client.send_settings();
+    }
+
+    /// Whether a run by hand reads what somebody types, and not the text of Input.
+    pub fn is_typed(client: *const Client) bool {
+        return client.types or client.preferences.now.input == .terminal;
     }
 
     pub fn is_serving(client: *const Client) bool {

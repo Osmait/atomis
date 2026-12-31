@@ -191,6 +191,52 @@ test "rust and c: values, and an error of the compiler" {
     try testing.expect(client.run.values.items.len > 0);
 }
 
+/// Each language with the compiler of this computer, and not only the ones that are alike: with the one
+/// of Apple no program of C++ was built, and no test of C was ever run.
+fn runs_with_its_tests(language: @import("language.zig").Language, files: []const wire.File, is_built: bool) !void {
+    var stage: Stage = undefined;
+    try stage.init(@tagName(language));
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = language, .files = files });
+    try stage.wait("its run", is_finished);
+    try testing.expect(stage.says("sum 42"));
+    try testing.expect(client.run.values.items.len > 0);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const problems = try client.run.all_problems(arena.allocator(), files[0].path);
+    try testing.expectEqual(@as(usize, if (is_built) 0 else 1), problems.len);
+    const summary = client.run.summary orelse return error.WithoutSummary;
+    try testing.expectEqual(@as(u32, if (is_built) 1 else 0), summary.value.passed);
+}
+
+test "c and c++: a program and its tests, and tests that do not build" {
+    try takes("tested");
+    const test_c = "#include <assert.h>\nint twice(int one);\nvoid test_twice(void) { assert(twice(2) == 4); }\n";
+    const main_c = "#include <stdio.h>\nint twice(int one) { return one * 2; }\nint main(void) {\n    int total = twice(21);\n    printf(\"sum %d\\n\", total);\n    return 0;\n}\n";
+    try runs_with_its_tests(.c, &.{ .{ .path = "main.c", .source = main_c }, .{ .path = "a_test.c", .source = test_c ++ "#if 0\nvoid test_off(void) {}\n#endif\n" } }, true);
+    // Nobody has that function, and only who puts the program together sees it.
+    try runs_with_its_tests(.c, &.{ .{ .path = "main.c", .source = main_c }, .{ .path = "a_test.c", .source = "void nobody(void);\nvoid test_one(void) { nobody(); }\n" } }, false);
+    const main_cpp = "#include <iostream>\nint twice(int one) { return one * 2; }\nint main() {\n    int total = twice(21);\n    std::cout << \"sum \" << total << \"\\n\";\n}\n";
+    try runs_with_its_tests(.cpp, &.{ .{ .path = "main.cpp", .source = main_cpp }, .{ .path = "a_test.cpp", .source = test_c } }, true);
+}
+
+test "typescript: a wrong type is said, and the program runs" {
+    try takes("tested");
+    var stage: Stage = undefined;
+    try stage.init("types");
+    defer stage.deinit();
+    const client = stage.client;
+    try stage.seed(&.{ .language = .ts, .types = true, .files = &.{.{ .path = "main.ts", .source = "const total: number = 42;\nconst wrong: string = total;\nconsole.log('sum', wrong);\n" }} });
+    try stage.wait("its run", is_finished);
+    try testing.expect(stage.says("sum 42"));
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const problems = try client.run.all_problems(arena.allocator(), "main.ts");
+    try testing.expectEqual(1, problems.len);
+    try testing.expectEqual(2, problems[0].own.line);
+}
+
 test "files: create, write, rename, delete, and what the server refuses" {
     try takes("files");
     var stage: Stage = undefined;

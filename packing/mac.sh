@@ -20,6 +20,10 @@ for one in zig-out/bin/runzig-instrument zig/runtime zig/session-template zig/te
 done
 mkdir -p "$root/ts/instrumenter/node_modules"
 cp -RL "$from/node_modules/typescript-ast" "$root/ts/instrumenter/node_modules/"
+# What the names of Node are. Without them the types of no program are checked.
+mkdir -p "$root/node_modules/@types"
+cp -RL "$from/node_modules/@types/node" "$root/node_modules/@types/"
+cp -RL "$from/node_modules/undici-types" "$root/node_modules/"
 codesign -s - --force "$new/Contents/MacOS/atomis-server"
 for one in rust/instrumenter/target/release/rustlive-instrument go/instrumenter/bin/golive-instrument zig-out/bin/runzig-instrument; do
     if [ -e "$root/$one" ]; then codesign -s - --force "$root/$one"; fi

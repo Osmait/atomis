@@ -56,6 +56,14 @@ pub fn bits_of(type_name: []const u8, language: ?Language) ?u16 {
     return c_widths.get(name);
 }
 
+/// Whether a type of whole numbers has negative ones. False for any type that is not known.
+pub fn has_sign(type_name: []const u8, language: ?Language) bool {
+    if (bits_of(type_name, language) == null) return false;
+    const name = std.mem.trim(u8, type_name, " ");
+    for ([_][]const u8{ "size_t", "bool", "_Bool", "byte" }) |one| if (std.mem.eql(u8, name, one)) return false;
+    return name[0] != 'u';
+}
+
 /// A whole number with no width, as the one of Python.
 pub fn is_unbounded(type_name: []const u8, language: ?Language) bool {
     return language == .py and std.mem.eql(u8, std.mem.trim(u8, type_name, " "), "int");
@@ -109,8 +117,11 @@ pub fn bit_at(value: Number, bits: u16, index: u16) bool {
     return unsigned_of(value, bits) >> @intCast(bits - 1 - index) & 1 == 1;
 }
 
-pub fn flip(value: Number, bits: u16, index: u16) Number {
-    return unsigned_of(value, bits) ^ (@as(Number, 1) << @intCast(bits - 1 - index));
+/// With a sign, the highest bit makes it a negative number.
+pub fn flip(value: Number, bits: u16, index: u16, is_signed: bool) Number {
+    const flipped = unsigned_of(value, bits) ^ (@as(Number, 1) << @intCast(bits - 1 - index));
+    const is_negative = is_signed and flipped >> @intCast(bits - 1) == 1;
+    return if (is_negative) flipped - (@as(Number, 1) << @intCast(bits)) else flipped;
 }
 
 /// The bytes as they are in memory, the lowest one first.
@@ -242,8 +253,15 @@ test "the width of a type depends on the language" {
 
 test "bits and bytes" {
     try testing.expect(bit_at(-1, 8, 0) and !bit_at(1, 8, 0) and bit_at(1, 8, 7));
-    try testing.expectEqual(43, flip(42, 32, 31));
-    try testing.expectEqual(255, flip(127, 8, 0));
+    try testing.expectEqual(43, flip(42, 32, 31, true));
+    try testing.expectEqual(255, flip(127, 8, 0, false));
+    try testing.expectEqual(-1, flip(127, 8, 0, true));
+    try testing.expectEqual(-123, flip(5, 8, 0, true));
+    try testing.expectEqual(-2, flip(-1, 32, 31, true));
+    try testing.expectEqual(127, flip(-1, 8, 0, true));
+    try testing.expectEqual(std.math.minInt(i128), flip(0, 128, 0, true));
+    for ([_][]const u8{ "i8", "int", "long", "int32_t", "ssize_t", "isize", "char" }) |name| try testing.expect(has_sign(name, .c));
+    for ([_][]const u8{ "u8", "unsigned", "uint32_t", "size_t", "usize", "bool", "byte", "Point" }) |name| try testing.expect(!has_sign(name, .c));
     try testing.expectEqual(0x34, byte_at(0x1234, 16, 0));
     try testing.expectEqual(0xFF, byte_at(-2, 32, 3));
 }

@@ -482,6 +482,55 @@ test "rust-analyzer: hints, what a name is, proposals and format" {
     try wait_text(&stage, "    let total = 41 + 1;");
 }
 
+fn is_whole(stage: *Stage) bool {
+    const help = help_of(stage);
+    return help.is_open() and help.whole_of != null and help.whole_request == 0;
+}
+
+// rust-analyzer says what a name needs only when it is asked for that one.
+test "rust-analyzer: a name comes with its use, before it is accepted or after" {
+    try places.takes("window_rust");
+    var stage: Stage = undefined;
+    try stage.init("window-rust-use");
+    defer stage.deinit();
+    const own = &stage.own;
+    const source = "fn main() {\n    let total = 40 + 2;\n    println!(\"{}\", total);\n}\n";
+    try stage.seed(&.{ .language = .rust, .files = &.{.{ .path = "main.rs", .source = source }} });
+    try wait_server(&stage, has_server);
+    try wait_server(&stage, has_hints);
+    for ([_]bool{ false, true }) |is_late| {
+        try own.write("2Golet m = HashMa");
+        // While it reads the library it knows no name of there, and then somebody asks again.
+        const end = own.client.now() + 25_000;
+        while (!is_whole(&stage)) {
+            if (own.client.now() > end) return error.TooLate;
+            try own.press("ctrl+space");
+            for (0..100) |_| if (!is_whole(&stage)) try stage.step();
+        }
+        try own.expect_seen("t HashMap");
+        if (is_late) {
+            // As if the server had refused it: it is asked when it is accepted, and comes after that.
+            const help = &own.model().help;
+            help.whole_of = null;
+            help.extras.clearRetainingCapacity();
+        }
+        try own.press("enter");
+        try testing.expect(try has_text(&stage, "let m = HashMap"));
+        try testing.expectEqual(is_late, help_of(&stage).late != null);
+        if (is_late) try testing.expect(!try has_text(&stage, "use std"));
+        // What is typed meanwhile is after it, and does not get in its way.
+        try own.write("::new();");
+        try wait_text(&stage, "use std::collections::HashMap;");
+        try testing.expect(try has_text(&stage, "    let m = HashMap::new();\n    println!"));
+        try testing.expectEqual(null, help_of(&stage).late);
+        try own.press("escape");
+        for (0..6) |_| if (try has_text(&stage, "HashMa")) try own.write("u");
+        const text = try own.model().whole_text(gpa);
+        defer gpa.free(text);
+        try testing.expectEqualStrings(source, text);
+    }
+}
+
 test "pictures of a thin window" {
     try places.takes("window_pictures");
     var stage: Stage = undefined;

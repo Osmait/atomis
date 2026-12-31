@@ -855,6 +855,7 @@ pub const Page = struct {
         const client = files.client;
         switch (what.what) {
             .input_mode => {
+                client.types = false;
                 client.preferences.now.input = if (what.at == 1) .terminal else .text;
                 client.choose(.input);
             },
@@ -992,11 +993,6 @@ pub const Page = struct {
         const kind = &demos.kinds[demo.kind];
         var file: [1]wire.File = undefined;
         const seed = kind.seed(demo.language, &file) orelse return;
-        // What it is there to show is somebody who types.
-        if (kind.is_typed and client.preferences.now.input != .terminal) {
-            client.preferences.now.input = .terminal;
-            client.choose(.input);
-        }
         page.data.files.send(true);
         client.open_seed(&seed);
         page.show_view(if (kind.serves) .http else .output);

@@ -44,7 +44,7 @@ pub const Peek = struct {
     pub fn flip(peek: *Peek, index: u16) void {
         const bits = peek.width() orelse return;
         const now = peek.number() orelse return;
-        if (index < bits) peek.changed = values.flip(now, bits, index);
+        if (index < bits) peek.changed = values.flip(now, bits, index, values.has_sign(peek.value().?.typeName, peek.language));
     }
 
     /// What the same name had before: in a loop the time before, and if not, the value of the line that
@@ -54,6 +54,7 @@ pub const Peek = struct {
         var best: ?*const wire.Value = null;
         for (peek.run.values.items) |*one| {
             const other = &one.now.value;
+            if (!std.mem.eql(u8, other.runId, now.runId)) continue;
             if (std.mem.eql(u8, other.probeId, peek.probe)) {
                 const count = one.history.items.len;
                 if (count >= 2) return values.number_of(one.history.items[count - 2]);

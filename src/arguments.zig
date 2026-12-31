@@ -55,6 +55,8 @@ pub const Arguments = struct {
     pub fn ask(arguments: *Arguments, model: *Model) void {
         const wanted = arguments.state();
         if (wanted.request == 0 or wanted.request == arguments.asked) return;
+        // The server is not told of the text yet. `end_late` asks.
+        if (model.help.late != null) return;
         arguments.asked = wanted.request;
         var place: u64 = 0;
         const text = c.blk_document_text(model.document);

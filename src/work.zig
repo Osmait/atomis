@@ -113,6 +113,8 @@ pub const Work = struct {
         end: u64 = 0,
     }) bool {
         work.cancel();
+        // Who asks for this waits for no import.
+        if (model.help.late != null) model.help.end_late(model, null) catch {};
         const server = model.help.server orelse return false;
         const one = model.selected()[0];
         var question = sized(c.blk_lsp_question);
@@ -184,6 +186,10 @@ pub const Work = struct {
         const formatting = model.help.formatting;
         if (c.blk_formatting_ask(formatting, if (part) |*range| range else null) != c.BLK_OK) return false;
         work.format = .{ .part = part };
+        if (model.help.late != null) {
+            work.wait_format(model);
+            return true;
+        }
         if (work.send_format(model)) return true;
         c.blk_formatting_cancel(formatting);
         return false;
@@ -204,9 +210,13 @@ pub const Work = struct {
         if (!is_null and !Help.is_busy(event)) return false;
         work.format.tries += if (is_null) tries_max / nulls_max else 1;
         if (work.format.tries > tries_max) return false;
-        work.format.model = work.model;
-        work.news = .later;
+        work.wait_format(work.model.?);
         return true;
+    }
+
+    fn wait_format(work: *Work, model: *Model) void {
+        work.format.model = model;
+        work.news = .later;
     }
 
     /// Some moments after the news were `later`.
@@ -216,6 +226,7 @@ pub const Work = struct {
         var state = sized(c.blk_formatting_state);
         _ = c.blk_formatting_state_get(model.help.formatting, &state);
         if (state.request == 0) return work.say("The text changed. Ask again", .{});
+        if (model.help.late != null) return work.wait_format(model);
         if (work.send_format(model)) return;
         c.blk_formatting_cancel(model.help.formatting);
         work.say("The language server cannot do it", .{});

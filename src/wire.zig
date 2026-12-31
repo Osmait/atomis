@@ -129,6 +129,11 @@ pub const Result = struct {
     pub fn is_good(result: *const Result) bool {
         return result.exitCode == 0 and !result.timedOut;
     }
+
+    /// Whether there was a program: the compiler did not refuse it.
+    pub fn did_run(result: *const Result) bool {
+        return result.executionMs > 0;
+    }
 };
 pub const Finished = struct { runId: []const u8, result: Result };
 

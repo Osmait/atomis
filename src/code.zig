@@ -437,6 +437,7 @@ pub const Code = struct {
             };
             if (go) |where| {
                 _ = c.blk_completion_select(model.help.completion, where);
+                model.help.ask_whole();
                 code.redraw(context);
                 return true;
             }

@@ -28,14 +28,23 @@ const server_cancelled = -32802;
 const tries_max = 60;
 const colour_lines_waited = @import("model.zig").colour_lines_waited;
 
-const Asked = enum(u64) { proposals = 1, definition, words };
+const Asked = enum(u64) { proposals = 1, definition, words, whole };
 
 /// `json` is all of it, as the server said it. It is empty if it was too long.
 pub const Problem = struct { mark: c.blk_mark, severity: u32, message: []const u8, json: []const u8 };
 
-/// Another edit of a proposal, such as the line that imports a name.
+/// The JSON of all the proposals of a list, to ask more of one.
+const jsons_max = 1 << 23;
+
 /// Another edit of a proposal. Without a range, the server gave edits that cannot be made.
 const Extra = struct { proposal: u32, range: ?c.blk_unit_range, start: usize, size: usize };
+
+/// What was asked of a proposal that is already in the text: its other edits go in when they come.
+/// Until then the server is not told of the new text, because rust-analyzer says nothing more of a
+/// proposal of an older one.
+const Late = struct { request: u32, text: *c.blk_snapshot, start_ns: u64 };
+/// Then the server hears of the text, and those edits are lost.
+const late_ns_most = std.time.ns_per_s;
 
 /// Where a name is defined, in another file.
 pub const Place = struct { address: []const u8, line: u32, unit: u32, encoding: u32 };
@@ -69,6 +78,16 @@ pub const Help = struct {
     faults: std.ArrayList(c.blk_mark) = .empty,
     extras: std.ArrayList(Extra) = .empty,
     extras_text: std.ArrayList(u8) = .empty,
+    /// The JSON of each proposal that may have more edits than the ones of the list, or nothing.
+    /// rust-analyzer says so of a name that needs a `use`.
+    jsons: std.ArrayList([2]usize) = .empty,
+    jsons_text: std.ArrayList(u8) = .empty,
+    /// The text that the list was asked for, while more can be asked of its proposals.
+    whole_text: ?*c.blk_snapshot = null,
+    /// The last proposal that was asked whole. While the answer does not come, there is a request.
+    whole_of: ?u32 = null,
+    whole_request: u32 = 0,
+    late: ?Late = null,
     /// What the name under the mouse is, as Markdown, and where that name is.
     words: std.ArrayList(u8) = .empty,
     words_place: u64 = 0,
@@ -107,6 +126,8 @@ pub const Help = struct {
     /// Before the view and the editor.
     pub fn destroy(help: *Help, model: *Model) void {
         help.forget_proposals();
+        help.forget_wholes();
+        help.forget_late();
         if (help.server) |server| server.detach(model);
         if (help.completion) |completion| c.blk_completion_destroy(completion);
         if (help.formatting) |formatting| c.blk_formatting_destroy(formatting);
@@ -120,6 +141,8 @@ pub const Help = struct {
         help.faults.deinit(gpa);
         help.extras.deinit(gpa);
         help.extras_text.deinit(gpa);
+        help.jsons.deinit(gpa);
+        help.jsons_text.deinit(gpa);
         help.words.deinit(gpa);
         help.proposals.deinit(gpa);
         if (help.elsewhere) |place| help.free_place(place);
@@ -141,6 +164,9 @@ pub const Help = struct {
             help.forget_proposals();
             help.give(&.{}, false);
         }
+        help.whole_request = 0;
+        help.forget_wholes();
+        help.forget_late();
         help.question = 0;
         help.refused = null;
         help.is_refused = false;
@@ -165,6 +191,7 @@ pub const Help = struct {
     pub fn follow(help: *Help, model: *Model) void {
         if (help.completion) |completion| c.blk_completion_follow(completion);
         help.stop_telling();
+        if (help.late != null) return;
         const version = model.document_info().version;
         if (help.document != 0 and version != help.version) {
             _ = c.blk_lsp_document_changed(help.server.?.link.lsp, help.document);
@@ -172,6 +199,7 @@ pub const Help = struct {
         }
         help.version = version;
         help.ask_all(model);
+        if (help.is_open()) help.ask_whole() else if (help.request == 0) help.forget_wholes();
         if (help.server) |server| server.again();
     }
 
@@ -196,7 +224,7 @@ pub const Help = struct {
     /// About this file. Zero if there is no server that answers it.
     pub fn ask_question(help: *Help, question: *c.blk_lsp_question) u32 {
         const server = help.server orelse return 0;
-        if (!server.link.is_ready or help.document == 0) return 0;
+        if (!server.link.is_ready or help.document == 0 or help.late != null) return 0;
         if (c.blk_lsp_has(server.link.lsp, question.method) == 0) return 0;
         question.document = help.document;
         var request: u32 = 0;
@@ -212,7 +240,8 @@ pub const Help = struct {
         help.tries = 0;
         help.refused = null;
         help.question = help.ask(method, place, tag, "");
-        return help.question != 0;
+        if (help.late != null) help.refused = tag;
+        return help.question != 0 or help.refused != null;
     }
 
     fn cancel(help: *Help, request: u32) void {
@@ -253,7 +282,7 @@ pub const Help = struct {
     /// Asks for what the core wants after anything that the editor did.
     pub fn ask_proposals(help: *Help, model: *Model) void {
         const state = help.completion_state();
-        if (state.request == 0 or state.request == help.asked) return;
+        if (state.request == 0 or state.request == help.asked or help.late != null) return;
         help.cancel(help.request);
         help.forget_proposals();
         if (!help.is_refused) help.tries = 0;
@@ -351,18 +380,20 @@ pub const Help = struct {
         if (c.blk_completion_get(help.completion, at, &item) != c.BLK_OK) return false;
         var edits: std.ArrayList(c.blk_unit_edit) = .empty;
         defer edits.deinit(gpa);
-        for (help.extras.items) |extra| {
-            if (item.source != 0 or extra.proposal != item.id) continue;
+        const is_of_server = item.source == 0;
+        if (is_of_server) {
+            help.ask_whole_of(item.id);
             // Without them the text would lack something, as an import.
-            const range = extra.range orelse return false;
-            const text = help.extras_text.items[extra.start..][0..extra.size];
-            edits.append(gpa, .{ .range = range, .text = piece_of(text) }) catch return false;
+            help.others_of(item.id, &edits) catch return false;
         }
+        const is_late = is_of_server and help.whole_request != 0 and help.whole_of == item.id;
         var values = sized(c.blk_snippet);
         values.flags = c.BLK_SNIPPET_WITHOUT_TOKENS;
         var wanted = sized(c.blk_completion_accept);
         wanted.at = at;
-        wanted.edits = edits.items.ptr;
+        wanted.flags = if (is_late) c.BLK_ACCEPT_LATE else 0;
+        // Of an empty list there is a pointer too, and with one the core waits for no other edits.
+        wanted.edits = if (edits.items.len > 0) edits.items.ptr else null;
         wanted.edits_count = @intCast(edits.items.len);
         for (0..4) |_| {
             var answer = sized(c.blk_completion_accepted);
@@ -374,9 +405,146 @@ pub const Help = struct {
                 if (!is_ready) wanted.values = &values;
             } else if (result != c.BLK_OK and answer.missing_bytes > 0) {
                 if (!model.make_room(answer.missing_bytes)) return false;
-            } else return result == c.BLK_OK;
+            } else {
+                if (result == c.BLK_OK and is_late) help.wait_late();
+                return result == c.BLK_OK;
+            }
         }
         return false;
+    }
+
+    /// The other edits of a proposal that came.
+    fn others_of(help: *const Help, proposal: u32, edits: *std.ArrayList(c.blk_unit_edit)) !void {
+        for (help.extras.items) |extra| {
+            if (extra.proposal != proposal) continue;
+            const text = help.extras_text.items[extra.start..][0..extra.size];
+            try edits.append(gpa, .{ .range = extra.range orelse return error.NoRange, .text = piece_of(text) });
+        }
+    }
+
+    // More of a proposal --------------------------------------------------------------------------
+
+    /// Keeps what the server said of each proposal without other edits, if it can say more of them.
+    fn keep_jsons(help: *Help, lsp: ?*const c.blk_lsp, all: []const c.blk_proposal) !void {
+        if (c.blk_lsp_has(lsp, c.BLK_LSP_COMPLETION_ITEM_RESOLVE) == 0) return;
+        try help.jsons.ensureTotalCapacity(gpa, all.len);
+        for (all) |*one| {
+            const start = help.jsons_text.items.len;
+            var size: u32 = 0;
+            if (one.flags & c.BLK_PROPOSAL_EDITS == 0) for (0..2) |_| {
+                const room = help.jsons_text.unusedCapacitySlice();
+                const result = c.blk_lsp_value_json(lsp, one.id, room.ptr, @intCast(@min(room.len, jsons_max)), &size);
+                if (result == c.BLK_OK) break;
+                const is_too_much = result != c.BLK_LIMIT_REACHED or start + size > jsons_max;
+                if (!is_too_much) try help.jsons_text.ensureUnusedCapacity(gpa, size);
+                size = 0;
+                if (is_too_much) break;
+            };
+            help.jsons_text.items.len += size;
+            help.jsons.appendAssumeCapacity(.{ start, size });
+        }
+        help.whole_text = help.snapshot;
+        help.snapshot = null;
+    }
+
+    /// Asks for all of the one that is selected, so its other edits are here when it is accepted.
+    pub fn ask_whole(help: *Help) void {
+        const state = help.completion_state();
+        if (help.jsons.items.len == 0 or !help.is_open() or state.selected == c.BLK_COMPLETION_NONE) return;
+        var item: c.blk_completion_item = undefined;
+        if (c.blk_completion_get(help.completion, state.selected, &item) != c.BLK_OK) return;
+        if (item.source == 0) help.ask_whole_of(item.id);
+    }
+
+    fn ask_whole_of(help: *Help, proposal: u32) void {
+        const server = help.server orelse return;
+        if (help.whole_of == proposal or proposal >= help.jsons.items.len) return;
+        const start, const size = help.jsons.items[proposal];
+        if (size == 0) return;
+        help.cancel(help.whole_request);
+        help.whole_request = 0;
+        help.whole_of = null;
+        const json = piece_of(help.jsons_text.items[start..][0..size]);
+        var request: u32 = 0;
+        const result = c.blk_lsp_ask(server.link.lsp, c.BLK_LSP_COMPLETION_ITEM_RESOLVE, json, @backingInt(Asked.whole), &request);
+        if (result != c.BLK_OK) return;
+        help.whole_of = proposal;
+        help.whole_request = request;
+        server.again();
+    }
+
+    fn read_whole(help: *Help, value: u32, text: *const c.blk_snapshot, proposal: u32) !void {
+        var from = std.mem.zeroes(c.blk_lsp_answer);
+        from.lsp = help.server.?.link.lsp;
+        from.text = c.blk_snapshot_text(text);
+        from.value = c.blk_lsp_value_of(from.lsp, value, "additionalTextEdits");
+        if (from.value != c.BLK_LSP_NONE) try help.keep_extras(&from, proposal);
+    }
+
+    fn forget_wholes(help: *Help) void {
+        help.cancel(help.whole_request);
+        help.whole_request = 0;
+        help.whole_of = null;
+        help.jsons.clearRetainingCapacity();
+        help.jsons_text.clearRetainingCapacity();
+        if (help.whole_text) |text| c.blk_snapshot_release(text);
+        help.whole_text = null;
+    }
+
+    /// The proposal is in the text, and what was asked of it did not come yet.
+    fn wait_late(help: *Help) void {
+        help.forget_late();
+        help.late = .{ .request = help.whole_request, .text = help.whole_text.?, .start_ns = model_zig.now_ns() };
+        help.whole_text = null;
+        help.whole_request = 0;
+        help.forget_wholes();
+    }
+
+    fn forget_late(help: *Help) void {
+        const late = help.late orelse return;
+        help.late = null;
+        c.blk_snapshot_release(late.text);
+    }
+
+    /// The answer, or nothing if it did not come in time.
+    pub fn end_late(help: *Help, model: *Model, event: ?*const c.blk_lsp_event) !void {
+        // What was typed meanwhile, and these edits too.
+        defer {
+            help.forget_late();
+            help.follow(model);
+            help.ask_again(model);
+        }
+        try help.read_late(model, event);
+    }
+
+    fn read_late(help: *Help, model: *Model, event: ?*const c.blk_lsp_event) !void {
+        if (event == null or event.?.kind != c.BLK_LSP_ANSWERED) {
+            help.message = "The language server did not say what this name needs, as its import";
+            return;
+        }
+        // After the ones of the list of now, if somebody goes on writing.
+        const is_of_none = std.math.maxInt(u32);
+        const count = help.extras.items.len;
+        const size = help.extras_text.items.len;
+        defer {
+            help.extras.shrinkRetainingCapacity(count);
+            help.extras_text.shrinkRetainingCapacity(size);
+        }
+        try help.read_whole(event.?.value, help.late.?.text, is_of_none);
+        var edits: std.ArrayList(c.blk_unit_edit) = .empty;
+        defer edits.deinit(gpa);
+        try help.others_of(is_of_none, &edits);
+        if (edits.items.len == 0) return;
+        for (0..4) |_| {
+            var answer = sized(c.blk_completion_accepted);
+            const result = c.blk_completion_late_edits(help.completion, edits.items.ptr, @intCast(edits.items.len), &answer);
+            if (result == c.BLK_OK) {
+                model.find.follow(true);
+                return;
+            }
+            if (answer.missing_bytes == 0 or !model.make_room(answer.missing_bytes)) break;
+        }
+        help.message = "The text changed before the import of this name came, so it is not there";
     }
 
     /// Keeps the other edits of a proposal, because the answer is gone when it is accepted.
@@ -428,6 +596,8 @@ pub const Help = struct {
         const all = room[0..@min(count, proposals_max)];
         help.extras.clearRetainingCapacity();
         help.extras_text.clearRetainingCapacity();
+        help.forget_wholes();
+        help.keep_jsons(from.lsp, all) catch help.forget_wholes();
         for (all, 0..) |*one, index| {
             if (one.flags & c.BLK_PROPOSAL_EDITS != 0) {
                 from.value = c.blk_lsp_value_of(from.lsp, one.id, "additionalTextEdits");
@@ -436,6 +606,7 @@ pub const Help = struct {
             one.id = @intCast(index);
         }
         help.give(all, is_cut == 1);
+        help.ask_whole();
     }
 
     // Problems ------------------------------------------------------------------------------------
@@ -604,6 +775,12 @@ pub const Help = struct {
                 return;
             }
             help.give(&.{}, false);
+        } else if (event.request == help.whole_request) {
+            help.whole_request = 0;
+            // It is asked again when it is selected or accepted.
+            if (!is_answer) help.whole_of = null else try help.read_whole(event.value, help.whole_text.?, help.whole_of.?);
+        } else if (help.late != null and event.request == help.late.?.request) {
+            try help.end_late(model, event);
         } else if (event.request == help.arguments.request) {
             if (!is_answer) return help.arguments.close();
             try help.arguments.read(help.server.?.link.lsp, event.value);
@@ -646,10 +823,12 @@ pub const Help = struct {
     }
 
     pub fn has_refused(help: *const Help) bool {
-        return help.is_refused or help.refused != null;
+        return help.is_refused or help.refused != null or help.late != null;
     }
 
     pub fn ask_again(help: *Help, model: *Model) void {
+        if (help.late) |late| if (model_zig.now_ns() -| late.start_ns > late_ns_most) help.end_late(model, null) catch {};
+        if (help.late != null) return;
         if (help.is_refused) help.ask_proposals(model);
         const tag = help.refused orelse return;
         help.refused = null;

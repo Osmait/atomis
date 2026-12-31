@@ -46,7 +46,7 @@ pub fn size_label(room: []u8, bytes: usize) []const u8 {
 pub fn add_input(page: *const Page, context: *const Context, builder: *gpuzi.Builder) !void {
     const p = &look.now.p;
     const client = page.data.files.client;
-    const is_typed = client.preferences.now.input == .terminal;
+    const is_typed = client.is_typed();
     const text = client.input.items;
     const is_large = text.len > client_zig.input_max;
     try open_view(builder, input_key);

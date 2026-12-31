@@ -85,7 +85,7 @@ pub fn build(b: *std.Build) void {
     // Each group is a process with a server of its own, so they run at the same time.
     const only = b.option([]const u8, "group", "Only these groups, with commas between them");
     const server_step = b.step("server", "Test with the real server of Atomis");
-    for ([_][]const u8{ "python", "compiled", "files", "lost", "workspaces" }) |group| if (is_asked(only, group)) {
+    for ([_][]const u8{ "python", "compiled", "tested", "files", "lost", "workspaces" }) |group| if (is_asked(only, group)) {
         _ = add_group(b, server_step, with_server, group);
     };
     const window_step = b.step("window", "Use the window with the real server of Atomis");
