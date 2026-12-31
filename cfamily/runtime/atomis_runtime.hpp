@@ -540,17 +540,27 @@ template <class T> std::string preview_of(const T &value, bool &truncated) {
 	return text;
 }
 
-} // namespace __atomis
-
 template <class T>
-void __atomis_probe(const char *id, int line, int col, const char *name,
-                     const T &value) {
+void probe(const char *id, int line, int col, const char *name, const T &value) {
 	bool truncated = false;
-	const std::string preview = __atomis::preview_of(value, truncated);
+	const std::string preview = preview_of(value, truncated);
 	constexpr int bits =
 	    (std::is_integral_v<T> || std::is_enum_v<T>) ? int(sizeof(T)) * 8 : 0;
-	__atomis::emit(id, line, col, name, __atomis::type_name<T>(), preview,
-	                truncated, int(sizeof(T)), int(alignof(T)), bits);
+	emit(id, line, col, name, type_name<T>(), preview, truncated,
+	     int(sizeof(T)), int(alignof(T)), bits);
+}
+
+} // namespace __atomis
+
+// What the instrumenter puts in a program is constexpr, and does nothing
+// while the compiler evaluates it: a lambda is constexpr without saying so,
+// and one with a value inside must still be good for a `constexpr`
+// variable, a `static_assert` or the size of an array.
+template <class T>
+constexpr void __atomis_probe(const char *id, int line, int col,
+                               const char *name, const T &value) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::probe(id, line, col, name, value);
 }
 
 namespace __atomis {
@@ -595,19 +605,29 @@ inline void write_loop_marker(std::FILE *stream, int file_id, int line,
 	             line, col, loop_line, loop_col, variable, preview.c_str());
 }
 
+template <class T>
+void log_loop(int fd, int file_id, int line, int col, int loop_line,
+              int loop_col, const char *variable, const T &value) {
+	bool truncated = false;
+	const std::string preview = preview_of(value, truncated);
+	write_loop_marker(marker_stream(fd), file_id, line, col, loop_line, loop_col,
+	                  variable, preview);
+}
+
 } // namespace __atomis
 
-inline void __atomis_log(int fd, int file_id, int line, int col) {
-	__atomis::write_marker(__atomis::marker_stream(fd), file_id, line, col);
+constexpr void __atomis_log(int fd, int file_id, int line, int col) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::write_marker(__atomis::marker_stream(fd), file_id, line, col);
 }
 
 template <class T>
-void __atomis_log_loop(int fd, int file_id, int line, int col, int loop_line,
-                        int loop_col, const char *variable, const T &value) {
-	bool truncated = false;
-	const std::string preview = __atomis::preview_of(value, truncated);
-	__atomis::write_loop_marker(__atomis::marker_stream(fd), file_id, line, col,
-	                            loop_line, loop_col, variable, preview);
+constexpr void __atomis_log_loop(int fd, int file_id, int line, int col,
+                                  int loop_line, int loop_col,
+                                  const char *variable, const T &value) {
+	if (!__builtin_is_constant_evaluated())
+		__atomis::log_loop(fd, file_id, line, col, loop_line, loop_col, variable,
+		                   value);
 }
 
 // Prints a thread may share with others. An instrumented statement that is

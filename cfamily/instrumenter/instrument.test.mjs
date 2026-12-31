@@ -1552,3 +1552,32 @@ int main(int argc, char **) {
 	);
 	assert.match(built.results["main.cpp"].generated, /"usage\\n", __atomis_log\(2, 1, 26, 3\); return 0;/);
 });
+
+test("C++: a lambda is still a constant expression with a value inside", (t) => {
+	const source = `#include <array>
+#include <cstdio>
+constexpr auto table = [] {
+	std::array<int, 4> out{};
+	for (int i = 0; i < 4; i++) {
+		int square = i * i;
+		out[i] = square;
+	}
+	return out;
+}();
+constexpr auto twice = [](int n) { int doubled = n * 2; return doubled; };
+static_assert(twice(3) == 6);
+template <int N> struct Sized { char room[N]; };
+int main() {
+	Sized<[] { int side = 3; return side; }()> sized{};
+	int four = twice(2);
+	printf("%d %d %zu\\n", table[3], four, sizeof sized.room);
+	return 0;
+}
+`;
+	const built = buildAndRun(t, { "main.cpp": source }, "cpp");
+	if (!built) return;
+	assert.match(built.stdout, /^9 4 3\n/);
+	// Run as a function, it still has its value.
+	const doubled = built.probes.filter((probe) => probe.name === "doubled");
+	assert.deepEqual([...new Set(doubled.map((probe) => probe.preview))], ["4"]);
+});
