@@ -7,6 +7,7 @@
 //! ones; anything exotic simply does not show up in the list, it is never
 //! misread as something else.
 
+use super::toml;
 pub use crate::protocol::Dependency;
 use crate::protocol::Language;
 
@@ -250,54 +251,29 @@ pub fn parse_manifest(language: Language, text: &str) -> Vec<Dependency> {
     support(language).map_or_else(Vec::new, |deps| (deps.parse)(text))
 }
 
-/// The `dependencies` array of a pyproject's `[project]` table, as uv
-/// writes it: one requirement string per line, name first.
+/// The `dependencies` array of a pyproject's `[project]` table.
 fn parse_pyproject(text: &str) -> Vec<Dependency> {
     let mut found = Vec::new();
-    let mut in_project = false;
-    let mut in_list = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_project = trimmed == "[project]";
-            in_list = false;
-            continue;
-        }
-        if !in_project {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("dependencies") {
-            let rest = rest.trim_start_matches([' ', '=']).trim();
-            in_list = !rest.ends_with(']');
-            // A single-line `dependencies = ["a", "b"]` closes immediately.
-            for requirement in rest.trim_matches(['[', ']']).split(',') {
-                if let Some(dependency) = parse_requirement(requirement) {
-                    found.push(dependency);
-                }
-            }
-            continue;
-        }
-        if in_list {
-            if trimmed.starts_with(']') {
-                in_list = false;
-                continue;
-            }
-            if let Some(dependency) = parse_requirement(trimmed) {
-                found.push(dependency);
+    toml::read(text, &mut |path, value| {
+        if let ([project, dependencies], toml::Value::List(requirements)) = (path, value) {
+            if project == "project" && dependencies == "dependencies" {
+                found.extend(requirements.iter().filter_map(|requirement| match requirement {
+                    toml::Value::Text(requirement) => parse_requirement(requirement),
+                    _ => None,
+                }));
             }
         }
-    }
+    });
     found
 }
 
-/// `"requests>=2.32.5"` becomes name `requests`, version `>=2.32.5`.
-fn parse_requirement(raw: &str) -> Option<Dependency> {
-    let requirement = raw.trim().trim_end_matches(',').trim_matches('"').trim();
-    if requirement.is_empty() || requirement.starts_with('#') {
-        return None;
-    }
+/// `requests>=2.32.5` becomes name `requests`, version `>=2.32.5`. The rest
+/// of a requirement (extras, an address, when it is for) goes with the
+/// version: it is what follows the name.
+fn parse_requirement(requirement: &str) -> Option<Dependency> {
+    let requirement = requirement.trim();
     let split = requirement
-        .find(|c: char| "<>=!~[ ".contains(c))
+        .find(|c: char| "<>=!~[;@( \t".contains(c))
         .unwrap_or(requirement.len());
     let (name, version) = requirement.split_at(split);
     (!name.is_empty()).then(|| Dependency {
@@ -703,68 +679,32 @@ fn zon_without(text: &str, name: &str) -> Option<String> {
     Some(out)
 }
 
-fn strip_quotes(value: &str) -> String {
-    value.trim().trim_matches('"').to_string()
-}
-
-/// `[dependencies]` entries plus `[dependencies.name]` tables — the two
-/// shapes `cargo add` produces.
+/// What is under `dependencies`, in any of the ways to write it: a version,
+/// an inline table, a `[dependencies.name]`, `name.version = "1"`.
 fn parse_cargo_toml(text: &str) -> Vec<Dependency> {
     let mut found: Vec<Dependency> = Vec::new();
-    let mut in_dependencies = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_dependencies = line == "[dependencies]";
-            // `[dependencies.serde]` declares one by section name.
-            if let Some(name) = line
-                .strip_prefix("[dependencies.")
-                .and_then(|rest| rest.strip_suffix(']'))
-            {
-                found.push(Dependency {
-                    name: name.trim().to_string(),
-                    version: String::new(),
-                    ..Default::default()
-                });
-            }
-            continue;
-        }
-        if !in_dependencies || line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
+    // A crate can be in several places, and not next to each other.
+    let mut places = std::collections::HashMap::<String, usize>::new();
+    toml::read(text, &mut |path, value| {
+        let (name, rest) = match path {
+            [section, name, rest @ ..] if section == "dependencies" && !name.is_empty() => (name, rest),
+            _ => return,
         };
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let value = value.trim();
-        let version = if value.starts_with('{') {
-            // Inline table: pick out version = "…" when present. Splitting
-            // on commas can cut inside a features array, but no fragment of
-            // one starts with `version`, so the search stays correct.
-            value
-                .trim_start_matches('{')
-                .trim_end_matches('}')
-                .split(',')
-                .find_map(|part| part.trim().strip_prefix("version"))
-                .and_then(|part| part.split_once('='))
-                .map(|(_, version)| strip_quotes(version.trim_end_matches('}')))
-                .unwrap_or_default()
-        } else {
-            strip_quotes(value)
-        };
-        found.push(Dependency {
-            name: name.to_string(),
-            version,
-            ..Default::default()
+        let place = *places.entry(name.clone()).or_insert_with(|| {
+            found.push(Dependency { name: name.clone(), ..Default::default() });
+            found.len() - 1
         });
-    }
-    // A `[dependencies.x]` table may duplicate a plain entry — and not
-    // necessarily right next to it, which is all `dedup_by` ever removed.
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|dependency| seen.insert(dependency.name.clone()));
+        let is_version = match rest {
+            [] => true,
+            [field] => field == "version",
+            _ => false,
+        };
+        if let toml::Value::Text(version) = value {
+            if is_version && found[place].version.is_empty() {
+                found[place].version.clone_from(version);
+            }
+        }
+    });
     found
 }
 
@@ -774,36 +714,38 @@ fn parse_go_mod(text: &str) -> Vec<Dependency> {
     let mut found = Vec::new();
     let mut in_block = false;
     for line in text.lines() {
+        let (line, comment) = line.split_once("//").unwrap_or((line, ""));
         let line = line.trim();
-        if line.starts_with("require (") {
-            in_block = true;
-            continue;
-        }
-        if in_block && line == ")" {
-            in_block = false;
-            continue;
-        }
-        // `go get` before the code imports the module writes it as
-        // indirect: listed (and flagged), or a fresh add shows nothing and
-        // has no Remove button.
-        let indirect = line.contains("// indirect");
         let entry = if in_block {
+            if line.starts_with(')') {
+                in_block = false;
+                continue;
+            }
             line
-        } else if let Some(rest) = line.strip_prefix("require ") {
-            rest
         } else {
-            continue;
+            let Some(rest) = line.strip_prefix("require").filter(|rest| rest.starts_with([' ', '\t', '('])) else {
+                continue;
+            };
+            if rest.trim_start().starts_with('(') {
+                in_block = true;
+                continue;
+            }
+            rest
         };
         let mut parts = entry.split_whitespace();
         let (Some(name), Some(version)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if name.is_empty() || name.starts_with("//") {
-            continue;
-        }
+        // `go get` before the code imports the module writes it as
+        // indirect: listed (and flagged), or a fresh add shows nothing and
+        // has no Remove button. As go reads it: the comment is that word, or
+        // starts with it and a `;`.
+        let comment = comment.trim();
+        let indirect = comment == "indirect" || comment.starts_with("indirect;");
         found.push(Dependency {
-            name: name.to_string(),
-            version: version.to_string(),
+            // go.mod may have a path in quotes.
+            name: name.trim_matches(['"', '`']).to_string(),
+            version: version.trim_matches(['"', '`']).to_string(),
             indirect: indirect.then_some(true),
         });
     }
@@ -939,7 +881,7 @@ debug = 0
                 ("rand", "0.8"),
                 // A path dependency has no version to show.
                 ("local", ""),
-                ("tokio", ""),
+                ("tokio", "1"),
             ]
         );
         // Nothing from [package] or [profile.dev] leaks in.
@@ -1387,6 +1329,113 @@ dev-dependencies = ["pytest"]
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "rich");
         assert_eq!(found[1].version, ">=0.12");
+    }
+
+    /// What each manifest declares, as `name version`.
+    fn declared(language: Language, manifest: &str) -> Vec<String> {
+        parse_manifest(language, manifest)
+            .into_iter()
+            .map(|dep| format!("{} {}{}", dep.name, dep.version, if dep.indirect == Some(true) { " indirect" } else { "" }))
+            .collect()
+    }
+
+    #[test]
+    fn what_a_comment_of_a_pyproject_says_is_not_a_dependency() {
+        let manifest = r#"
+[project] # the project
+dependencies = ["a"]  # note
+requires-python = ">=3.9"
+name = "x"
+[tool.uv]
+dependencies = ["no"]
+"#;
+        assert_eq!(declared(Language::Py, manifest), ["a "]);
+        let manifest = r#"
+[project]
+dependencies = [ # ["zero"]
+    "a>=1", # "b", and "c"
+    # "d",
+    'e', "f[x,y]", "g[x, y]>=2,<3" ,
+    "h ; python_version < '3.9'",
+    "i @ https://example.com/i.whl",
+    "j;sys_platform=='linux'",
+] # ]
+license = "MIT"
+optional-dependencies = { k = ["l"] }
+"#;
+        assert_eq!(
+            declared(Language::Py, manifest),
+            [
+                "a >=1",
+                "e ",
+                "f [x,y]",
+                "g [x, y]>=2,<3",
+                "h ; python_version < '3.9'",
+                "i @ https://example.com/i.whl",
+                "j ;sys_platform=='linux'",
+            ]
+        );
+        assert_eq!(declared(Language::Py, "project.dependencies = ['a==1']"), ["a ==1"]);
+        assert!(declared(Language::Py, "[project]\ndependencies-of-mine = ['a']\ndynamic = ['dependencies']").is_empty());
+    }
+
+    #[test]
+    fn what_a_comment_of_a_cargo_toml_says_is_not_part_of_a_dependency() {
+        let manifest = r#"
+[dependencies] # deps
+serde = "1" # c
+"anyhow" = '1.0' # the "1.0"
+tokio = { features = ["a, version = 9", "full"], version = "1.40" } # { version = "2" }
+rand.version = "0.8"
+rand.features = [
+  "small_rng", # version = "7"
+]
+log = { workspace = true }
+[ dependencies . "regex" ] # by name
+version = "1.11"
+default-features = false
+[dev-dependencies]
+no = "1"
+[target.'cfg(unix)'.dependencies]
+no = "1"
+[package.metadata.dependencies]
+no = "1"
+"#;
+        assert_eq!(
+            declared(Language::Rust, manifest),
+            ["serde 1", "anyhow 1.0", "tokio 1.40", "rand 0.8", "log ", "regex 1.11"]
+        );
+    }
+
+    #[test]
+    fn what_a_comment_of_a_go_mod_says_is_not_a_module() {
+        let manifest = r#"
+module atomis // require a.com/no v1.0.0
+go 1.22
+require ( // some
+	a.com/one v1.0.0 // for // indirect use
+	"a.com/two" v1.0.0
+	// a.com/no v1.0.0
+	a.com/three v1.0.0 // indirect; and more
+) // the end
+replace a.com/one v1.0.0 => ../one
+exclude a.com/no v1.0.1
+toolchain go1.22.1
+require	a.com/four	v1.0.0
+require(
+	a.com/five v1.0.0 // indirect
+)
+"#;
+        assert_eq!(
+            declared(Language::Go, manifest),
+            [
+                "a.com/one v1.0.0",
+                "a.com/two v1.0.0",
+                "a.com/three v1.0.0 indirect",
+                "a.com/four v1.0.0",
+                "a.com/five v1.0.0 indirect",
+            ]
+        );
     }
 
     #[test]
