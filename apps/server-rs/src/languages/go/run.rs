@@ -255,30 +255,38 @@ fn go_env(root: &std::path::Path) -> Vec<(String, String)> {
     env
 }
 
+/// The tests that `go test` runs: `Test`, or `Test` and a name that does not
+/// go on with a small letter (`Testify` is a function like any other), with
+/// one parameter `*testing.T`, whatever the file calls the package. Not a
+/// method, and not what is in a comment or a raw string.
 pub fn discover_go_tests(files: &[crate::protocol::ProjectFile]) -> Vec<TestCase> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^func (Test[A-Za-z0-9_]*)\s*\(").expect("static"));
+    let re = RE.get_or_init(|| {
+        // The first ones are passed over whole, so nothing in them is read
+        // as code: comments, and the texts that may have a `/*` or a quote.
+        Regex::new(
+            r#"(?m)/\*(?s:.*?)\*/|//.*$|`[^`]*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|^func\s+(Test[\p{L}\p{Nd}_]*)\s*\(\s*(?:[\p{L}_][\p{L}\p{Nd}_]*\s+)?\*\s*(?:[\p{L}_][\p{L}\p{Nd}_]*\.)?T\s*,?\s*\)"#,
+        )
+        .expect("static")
+    });
     let mut tests = Vec::new();
     for file in files {
         if !file.path.ends_with("_test.go") {
             continue;
         }
-        for (index, line) in file.source.split('\n').enumerate() {
-            let Some(capture) = re.captures(line) else {
-                continue;
-            };
-            let name = capture.get(1).map(|m| m.as_str()).unwrap_or("");
-            // TestMain is the harness hook, not a test: `go test` never
-            // reports it, so a catalog row for it can only ever sit there
-            // unreported (and get a phantom TimedOut on a suite timeout).
-            if name == "TestMain" {
+        let (mut line, mut counted) = (1, 0);
+        for capture in re.captures_iter(&file.source) {
+            let Some(name) = capture.get(1) else { continue };
+            if name.as_str()["Test".len()..].starts_with(char::is_lowercase) {
                 continue;
             }
+            line += file.source[counted..name.start()].matches('\n').count() as u32;
+            counted = name.start();
             tests.push(TestCase {
-                test_id: format!("{}:{}", file.path, index + 1),
+                test_id: format!("{}:{line}", file.path),
                 path: format!("src/{}", file.path),
-                name: name.to_string(),
-                line: (index + 1) as u32,
+                name: name.as_str().to_string(),
+                line,
                 column: 1,
             });
         }
@@ -877,5 +885,31 @@ func TestLast(t *testing.T) { t.Skip("later") }
         assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
         let loops: Vec<_> = run.loops.iter().map(|(line, value)| (line.as_str(), value.as_deref())).collect();
         assert_eq!(loops, [("one 0", Some("0")), ("two shadow", None), ("one 1", Some("1")), ("two shadow", None), ("0", Some("0")), ("1", Some("1"))]);
+    }
+
+    /// The mark of a line goes with it: written to stderr, after a
+    /// `log.SetOutput(os.Stdout)` the line took the mark of the next print.
+    #[tokio::test]
+    async fn a_line_of_log_has_its_place_wherever_it_goes() {
+        let source = "package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"os\"\n)\n\nfunc main() {\n\tlog.SetFlags(0)\n\tlog.Println(\"to stderr\")\n\tlog.SetOutput(os.Stdout)\n\tlog.Println(\"to stdout\")\n\tfmt.Println(\"printed\")\n\tfor i := range 2 {\n\t\tlog.Println(\"turn\")\n\t\t_ = i\n\t}\n}\n";
+        let run = whole_run(Language::Go, &[("main.go", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        let mut places: Vec<_> = run.printed.iter().map(|(line, at)| (line.trim_end(), at.as_ref().map(|(_, line)| *line))).collect();
+        places.sort_by_key(|(_, line)| *line);
+        assert_eq!(places, [("to stderr", Some(11)), ("to stdout", Some(13)), ("printed", Some(14)), ("turn", Some(16)), ("turn", Some(16))]);
+        let turns: Vec<_> = run.loops.iter().filter(|(line, _)| line == "turn").map(|(_, value)| value.as_deref()).collect();
+        assert_eq!(turns, [Some("0"), Some("1")]);
+    }
+
+    /// Only what `go test` runs is in the list: the other rows never had a
+    /// result, or were told as failed.
+    #[tokio::test]
+    async fn only_the_tests_of_go_are_listed() {
+        let test = "package main\n\nimport (\n\t\"testing\"\n\ttt \"testing\"\n)\n\nfunc Testdata() string { return \"a\" }\nfunc Testify(x int) int { return x }\nfunc testLow(t *testing.T) {}\nfunc TestMain(m *testing.M) { m.Run() }\nfunc Test(t *testing.T) { testLow(t) }\nfunc Test_low(t *testing.T) {}\nfunc Test1(t *testing.T) {}\nfunc TestÑandú(t *testing.T) {}\nfunc TestOther(\n\tt *tt.T,\n) {\n}\n\ntype S struct{}\n\nfunc (S) TestMethod(t *testing.T) {}\n\n/*\nfunc TestCommented(t *testing.T) {}\n*/\n";
+        let run = whole_run(Language::Go, &[("main.go", "package main\n\nfunc main() {}\n"), ("main_test.go", test)]).await;
+        let names: Vec<_> = run.catalog.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(names, ["Test", "Test_low", "Test1", "TestÑandú", "TestOther"], "{}", run.output);
+        run.every_test_has_a_result();
+        assert_eq!(run.summary, Some((5, 0, 0)), "{:?}", run.tests);
     }
 }

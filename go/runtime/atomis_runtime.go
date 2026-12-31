@@ -869,7 +869,8 @@ func __atomis_sprintf(format string, a ...interface{}) string {
 
 // __atomis_logline is `log.Print*`: the standard logger's line (its
 // prefix, flags, time and caller, by a logger made like it) and the marker
-// in ONE write to stderr. A logger the program redirected
+// in ONE write to stderr, or to stdout after `log.SetOutput(os.Stdout)`.
+// A logger the program redirected to something else
 // (`log.SetOutput(&buffer)`) writes the line itself, under its own lock,
 // and the marker follows on stderr as before: the program's writer sees
 // exactly what it did, serialized as it was.
@@ -886,8 +887,14 @@ func __atomis_logline_loop(fileID int, line int, column int, loopLine int, loopC
 const __atomisLogCallDepth = 3
 
 func __atomisWriteLogged(text string, marker string, std *__atomisLog.Logger) {
-	if out, ok := std.Writer().(*__atomisOs.File); !ok || out != __atomisFd2 {
+	out, isFile := std.Writer().(*__atomisOs.File)
+	if !isFile || out != __atomisFd1 && out != __atomisFd2 {
 		_ = std.Output(__atomisLogCallDepth, text)
+		if isFile {
+			// The line is in a file of the program: a marker in stderr would
+			// give its place to what was written there before.
+			return
+		}
 		__atomisLock.Lock()
 		defer __atomisLock.Unlock()
 		_, _ = __atomisFd2.WriteString(marker)
@@ -897,5 +904,5 @@ func __atomisWriteLogged(text string, marker string, std *__atomisLog.Logger) {
 	_ = __atomisLog.New(&formatted, std.Prefix(), std.Flags()).Output(__atomisLogCallDepth, text)
 	__atomisLock.Lock()
 	defer __atomisLock.Unlock()
-	_, _ = __atomisFd2.WriteString(formatted.String() + marker)
+	_, _ = out.WriteString(formatted.String() + marker)
 }
