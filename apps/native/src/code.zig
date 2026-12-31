@@ -272,7 +272,7 @@ pub const Code = struct {
         if (code.press_vim(context, vim, key) == .used) return true;
         // Out of Insert mode nothing else writes.
         return !was_inserting and switch (action) {
-            .enter, .tab, .outdent, .delete_left, .delete_right, .delete_word_left, .cut, .paste => true,
+            .enter, .tab, .outdent, .delete_left, .delete_right, .delete_word_left, .delete_word_right, .delete_line_left, .cut, .paste => true,
             else => false,
         };
     }

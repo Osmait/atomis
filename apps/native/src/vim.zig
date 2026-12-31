@@ -135,7 +135,8 @@ pub fn key_of(action: Action, held: Modifiers) ?u32 {
         else => return null,
     };
     var modifiers: u32 = 0;
-    if (held.shift) modifiers |= c.BLK_VIM_SHIFT;
+    // A new line is one also with shift, which many still hold after a bracket.
+    if (held.shift and action != .enter) modifiers |= c.BLK_VIM_SHIFT;
     // Vim has them with control, whatever keys they have in this system.
     switch (action) {
         .word_left, .word_right, .top, .bottom, .delete_word_left => return key | modifiers | c.BLK_VIM_CONTROL,
@@ -235,26 +236,45 @@ pub const Vim = struct {
 
     /// Null if there are too many.
     fn window_of(vim: *Vim, model: *Model) ?u32 {
-        if (model.vim_window != 0) return model.vim_window;
+        if (model.vim_window != 0) {
+            if (!model.vim_has_options) vim.give_options(model);
+            return model.vim_window;
+        }
         const result = c.blk_vim_window_open(vim.engine, model.document, model.editor, model.view, &model.vim_window);
         if (result != c.BLK_OK) {
             model.vim_window = 0;
             return null;
         }
         vim.name_again(model);
+        vim.give_options(model);
+        return model.vim_window;
+    }
+
+    /// The engine takes no line while a command waits for its answer, as the rest of `:bn | 2` when it
+    /// is this file that `:bn` shows. Then they are given after the answer, or before the next key.
+    fn give_options(vim: *Vim, model: *Model) void {
+        std.debug.assert(model.vim_window != 0);
         if (!vim.has_options) {
             // As the Vim of Atomis, which shows what a search finds, also while it is typed.
-            for ([_][]const u8{ "set hlsearch", "set incsearch" }) |line| _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+            for ([_][]const u8{ "set hlsearch", "set incsearch" }) |line| {
+                if (!vim.gives(model, line)) return;
+            }
             vim.has_options = true;
         }
         var room: [80]u8 = undefined;
-        const line = std.fmt.bufPrint(&room, "setlocal commentstring={s}", .{comment_of(model.extension())}) catch unreachable;
-        _ = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+        const comment = std.fmt.bufPrint(&room, "setlocal commentstring={s}", .{comment_of(model.extension())}) catch unreachable;
+        if (!vim.gives(model, comment)) return;
         // Tab, `>` and a new line write what the file already has.
         const spaces = if (model.uses_tabs) "noet" else "et";
         const indents = std.fmt.bufPrint(&room, "setlocal ts={d} sw=0 sts=-1 {s}", .{ model.tab_size, spaces }) catch unreachable;
-        std.debug.assert(c.blk_vim_command(vim.engine, model.vim_window, piece_of(indents), 0) == c.BLK_OK);
-        return model.vim_window;
+        if (!vim.gives(model, indents)) return;
+        model.vim_has_options = true;
+    }
+
+    fn gives(vim: *Vim, model: *const Model, line: []const u8) bool {
+        const result = c.blk_vim_command(vim.engine, model.vim_window, piece_of(line), 0);
+        std.debug.assert(result != c.BLK_INVALID);
+        return result != c.BLK_BUSY;
     }
 
     /// Before the file closes, or the keys are the usual ones again.
@@ -262,6 +282,7 @@ pub const Vim = struct {
         if (model.vim_window == 0) return;
         std.debug.assert(c.blk_vim_window_close(vim.engine, model.vim_window) == c.BLK_OK);
         model.vim_window = 0;
+        model.vim_has_options = false;
     }
 
     pub const Done = enum { used, unused };
@@ -366,6 +387,7 @@ pub const Vim = struct {
     /// the one that is shown by then.
     pub fn answer_shown(vim: *Vim, model: *Model, request: u32, is_failed: bool, now_ms: u64) void {
         vim.answer_in(vim.window_of(model) orelse 0, request, "", is_failed, now_ms);
+        _ = vim.window_of(model); // Its options may have waited for this.
     }
 
     fn answer_in(vim: *Vim, window: u32, request: u32, message: []const u8, is_failed: bool, now_ms: u64) void {

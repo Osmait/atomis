@@ -178,7 +178,18 @@ pub const Server = struct {
             .opened => {},
             .message => {
                 // The process ended and there is another one, which knows nothing yet.
-                if (std.mem.find(u8, news.bytes[0..@min(news.bytes.len, 256)], "\"atomis/lspRestarted\"") != null) return server.start_again(files);
+                if (std.mem.find(u8, news.bytes[0..@min(news.bytes.len, 256)], "\"atomis/lspRestarted\"") != null) {
+                    server.start_again(files);
+                    // The first thing that the new one has to hear.
+                    return server.again();
+                }
+                // It ended again and there is no other one, but the socket stays.
+                const is_over = std.mem.find(u8, news.bytes[0..@min(news.bytes.len, 256)], "Language server stopped twice") != null;
+                defer if (is_over) {
+                    server.news = .lost;
+                    server.is_lost = true;
+                    server.link.is_ready = false;
+                };
                 var room: [64]u8 = undefined;
                 const head = std.fmt.bufPrint(&room, "Content-Length: {d}\r\n\r\n", .{news.bytes.len}) catch unreachable;
                 server.read(files, head);

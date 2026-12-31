@@ -23,6 +23,8 @@ pub const Action = enum {
     delete_left,
     delete_right,
     delete_word_left,
+    delete_word_right,
+    delete_line_left,
     enter,
     tab,
     outdent,
@@ -129,7 +131,7 @@ const of_text = gpuzi.shortcuts(Action, .{
     .{ "ctrl+i", .vim_i },                    .{ "ctrl+n", .vim_n },             .{ "ctrl+o", .vim_o },                 .{ "ctrl+r", .vim_r },
     .{ "ctrl+q", .vim_q },                    .{ "ctrl+[", .vim_bracket },       .{ "ctrl+]", .vim_bracket_end },      .{ "shift+page_up", .page_up },
     .{ "shift+page_down", .page_down },       .{ "ctrl+shift+home", .top },      .{ "ctrl+shift+end", .bottom },       .{ "shift+backspace", .delete_left },
-    .{ "shift+escape", .escape },
+    .{ "shift+escape", .escape },             .{ "shift+enter", .enter },        .{ "ctrl+delete", .delete_word_right },
 });
 
 const of_window = gpuzi.shortcuts(Order, .{
@@ -152,7 +154,7 @@ const of_mac_text = gpuzi.shortcuts(Action, .{
     .{ "super+shift+left", .home },       .{ "super+shift+right", .end },       .{ "super+shift+up", .top },           .{ "super+shift+down", .bottom },
     .{ "alt+left", .word_left },          .{ "alt+right", .word_right },        .{ "ctrl+shift+super+left", .shrink }, .{ "ctrl+shift+super+right", .grow },
     .{ "alt+shift+left", .word_left },    .{ "alt+shift+right", .word_right },  .{ "alt+backspace", .delete_word_left }, .{ "super+alt+[", .fold },
-    .{ "super+alt+]", .unfold },
+    .{ "super+alt+]", .unfold },          .{ "alt+delete", .delete_word_right }, .{ "super+backspace", .delete_line_left },
 });
 const of_mac_window = gpuzi.shortcuts(Order, .{
     .{ "super+alt+f", .replace }, .{ "super+alt+c", .find_case },    .{ "super+alt+w", .find_word },     .{ "super+alt+r", .find_regex },
@@ -168,7 +170,7 @@ fn list_of_mac(comptime usual: []const gpuzi.Shortcut, comptime own: []const gpu
     return comptime make: {
         @setEvalBranchQuota(1_000_000);
         var list: []const gpuzi.Shortcut = own;
-        for (usual) |one| list = list ++ if (has(list, one)) &[_]gpuzi.Shortcut{} else &[_]gpuzi.Shortcut{one};
+        for (usual) |one| list = list ++ if (has(list, one) or writes_with_option(one)) &[_]gpuzi.Shortcut{} else &[_]gpuzi.Shortcut{one};
         for (usual) |one| {
             var with = one;
             with.stroke.modifiers.ctrl = false;
@@ -178,6 +180,14 @@ fn list_of_mac(comptime usual: []const gpuzi.Shortcut, comptime own: []const gpu
         }
         break :make list;
     };
+}
+
+/// Option and a letter write another letter on a Mac: `@` is one of them in German, and `ł` in
+/// Polish. What these do has other keys there.
+fn writes_with_option(one: gpuzi.Shortcut) bool {
+    const held = one.stroke.modifiers;
+    const code = @backingInt(one.stroke.symbol);
+    return held.alt and !held.ctrl and !held.super and code < 0x80 and std.ascii.isAlphabetic(@intCast(code));
 }
 
 fn has(list: []const gpuzi.Shortcut, other: gpuzi.Shortcut) bool {
@@ -270,6 +280,8 @@ pub fn command_of(action: Action) ?struct { u32, Model.How } {
         .delete_left => .{ c.BLK_DO_DELETE_LEFT, .{} },
         .delete_right => .{ c.BLK_DO_DELETE_RIGHT, .{} },
         .delete_word_left => .{ c.BLK_DO_WORD_DELETE_LEFT, .{ .way = c.BLK_WORD_START } },
+        .delete_word_right => .{ c.BLK_DO_WORD_DELETE_RIGHT, .{ .way = c.BLK_WORD_END } },
+        .delete_line_left => .{ c.BLK_DO_DELETE_ALL_LEFT, .{} },
         .enter => .{ c.BLK_DO_TYPE, .{ .flags = c.BLK_HOW_KEYBOARD, .text = "\n" } },
         .tab => .{ c.BLK_DO_TAB, .{} },
         .outdent => .{ c.BLK_DO_OUTDENT, .{} },
@@ -292,4 +304,15 @@ pub fn command_of(action: Action) ?struct { u32, Model.How } {
         .cursor_undo => .{ c.BLK_DO_CURSOR_UNDO, .{} },
         else => null,
     };
+}
+
+test "on a Mac no letter with option is lost, and what it did has other keys" {
+    const list = comptime list_of_mac(of_text ++ of_window, of_mac_text ++ of_mac_window);
+    const orders = [_]Order{ .find_case, .find_word, .find_regex, .find_scope, .format };
+    var found: std.EnumSet(Order) = .empty;
+    for (list) |one| {
+        try std.testing.expect(!writes_with_option(one));
+        if (one.action.as(Order)) |order| found.insert(order);
+    }
+    for (orders) |order| try std.testing.expect(found.contains(order));
 }

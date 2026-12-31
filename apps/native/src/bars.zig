@@ -193,7 +193,17 @@ pub fn add_state(page: *const Page, context: *const Context, builder: *gpuzi.Bui
         .ended => "disconnected",
         else => "connecting",
     };
-    try add_part(builder, state_label, if (client.connection == .open) color else p.yellow);
+    if (client.is_resting()) {
+        try add_part(builder, "disconnected", p.red);
+        try builder.leaf(.{
+            .key = bar_key + 18,
+            .pointer = .pointer,
+            .on_click = context.on_with(.press, page_zig.Press{ .what = .retry }),
+            .style = .{ .padding = ui.edges(5, 6), .shrink = 0 },
+            .paint = &.{ .hovered_color = p.text },
+            .text = .{ .bytes = "retry", .style = look.words(12, p.mauve) },
+        });
+    } else try add_part(builder, state_label, if (client.connection == .open) color else p.yellow);
     // A thin window has room for little more than the state.
     const is_tight = page.is_tight(context);
     if (!files.is_empty() and !is_tight) try add_part(builder, std.fmt.bufPrint(&room, "src/{s}", .{one.path}) catch one.path, p.overlay);

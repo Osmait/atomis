@@ -256,6 +256,21 @@ pub const Session = struct {
         }
     }
 
+    /// Whether there was any.
+    fn drop_edits(session: *Session, path: []const u8) bool {
+        var had_any = false;
+        var index = session.pending.items.len;
+        while (index > 0) {
+            index -= 1;
+            const one = session.pending.items[index];
+            if (one.kind != .edit or !std.mem.eql(u8, one.path, path)) continue;
+            _ = session.pending.orderedRemove(index);
+            one.deinit(session.gpa);
+            had_any = true;
+        }
+        return had_any;
+    }
+
     pub fn delete(session: *Session, path: []const u8) !void {
         const index = session.index_of(path) orelse return;
         session.version += 1;
@@ -496,7 +511,8 @@ pub const Session = struct {
                     file.path = path;
                     file.uri = uri;
                     session.lists += 1;
-                    try session.follow_edits(refused.other, refused.path);
+                    // The server refuses the edits that went after the new name too: it has no such file.
+                    if (session.drop_edits(refused.other)) try session.send_text(file);
                 };
                 try session.merge(list);
             },
@@ -685,12 +701,31 @@ test "what the server refuses is undone, but for the text" {
     try testing.expectEqual(null, session.find("c.py"));
     try testing.expectEqual(2, session.files.items.len);
     try testing.expectEqualStrings("mine\n", session.find("b.py").?.source);
-    try session.delete("main.py");
-    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":4,\"files\":[" ++ two_files ++ "]}");
+    try session.delete("main.py"); // After the text, which went again as the version 4.
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":5,\"files\":[" ++ two_files ++ "]}");
     try testing.expect(session.find("main.py") != null);
     try session.create("x.py", "");
-    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":5,\"files\":[" ++ two_files ++ "]}");
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":6,\"files\":[" ++ two_files ++ "]}");
     try testing.expectEqual(null, session.find("x.py"));
+}
+
+test "what is written under a name that the server refuses goes to it under the name of before" {
+    var session = try session_of(two_files);
+    defer session.deinit();
+    try session.connected();
+    try session.rename("b.py", "c.py");
+    _ = try session.edit("c.py", "mine\n");
+    for (session.out.items) |text| testing.allocator.free(text);
+    session.out.clearRetainingCapacity();
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":2,\"files\":[" ++ two_files ++ "]}");
+    try testing.expectEqual(1, session.out.items.len);
+    try testing.expect(std.mem.find(u8, session.out.items[0], "\"path\":\"b.py\"") != null);
+    try testing.expect(std.mem.find(u8, session.out.items[0], "mine") != null);
+    // The first one is refused too, and it is of nobody by then.
+    try say(&session, "{\"type\":\"document.refused\",\"documentVersion\":3}");
+    try testing.expect(session.is_dirty("b.py"));
+    try say(&session, "{\"type\":\"document.saved\",\"documentVersion\":4}");
+    try testing.expect(!session.is_dirty("b.py"));
 }
 
 test "another device: its text comes, but for a file with work of here" {

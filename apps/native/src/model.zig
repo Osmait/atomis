@@ -189,6 +189,8 @@ pub const Model = struct {
     tab_size: u32 = tab_size_usual,
     /// Of `vim.zig`, or zero while its keys are the usual ones.
     vim_window: u32 = 0,
+    /// The window has the options that this file wants. They have to wait if a command waits.
+    vim_has_options: bool = false,
     /// Its path in the workspace, of who opened it: the marks `A` to `Z` of Vim go from file to file with it.
     name: []const u8 = "",
     uses_tabs: bool = false,

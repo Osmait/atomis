@@ -102,6 +102,8 @@ pub const Client = struct {
     was_open: bool = false,
     tries: u5 = 0,
     retry_ms: ?u64 = null,
+    /// How many times in a row the server ended soon after its start.
+    server_ends: u32 = 0,
     /// The number of the last request of each kind, so that an old answer is known.
     asked: std.EnumArray(Asked, u32) = .initFill(0),
     next: u32 = 1,
@@ -201,18 +203,31 @@ pub const Client = struct {
         client.sidecar = null;
         client.sidecar_id = client.next_socket();
         client.sidecar = sidecar_zig.Sidecar.start(&client.inbox, client.sidecar_id, client.io, client.names, client.options.server) catch |failure| {
-            return client.fail("The server did not start: {t}\n{s}", .{ failure, client.options.server.path });
+            return client.lack_server("The server did not start: {t}\n{s}", .{ failure, client.options.server.path });
         };
     }
 
     /// Without a session there is only the reason. With one, the window goes on as it was.
     fn fail(client: *Client, comptime text: []const u8, values: anytype) void {
+        client.keep_failure(text, values);
+        const whole = client.failure;
+        if (client.session == null) client.phase = .failed;
+        client.say_status("{s}", .{std.mem.sliceTo(whole, '\n')});
+    }
+
+    fn keep_failure(client: *Client, comptime text: []const u8, values: anytype) void {
         client.news += 1;
         const whole = std.fmt.allocPrint(client.gpa, text, values) catch return;
         client.gpa.free(client.failure);
         client.failure = whole;
-        if (client.session == null) client.phase = .failed;
-        client.say_status("{s}", .{std.mem.sliceTo(whole, '\n')});
+    }
+
+    /// There is no server. With a session it is started again, each time after a longer while.
+    fn lack_server(client: *Client, comptime text: []const u8, values: anytype) void {
+        client.server_ends +|= 1;
+        if (client.session == null) return client.fail(text, values);
+        client.keep_failure(text, values);
+        client.wait_to_retry(std.mem.sliceTo(client.failure, '\n'), client.server_ends);
     }
 
     pub fn say_status(client: *Client, comptime text: []const u8, values: anytype) void {
@@ -292,9 +307,10 @@ pub const Client = struct {
         client.run.lose();
         client.retry_ms = null;
         if (was_good) {
+            client.server_ends = 0;
             client.start();
             client.say_status("The server ended — starting it again", .{});
-        } else client.fail("The server ended\n{s}", .{tail});
+        } else client.lack_server("The server ended\n{s}", .{tail});
     }
 
     fn hear_answer(client: *Client, asked: Asked, status: u16, bytes: []const u8) !void {
@@ -695,10 +711,18 @@ pub const Client = struct {
 
     /// Somebody does not want to wait.
     pub fn retry_now(client: *Client) void {
-        if (client.port == 0) return client.start();
+        if (client.port == 0) {
+            client.retry_ms = null;
+            return client.start();
+        }
         if (client.session == null) return client.open_last();
         client.connection = .waiting;
         client.retry_ms = client.now();
+    }
+
+    /// It waits for its time to try again, and somebody may want it now.
+    pub fn is_resting(client: *const Client) bool {
+        return client.connection == .waiting and client.retry_ms != null;
     }
 
     /// A message that is lost if there is no connection.
@@ -749,6 +773,7 @@ pub const Client = struct {
     pub fn tick(client: *Client) !void {
         const time = client.now();
         if (is_due(client.opening_ms, time)) client.ask_session();
+        if (client.port == 0 and is_due(client.retry_ms, time)) client.retry_now();
         if (client.port != 0) {
             if (is_due(client.retry_ms, time)) {
                 client.retry_ms = null;
@@ -782,7 +807,7 @@ pub const Client = struct {
         const is_open = client.connection == .open;
         const list = [_]?u64{
             client.opening_ms,
-            if (client.port != 0) client.retry_ms else null,
+            client.retry_ms,
             if (client.port != 0 and client.preferences.going.count() == 0) client.preferences.save_ms else null,
             if (is_open) client.input_ms else null,
             client.run_ms,
@@ -1064,6 +1089,32 @@ test "a session that does not open leaves the one of before, which connects agai
     try client.hear_answer(.session, 500, "{\"error\":\"no room\"}");
     try testing.expect(std.mem.find(u8, client.failure, "no room") != null);
     try testing.expect(client.retry_ms != null);
+}
+
+test "a server that ends again and again is started again, each time after longer" {
+    const text = "{\"sessionId\":\"s\",\"authToken\":\"t\",\"language\":\"py\",\"documentUri\":\"file:///w/main.py\",\"files\":[{\"path\":\"main.py\",\"uri\":\"file:///w/main.py\",\"source\":\"\"}]}";
+    var names = std.process.Environ.Map.init(testing.allocator);
+    defer names.deinit();
+    const client: *Client = try .create(testing.allocator, testing.io, &names, .{ .server = .{ .path = "/no/such/server" } });
+    defer client.destroy();
+    client.session = try Session.init(testing.allocator, try wire.parse(wire.Session, testing.allocator, text));
+    client.connection = .open;
+    var before: u64 = 0;
+    for (0..3) |_| {
+        // It lived for a moment, and the next one does not even start.
+        client.port = 1;
+        client.server_ms = client.now();
+        client.lose_server("");
+        try testing.expect(client.is_resting());
+        const wait = client.wait_ms().?;
+        try testing.expect(wait > before);
+        before = wait;
+    }
+    const ends = client.server_ends;
+    client.retry_ms = client.now();
+    try client.tick();
+    try testing.expectEqual(ends + 1, client.server_ends);
+    try testing.expect(client.is_resting());
 }
 
 const Nobody = struct {

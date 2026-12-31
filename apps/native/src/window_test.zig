@@ -561,3 +561,46 @@ test "the right button copies a value, an error or the text" {
     try stage.press("escape");
     try testing.expect(!stage.sees("Paste"));
 }
+
+test "what comes after a command that shows another file is done in it, and the file has its options" {
+    const Row = struct { []const u8, []const u8 };
+    const rows = [_]Row{
+        .{ ":bn | 2", "b = 1\nb = 2\n" },
+        .{ ":e b.py | s/1/5/", "b = 5\nb = 2\n" },
+    };
+    for (rows) |row| {
+        var stage: Stage = undefined;
+        try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 1\nb = 2\n" } });
+        defer stage.deinit();
+        try stage.write(row[0]);
+        try stage.press("enter");
+        try expect_text(stage.model(), row[1]);
+        try testing.expect(stage.model().vim_has_options);
+        // It has the spaces of the file.
+        try stage.write("gg>>");
+        const found = try stage.model().whole_text(gpa);
+        defer gpa.free(found);
+        try testing.expect(std.mem.startsWith(u8, found, "    b"));
+    }
+    var stage: Stage = undefined;
+    try with_vim(&stage, &.{ .{ "main.py", "one = 1\n" }, .{ "b.py", "b = 1\n" }, .{ "c.py", "c = 1\n" } });
+    defer stage.deinit();
+    // The macro goes from a file to the next one, which nobody has seen.
+    try stage.write("qaA # seen");
+    try stage.press("escape");
+    try stage.write(":bn");
+    try stage.press("enter");
+    try stage.write("0q@a");
+    try expect_text(stage.model(), "c = 1\n");
+    try testing.expect(stage.model().vim_has_options);
+}
+
+test "shift with Enter is a new line, and the keys that delete a word or up to the start" {
+    var stage: Stage = undefined;
+    try stage.offline("py", &.{.{ "main.py", "one two three\n" }});
+    defer stage.deinit();
+    try stage.press("ctrl+delete");
+    try expect_text(stage.model(), " two three\n");
+    try stage.press("shift+enter");
+    try expect_text(stage.model(), "\n two three\n");
+}
