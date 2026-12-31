@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .blinky = .{
-            .url = "git+https://github.com/Osmait/blinky#72d89a63a4a6a88aecea897e6f9d1f26d8710817",
-            .hash = "blinky-0.8.0-q3lI9cO1kQCHp6prF-ohaJDCPQidFPwF9TYN5tCnwhpZ",
+            .url = "git+https://github.com/Osmait/blinky#413a47436edfb324a8f4d6e8e01efefe95860b4f",
+            .hash = "blinky-0.8.0-q3lI9bj3kQCOtv6phy96On56IJKmi6yuSUfwVBG9e_KH",
         },
         .gpuzi = .{
             .url = "git+https://github.com/Osmait/gpuzi#89f4657ddc20fefcaff544df04059cdc751f725f",
