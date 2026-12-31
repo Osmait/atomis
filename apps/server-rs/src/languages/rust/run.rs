@@ -677,7 +677,9 @@ fn defines_print_macro(files: &[crate::protocol::ProjectFile]) -> bool {
 mod libtest_line_tests {
     use super::*;
 
-    fn read(text: &str) -> (Vec<(String, TestStatus, Option<String>)>, bool, Option<String>) {
+    type ReadTest = (String, TestStatus, Option<String>);
+
+    fn read(text: &str) -> (Vec<ReadTest>, bool, Option<String>) {
         let mut reader = LibtestReader::default();
         // Cut in the middle of the lines, as a pipe does.
         let mut chars = text.chars().peekable();
@@ -721,7 +723,7 @@ mod libtest_line_tests {
             assert_eq!(tests.len(), 1, "{last:?}");
             assert_eq!((finished, open.as_deref()), (false, Some("b")), "{last:?}");
         }
-        assert_eq!(read("running 2 tests\n").1, false);
+        assert!(!read("running 2 tests\n").1);
     }
 }
 

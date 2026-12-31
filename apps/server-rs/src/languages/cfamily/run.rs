@@ -1828,6 +1828,9 @@ mod session_tests {
         }
     }
 
+    /// Its name, how it ended and what it says.
+    type ShownTest = (String, &'static str, String);
+
     impl Ran {
         fn output(&self) -> String {
             self.events
@@ -1849,7 +1852,7 @@ mod session_tests {
 
         /// Each test with how it ended and what it says, in order; and the
         /// summary's passed and failed.
-        fn tests(&self) -> (Vec<(String, &'static str, String)>, (u32, u32)) {
+        fn tests(&self) -> (Vec<ShownTest>, (u32, u32)) {
             let mut results = Vec::new();
             let mut summary = (0, 0);
             for event in &self.events {

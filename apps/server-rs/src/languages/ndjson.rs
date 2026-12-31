@@ -180,12 +180,8 @@ pub enum RawTestEvent {
         #[serde(default)]
         error: Option<String>,
     },
-    TestSummary {
-        passed: u32,
-        failed: u32,
-        skipped: u32,
-        leaked: u32,
-    },
+    /// The end of a run. Its numbers are of that process alone, so nobody reads them.
+    TestSummary {},
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
