@@ -1328,8 +1328,13 @@ static char *guarded(void) {
 `;
 
 test("C: a char pointer is shown without the program's own memory being touched", (t) => {
-	const source = `#define _DEFAULT_SOURCE
+	// The runtime goes first, so the headers have looked at these names by then.
+	const source = `#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
+#endif
 #include <errno.h>
 #include <stdlib.h>
 ${GUARDED}
