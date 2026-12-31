@@ -650,6 +650,23 @@ fn is_panic_header(line: &str) -> bool {
         })
 }
 
+/// The attributes of the crate's root that say what a warning is, when one
+/// of them makes an error of it: they count in all the modules, and the
+/// instrumenter only reads one file.
+fn crate_lints(files: &[crate::protocol::ProjectFile]) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*#!\[\s*(?:allow|warn|deny|forbid|expect)\s*\([^\]]*\)\s*\]").expect("static regex")
+    });
+    let roots = files.iter().filter(|file| matches!(file.path.as_str(), "main.rs" | "lib.rs"));
+    let found: Vec<&str> = roots.flat_map(|file| re.find_iter(&file.source)).map(|found| found.as_str().trim()).collect();
+    if found.iter().any(|attribute| attribute.contains("deny") || attribute.contains("forbid") || attribute.contains("expect")) {
+        found.join("\n")
+    } else {
+        String::new()
+    }
+}
+
 /// Whether any file of the project may bring a print macro of its own: a
 /// `macro_rules! println`, a `use` that binds a print-family name (`use
 /// custom as println;`, `pub use crate::log::println;`, which a `use
@@ -839,6 +856,7 @@ pub async fn run(
     let _ = reset_generated(&session.root).await;
     let instrumenter = packs::instrumenter_path(Language::Rust);
     let plain_prints = defines_print_macro(&snapshot.files);
+    let lints = crate_lints(&snapshot.files);
     let outcome = instrument_files(
         session,
         snapshot,
@@ -857,6 +875,9 @@ pub async fn run(
                 }
                 if plain_prints {
                     args.push("--plain-prints".to_string());
+                }
+                if !lints.is_empty() && !matches!(path, "main.rs" | "lib.rs") {
+                    args.extend(["--crate-attributes".to_string(), lints.clone()]);
                 }
                 args
             },
@@ -1504,5 +1525,26 @@ fn h_waits() {}
             assert_eq!(run.state, TerminalState::Succeeded, "{source}{}{:?}", run.output, run.diagnostics);
             assert!(run.output.contains("none"), "{source}{}", run.output);
         }
+    }
+
+    /// A probe is a use: with one, the program that `rustc` refuses ran.
+    #[tokio::test]
+    async fn an_unused_name_is_an_error_where_the_program_says_so() {
+        let main = "#![deny(unused_variables)]\nmod other;\nfn main() {\n    let seen = 1; let nobody = 2;\n    for turn in 0..2 { println!(\"{seen}\"); }\n    other::run();\n}\n";
+        let other = "pub fn run() {\n    let here = 1;\n}\n";
+        let run = whole_run(Language::Rust, &[("main.rs", main), ("other.rs", other)]).await;
+        assert_eq!(run.state, TerminalState::CompileError, "{}", run.output);
+        let mut places: Vec<_> = run.diagnostics.iter().map(|d| (d.path.as_deref(), d.line, d.column)).collect();
+        places.sort();
+        let (main_path, other_path) = (Some("src/main.rs"), Some("src/other.rs"));
+        assert_eq!(places, [(main_path, 4, column(main, 4, "nobody")), (main_path, 5, 9), (other_path, 2, 9)]);
+        // Without the attribute it is a warning, and the value is shown.
+        let run = whole_run(Language::Rust, &[("main.rs", &main.replace("deny", "warn")), ("other.rs", other)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        assert_eq!((run.values["nobody"].len(), run.values["here"].len()), (1, 1));
+        // And one that is expected has to be there.
+        let expects = "#![deny(warnings)]\nfn main() {\n    #[expect(unused_variables)]\n    let nobody = 2;\n    println!(\"runs\");\n}\n";
+        let run = whole_run(Language::Rust, &[("main.rs", expects)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
     }
 }

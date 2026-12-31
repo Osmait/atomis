@@ -117,6 +117,8 @@ struct Collector<'a> {
     /// the runtime does I/O, and I/O in a const context is a compile error
     /// injected into perfectly valid user code.
     const_depth: usize,
+    /// Where the names start that rustc refuses because nobody reads them.
+    unused: std::collections::HashSet<usize>,
 }
 
 fn is_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -380,6 +382,7 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         let start = node.for_token.span.start();
         let variable = match Self::local_ident(&node.pat) {
+            Ok(Some(ident)) if self.unused.contains(&ident.ident.span().byte_range().start) => None,
             Ok(Some(ident)) => Some(ident.ident.to_string()),
             _ => None,
         };
@@ -457,6 +460,7 @@ impl<'a, 'ast> Visit<'ast> for Collector<'a> {
             // `let None = f() else { … }`: with an `else` the name is a
             // variant or a constant, and `&None` alone has no type.
             Some(init) if init.diverge.is_some() => Some("pattern"),
+            Some(_) if self.unused.contains(&range.start_byte) => Some("unused variable"),
             Some(_) => None,
         };
         if unsupported.is_some() {
@@ -621,7 +625,16 @@ pub fn instrument(
     file_id: u32,
     entry: bool,
 ) -> Output {
-    instrument_with(source, uri, auto_inspect, manual_ids, file_id, entry, false)
+    instrument_with(source, uri, auto_inspect, manual_ids, file_id, entry, &Crate::default())
+}
+
+/// What a file has to know of the rest of its crate.
+#[derive(Debug, Default)]
+pub struct Crate {
+    pub plain_prints: bool,
+    /// The inner attributes of its root that set lints (`#![deny(unused)]`),
+    /// for a file that is a module of it.
+    pub attributes: String,
 }
 
 const GENERATED_MACROS: [&str; 5] = ["atomis_probe", "atomis_log", "atomis_log_loop", "atomis_print", "atomis_print_loop"];
@@ -829,7 +842,7 @@ pub fn instrument_with(
     manual_ids: &[String],
     file_id: u32,
     entry: bool,
-    plain_prints: bool,
+    around: &Crate,
 ) -> Output {
     // syn strips a BOM before parsing, which would shift every byte offset
     // three bytes off the text we splice into. Strip it ourselves and work
@@ -887,8 +900,8 @@ pub fn instrument_with(
         replacements: Vec::new(),
         // `--plain-prints`: another file may bring a print of its own, or
         // a `std` of its own, which no path here can be proved free of.
-        std_certain: if plain_prints { (false, false) } else { std_paths_certain(&file) },
-        own_macros: if plain_prints {
+        std_certain: if around.plain_prints { (false, false) } else { std_paths_certain(&file) },
+        own_macros: if around.plain_prints {
             LOG_MACROS.iter().map(|name| name.to_string()).collect()
         } else {
             own_print_macros(&file)
@@ -897,6 +910,7 @@ pub fn instrument_with(
         loop_counter: 0,
         test_depth: 0,
         const_depth: 0,
+        unused: crate::unused::refused(&file, source, &around.attributes),
     };
     collector.visit_file(&file);
     if entry {
@@ -1370,10 +1384,11 @@ mod tests {
         assert!(generated.contains("crate::atomis_print!("), "{generated}");
         // The server's project-wide check, which a `std::` path honours
         // too: another file may bind `std` where a glob brings it here.
-        let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        let plain = Crate { plain_prints: true, ..Crate::default() };
+        let generated = instrument_with(source, "file:///main.rs", true, &[], 1, true, &plain).generated.unwrap();
         assert!(!generated.contains("atomis_print"), "{generated}");
         let qualified = "fn main() {\n    std::println!(\"x\");\n    ::std::println!(\"y\");\n}\n";
-        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, true).generated.unwrap();
+        let generated = instrument_with(qualified, "file:///main.rs", true, &[], 1, true, &plain).generated.unwrap();
         assert!(!generated.contains("atomis_print"), "{generated}");
         // A glob that may bring a `std` leaves `std::` uncertain; `::std`
         // is still the extern crate.
