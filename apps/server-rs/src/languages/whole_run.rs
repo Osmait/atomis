@@ -20,6 +20,8 @@ pub(crate) struct WholeRun {
     pub output: String,
     /// The line of the source each piece of output is given to.
     pub printed: Vec<(String, Option<(String, u32)>)>,
+    /// The same pieces, with the value of the loop that printed them.
+    pub loops: Vec<(String, Option<String>)>,
     pub diagnostics: Vec<AppDiagnostic>,
     pub catalog: Vec<TestCase>,
     /// The id, name, status and message of each test result, in order.
@@ -86,6 +88,7 @@ pub(crate) async fn whole_run_with(language: Language, files: &[(&str, &str)], s
         state: outcome.terminal_state,
         output: String::new(),
         printed: Vec::new(),
+        loops: Vec::new(),
         diagnostics: Vec::new(),
         catalog: Vec::new(),
         tests: Vec::new(),
@@ -96,6 +99,8 @@ pub(crate) async fn whole_run_with(language: Language, files: &[(&str, &str)], s
         match event {
             RunnerEvent::Output { chunk, source_location, .. } => {
                 run.output.push_str(&chunk);
+                let value = source_location.as_ref().and_then(|at| at.loop_info.as_ref()).map(|info| info.value.clone());
+                run.loops.push((chunk.trim_end().to_string(), value));
                 run.printed.push((chunk, source_location.map(|at| (at.path.unwrap_or_default(), at.line))));
             }
             RunnerEvent::Diagnostic { diagnostics, .. } => run.diagnostics.extend(diagnostics),

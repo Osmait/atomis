@@ -784,7 +784,7 @@ mod diagnostic_tests {
 #[cfg(test)]
 mod whole_run_tests {
     use crate::languages::runtime::TerminalState;
-    use crate::languages::whole_run::whole_run;
+    use crate::languages::whole_run::{column, whole_run};
     use crate::protocol::{Language, TestStatus};
 
     #[tokio::test]
@@ -848,5 +848,34 @@ func TestLast(t *testing.T) { t.Skip("later") }
         assert_eq!(run.summary, Some((0, 2, 0)), "{:#?}", run.tests);
         assert!(run.test("TestB").1.starts_with("not run"), "{:#?}", run.tests);
         assert!(run.output.contains("no tests today"), "{}", run.output);
+    }
+
+    /// A probe is a use: with one, the compiler took `x` for a used variable
+    /// and the program ran.
+    #[tokio::test]
+    async fn a_variable_that_nobody_uses_is_an_error() {
+        let source = "package main\n\nimport \"fmt\"\n\nfunc compute() int { return 2 }\n\nfunc main() {\n\tused := 1\n\tx := used; y := compute()\n\ty = 3\n\tfor i := range 2 {\n\t\tfmt.Println(\"a\")\n\t}\n}\n";
+        let run = whole_run(Language::Go, &[("main.go", source)]).await;
+        assert_eq!(run.state, TerminalState::CompileError, "{}", run.output);
+        let said: Vec<_> = run.diagnostics.iter().map(|d| (d.path.as_deref(), d.line, d.column, d.message.as_str())).collect();
+        let path = Some("src/main.go");
+        assert_eq!(
+            said,
+            [
+                (path, 9, 2, "declared and not used: x"),
+                (path, 9, column(source, 9, "y :="), "declared and not used: y"),
+                (path, 11, 6, "declared and not used: i"),
+            ]
+        );
+    }
+
+    /// The value beside a line that a loop prints is the one of the loop.
+    #[tokio::test]
+    async fn a_variable_with_the_name_of_the_loops_one_is_not_its_value() {
+        let source = "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfor i := range 2 {\n\t\tfmt.Println(\"one\", i)\n\t\ti := \"shadow\"\n\t\tfmt.Println(\"two\", i)\n\t}\n\tfor k := range 2 {\n\t\tk := k\n\t\tfmt.Println(k)\n\t}\n}\n";
+        let run = whole_run(Language::Go, &[("main.go", source)]).await;
+        assert_eq!(run.state, TerminalState::Succeeded, "{}", run.output);
+        let loops: Vec<_> = run.loops.iter().map(|(line, value)| (line.as_str(), value.as_deref())).collect();
+        assert_eq!(loops, [("one 0", Some("0")), ("two shadow", None), ("one 1", Some("1")), ("two shadow", None), ("0", Some("0")), ("1", Some("1"))]);
     }
 }
