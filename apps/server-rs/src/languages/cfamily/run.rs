@@ -2157,6 +2157,7 @@ mod session_tests {
                     ("test_a", "passed"), ("test_b", "failed"), ("test_c", "passed"), ("test_d", "failed"),
                     ("test_e", "failed"), ("test_f", "passed"), ("test_g", "failed"),
                 ],
+                "{results:?}",
             );
             assert_eq!(summary, (3, 4));
             assert!(results[1].2.contains("1 == 2"), "{:?}", results[1]);
