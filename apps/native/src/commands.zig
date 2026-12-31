@@ -60,6 +60,7 @@ pub const list = [_]Command{
     order("Close the other files", .close_others, ""),
     order("Go to file", .palette, "ctrl+k"),
     order("Go to line", .quick_line, "ctrl+g"),
+    order("Search in all the files", .quick_text, "ctrl+shift+f"),
     order("Go to symbol in file", .quick_symbol, "ctrl+shift+o"),
     order("Go to symbol in project", .project_symbol, ""),
     order("Go back", .go_back, "alt+left"),

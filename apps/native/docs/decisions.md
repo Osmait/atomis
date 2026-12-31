@@ -108,3 +108,7 @@ What Atomis does not have, and somebody missed here.
     They are read in a thread. Only texts up to 1 MiB come in, and never over a file that is there. What stays out is
     said. `Show in Finder`, or `Show in folder` on Linux, is for the files of a workspace: the ones of a scratch session
     go away with it.
+39. **`Ctrl+Shift+F`, or `%` in the box of the files, searches a text in all the files** of the session, which are in
+    memory. It is found as it is written, but the capitals of a to z are the same as their small letters. Each line is
+    one row, only the first 200 are listed, and the box says how many there are. In 8 MiB, which is the most that a
+    project may have, a letter takes 14 ms at worst.

@@ -32,6 +32,7 @@ pub const menus: gpuzi.AppMenus = .{ .bar = &.{
     } },
     .{ .title = "View", .items = &.{
         .of("Go to File…", Order.palette),
+        .of("Search in Files…", Order.quick_text),
         .of("Commands…", Order.quick_command),
         .line,
         .of("Files", Order.tree),

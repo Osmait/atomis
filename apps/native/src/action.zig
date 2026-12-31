@@ -94,6 +94,7 @@ pub const Order = enum {
     find_scope,
     quick_line,
     quick_command,
+    quick_text,
     quick_symbol,
     project_symbol,
     problems,
@@ -143,17 +144,18 @@ const of_text = gpuzi.shortcuts(Action, .{
 /// A sign that needs shift comes without it, as `{` and `+`. The ones of Vim go first, and the text
 /// answers them only while it has its keys.
 const of_window = gpuzi.shortcuts(Order, .{
-    .{ "ctrl+s", .format },             .{ "ctrl+f", .find },                .{ "ctrl+h", .replace },               .{ "f3", .find_next },
-    .{ "shift+f3", .find_previous },    .{ "ctrl+alt+enter", .replace_all }, .{ "alt+c", .find_case },              .{ "alt+w", .find_word },
-    .{ "alt+r", .find_regex },          .{ "alt+l", .find_scope },           .{ "ctrl+p", .palette },               .{ "ctrl+g", .quick_line },
-    .{ "ctrl+tab", .next_file },        .{ "ctrl+page_down", .next_file },   .{ "ctrl+shift+tab", .previous_file }, .{ "ctrl+page_up", .previous_file },
-    .{ "ctrl+w", .close_file },         .{ "alt+left", .go_back },           .{ "ctrl+shift+p", .quick_command },   .{ "f1", .quick_command },
-    .{ "ctrl+shift+o", .quick_symbol }, .{ "ctrl+shift+m", .problems },      .{ "shift+f12", .references },         .{ "alt+enter", .fixes },
-    .{ "f2", .rename },                 .{ "alt+shift+f", .format },         .{ "ctrl+enter", .run },               .{ "ctrl+.", .zen },
-    .{ "ctrl+b", .tree },               .{ "ctrl+j", .terminal },            .{ "ctrl+k", .palette },               .{ "ctrl+t", .tests },
-    .{ "ctrl+,", .settings },           .{ "ctrl+1", .format_dec },          .{ "ctrl+2", .format_hex },            .{ "ctrl+3", .format_bin },
-    .{ "ctrl+4", .format_oct },         .{ "ctrl+5", .format_chr },          .{ "ctrl+n", .new_file },              .{ "ctrl+o", .workspaces },
-    .{ "ctrl++", .larger },             .{ "ctrl+=", .larger },              .{ "ctrl+-", .smaller },               .{ "ctrl+0", .usual_size },
+    .{ "ctrl+s", .format },           .{ "ctrl+f", .find },                .{ "ctrl+h", .replace },               .{ "f3", .find_next },
+    .{ "shift+f3", .find_previous },  .{ "ctrl+alt+enter", .replace_all }, .{ "alt+c", .find_case },              .{ "alt+w", .find_word },
+    .{ "alt+r", .find_regex },        .{ "alt+l", .find_scope },           .{ "ctrl+p", .palette },               .{ "ctrl+g", .quick_line },
+    .{ "ctrl+tab", .next_file },      .{ "ctrl+page_down", .next_file },   .{ "ctrl+shift+tab", .previous_file }, .{ "ctrl+page_up", .previous_file },
+    .{ "ctrl+w", .close_file },       .{ "alt+left", .go_back },           .{ "ctrl+shift+p", .quick_command },   .{ "f1", .quick_command },
+    .{ "ctrl+shift+f", .quick_text }, .{ "ctrl+shift+o", .quick_symbol },  .{ "ctrl+shift+m", .problems },        .{ "shift+f12", .references },
+    .{ "alt+enter", .fixes },         .{ "f2", .rename },                  .{ "alt+shift+f", .format },           .{ "ctrl+enter", .run },
+    .{ "ctrl+.", .zen },              .{ "ctrl+b", .tree },                .{ "ctrl+j", .terminal },              .{ "ctrl+k", .palette },
+    .{ "ctrl+t", .tests },            .{ "ctrl+,", .settings },            .{ "ctrl+1", .format_dec },            .{ "ctrl+2", .format_hex },
+    .{ "ctrl+3", .format_bin },       .{ "ctrl+4", .format_oct },          .{ "ctrl+5", .format_chr },            .{ "ctrl+n", .new_file },
+    .{ "ctrl+o", .workspaces },       .{ "ctrl++", .larger },              .{ "ctrl+=", .larger },                .{ "ctrl+-", .smaller },
+    .{ "ctrl+0", .usual_size },
 });
 
 /// On a Mac the usual key is command, and control is of Vim and of a few keys that are the same

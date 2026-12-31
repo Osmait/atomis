@@ -9,12 +9,15 @@ const look = @import("look.zig");
 const paths = @import("paths.zig");
 const icons = @import("icons.zig");
 const ui = @import("ui.zig");
+const output = @import("output.zig");
 const wire = @import("wire.zig");
 const Files = @import("files.zig").Files;
 const Shown = @import("shown.zig").Shown;
 
 pub const rows_max = 12;
 pub const bytes_max = 256;
+/// Of the lines that a search in all the files gives. The box says how many there are.
+pub const lines_max = 200;
 const row_key = 1 << 20;
 
 pub const Kind = enum {
@@ -23,6 +26,7 @@ pub const Kind = enum {
     commands,
     symbols,
     project_symbols,
+    text,
     problems,
     references,
     fixes,
@@ -35,6 +39,7 @@ pub const Kind = enum {
             .commands => ">",
             .symbols => "@",
             .project_symbols => "#",
+            .text => "%",
             else => "",
         };
     }
@@ -44,7 +49,7 @@ pub const Kind = enum {
     }
 
     fn of(written: []const u8) Kind {
-        const signed = [_]Kind{ .line, .commands, .symbols, .project_symbols };
+        const signed = [_]Kind{ .line, .commands, .symbols, .project_symbols, .text };
         for (signed) |kind| if (std.mem.startsWith(u8, written, kind.sign())) return kind;
         return .files;
     }
@@ -57,6 +62,7 @@ pub const Kind = enum {
             .commands => "command",
             .symbols => "symbol of this file",
             .project_symbols => "symbol of the workspace",
+            .text => "text in all the files",
             .problems => "problems",
             .references => "references",
             .fixes => "fix or refactor",
@@ -66,8 +72,8 @@ pub const Kind = enum {
 
     fn footer(kind: Kind) []const u8 {
         return switch (kind) {
-            .files => action_zig.shown("↵ open · Ctrl+↵ open and run · : line · @ symbol · esc close"),
-            .line, .symbols, .project_symbols, .problems, .references => "↵ go · esc close",
+            .files => action_zig.shown("↵ open · Ctrl+↵ open and run · : line · @ symbol · % text · esc close"),
+            .line, .symbols, .project_symbols, .text, .problems, .references => "↵ go · esc close",
             .commands => "↵ run · esc close",
             .fixes => "↵ apply · esc close",
             .name => "↵ rename · esc close",
@@ -89,7 +95,8 @@ pub const Goes = union(enum) {
     fix: []const u8,
 };
 
-pub const Row = struct { label: []const u8, detail: []const u8 = "", goes: Goes };
+/// `mark` is the part of the label that somebody looked for.
+pub const Row = struct { label: []const u8, detail: []const u8 = "", mark: [2]u32 = .{ 0, 0 }, goes: Goes };
 
 const Found = struct { row: u32, score: i32 };
 
@@ -104,6 +111,9 @@ pub const Quick = struct {
     /// The ones that go with what is written, and the best first.
     found: std.ArrayList(Found) = .empty,
     selected: u32 = 0,
+    /// How many lines have the text, also without a row.
+    lines: u32 = 0,
+    is_blank: bool = true,
 
     pub fn open(quick: *Quick, gpa: std.mem.Allocator, kind: Kind) void {
         quick.close();
@@ -132,6 +142,7 @@ pub const Quick = struct {
         quick.rows = .empty;
         quick.found = .empty;
         quick.selected = 0;
+        quick.lines = 0;
         quick.is_waiting = false;
         _ = quick.memory.?.reset(.retain_capacity);
     }
@@ -165,6 +176,56 @@ pub const Quick = struct {
         }
     }
 
+    /// The lines of `files` that have what is written, as it is. Only the capitals of a to z are the
+    /// same as their small letters.
+    pub fn search(quick: *Quick, files: anytype, written: []const u8) !void {
+        quick.clear();
+        const letters = written[@min(quick.kind.sign().len, written.len)..];
+        if (letters.len == 0) return;
+        const memory = quick.memory.?.allocator();
+        for (files) |*file| {
+            const text: []const u8 = file.source;
+            var own_path: ?[]const u8 = null;
+            var line: u64 = 0;
+            var counted: usize = 0;
+            var at: usize = 0;
+            while (std.ascii.findIgnoreCasePos(text, at, letters)) |found| {
+                line += std.mem.countScalar(u8, text[counted..found], '\n');
+                counted = found;
+                const start = if (std.mem.findScalarLast(u8, text[0..found], '\n')) |before| before + 1 else 0;
+                const end = std.mem.findScalarPos(u8, text, found, '\n') orelse text.len;
+                at = end;
+                quick.lines += 1;
+                if (quick.rows.items.len == lines_max) continue;
+                const path = own_path orelse try memory.dupe(u8, file.path);
+                own_path = path;
+                var row = try row_of(memory, text[start..end], found - start, letters.len);
+                row.detail = try std.fmt.allocPrint(memory, "{s}:{d}", .{ path, line + 1 });
+                row.goes = .{ .spot = .{ .path = path, .line = line, .column = found - start, .encoding = c.BLK_ENCODING_UTF8 } };
+                try quick.rows.append(memory, row);
+            }
+        }
+    }
+
+    /// Without the spaces at the start, and near what was found when the line is long.
+    fn row_of(memory: std.mem.Allocator, line: []const u8, found: usize, size: usize) !Row {
+        const near = 24;
+        const seen_max = 160;
+        var start = @min(line.len - std.mem.trimStart(u8, line, " \t").len, found);
+        const is_cut = found - start > 2 * near;
+        if (is_cut) start = found - near;
+        while (start < found and line[start] & 0xc0 == 0x80) start += 1;
+        var end = @min(line.len, @max(start + seen_max, found + size));
+        while (end < line.len and line[end] & 0xc0 == 0x80) end += 1;
+        const sign: []const u8 = if (is_cut) "…" else "";
+        const label = try std.mem.concat(memory, u8, &.{ sign, line[start..end] });
+        for (label) |*letter| if (letter.* < ' ') {
+            letter.* = ' ';
+        };
+        const first: u32 = @intCast(sign.len + found - start);
+        return .{ .label = label, .mark = .{ first, first + @as(u32, @intCast(size)) }, .goes = undefined };
+    }
+
     /// Copies the texts.
     pub fn give(quick: *Quick, rows: []const Row) !void {
         quick.clear();
@@ -188,7 +249,8 @@ pub const Quick = struct {
         quick.found.clearRetainingCapacity();
         const letters = std.mem.trim(u8, written[@min(quick.kind.sign().len, written.len)..], " ");
         // The server looks for the ones of the project with its own rules.
-        const is_whole = letters.len == 0 or quick.kind == .project_symbols;
+        quick.is_blank = letters.len == 0;
+        const is_whole = letters.len == 0 or quick.kind == .project_symbols or quick.kind == .text;
         const memory = quick.memory.?.allocator();
         quick.offer_new(memory, letters) catch {};
         quick.found.ensureTotalCapacity(memory, quick.rows.items.len) catch return;
@@ -262,13 +324,23 @@ pub const Quick = struct {
                 try add_row(context, builder, quick.rows.items[found.row], @intCast(index), index == quick.selected);
             }
             builder.close();
-        } else if (quick.kind != .name and quick.kind != .line and !quick.is_waiting) {
+        } else if (quick.kind != .name and quick.kind != .line and !quick.is_waiting and !(quick.kind == .text and quick.is_blank)) {
             try builder.leaf(.{ .style = .{ .padding = ui.edges(10, 14) }, .text = .{ .bytes = "nothing matches", .style = look.words(12, p.dim) } });
         }
         try builder.leaf(.{ .fill = p.surface0, .style = .{ .height = .{ .points = 1 } } });
-        try builder.leaf(.{ .style = .{ .padding = ui.edges(7, 14) }, .text = .{ .bytes = quick.kind.footer(), .style = look.words(11, p.dim) } });
+        var room: [120]u8 = undefined;
+        try builder.leaf(.{ .style = .{ .padding = ui.edges(7, 14) }, .text = .{ .bytes = quick.footer(&room), .style = look.words(11, p.dim) } });
         builder.close();
         builder.close();
+    }
+
+    fn footer(quick: *const Quick, room: *[120]u8) []const u8 {
+        const own = quick.kind.footer();
+        if (quick.lines == 0) return own;
+        var digits: [26]u8 = undefined;
+        const count = output.with_commas(&digits, quick.lines);
+        const first = if (quick.lines > lines_max) std.fmt.comptimePrint("the first {d} of ", .{lines_max}) else "";
+        return std.fmt.bufPrint(room, "{s}{s} {s} · {s}", .{ first, count, if (quick.lines == 1) "line" else "lines", own }) catch own;
     }
 
     fn add_row(context: anytype, builder: *gpuzi.Builder, row: Row, at: u32, is_selected: bool) !void {
@@ -288,7 +360,14 @@ pub const Quick = struct {
             .create => try icons.add(builder, .file_plus, 14, p.mauve),
             else => {},
         }
-        try ui.text_that_fills(builder, row.label, look.words(13, if (is_selected) p.text else p.subtext));
+        var style = ui.fills;
+        style.min_height = .auto;
+        const marks: []const gpuzi.Text.Part = &.{.{ .start = row.mark[0], .end = row.mark[1], .color = p.mauve }};
+        try builder.leaf(.{ .style = style, .text = .{
+            .bytes = row.label,
+            .style = look.cut(look.words(13, if (is_selected) p.text else p.subtext)),
+            .parts = if (row.mark[1] > 0) marks else &.{},
+        } });
         if (row.detail.len > 0) try ui.text(builder, row.detail, look.words(11, p.dim));
         builder.close();
     }
@@ -336,6 +415,42 @@ fn score_from(name: []const u8, written: []const u8, start: usize) ?i32 {
 fn is_edge(before: u8, letter: u8) bool {
     if (!std.ascii.isAlphanumeric(before)) return true;
     return std.ascii.isLower(before) and std.ascii.isUpper(letter);
+}
+
+test "a text is found in all the files, once in each line, and only the first lines are seen" {
+    const gpa = std.testing.allocator;
+    const Source = struct { path: []const u8, source: []const u8 };
+    var quick: Quick = .{};
+    quick.open(gpa, .text);
+    defer quick.close();
+    const long = @as([]const u8, &@as([99]u8, @splat('x'))) ++ "ñtotal" ++ @as([]const u8, &@as([300]u8, @splat('y')));
+    const files = [_]Source{
+        .{ .path = "main.py", .source = "total = 1\n\n\tprint(TOTAL, total)\r\nlast" },
+        .{ .path = "lib/a.py", .source = long },
+    };
+    try quick.search(&files, "%total");
+    quick.ask("%total");
+    try std.testing.expectEqual(3, quick.lines);
+    try std.testing.expectEqual(3, quick.found.items.len);
+    const rows = quick.rows.items;
+    try std.testing.expectEqualStrings("print(TOTAL, total) ", rows[1].label);
+    try std.testing.expectEqualStrings("main.py:3", rows[1].detail);
+    try std.testing.expectEqualDeep(Spot{ .path = "main.py", .line = 2, .column = 7, .encoding = c.BLK_ENCODING_UTF8 }, rows[1].goes.spot);
+    for (rows) |row| try std.testing.expect(std.ascii.eqlIgnoreCase(row.label[row.mark[0]..row.mark[1]], "total"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(rows[2].label) and std.mem.startsWith(u8, rows[2].label, "…x"));
+    try std.testing.expect(rows[2].label.len < 200);
+    // Spaces count, and nothing written finds nothing.
+    try quick.search(&files, "%total =");
+    try std.testing.expectEqual(1, quick.lines);
+    try quick.search(&files, "%");
+    try std.testing.expectEqual(0, quick.lines);
+    const many = try gpa.alloc(u8, 2 * 1234);
+    defer gpa.free(many);
+    for (many, 0..) |*letter, index| letter.* = if (index % 2 == 0) 'a' else '\n';
+    try quick.search(&[_]Source{.{ .path = "a", .source = many }}, "%A");
+    try std.testing.expectEqual(lines_max, quick.rows.items.len);
+    var room: [120]u8 = undefined;
+    try std.testing.expectEqualStrings("the first 200 of 1,234 lines · ↵ go · esc close", quick.footer(&room));
 }
 
 test "a name that is not there can be a new file, after the ones that look like it" {

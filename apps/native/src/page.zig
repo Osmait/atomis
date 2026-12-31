@@ -596,6 +596,7 @@ pub const Page = struct {
             },
             .quick_line => page.open_quick(context, .line),
             .quick_command => page.open_quick(context, .commands),
+            .quick_text => page.open_quick(context, .text),
             .quick_symbol => page.open_quick(context, .symbols),
             .project_symbol => page.open_quick(context, .project_symbols),
             .problems => page.open_quick(context, .problems),
@@ -2127,7 +2128,11 @@ pub const Page = struct {
         const quick = &page.data.quick;
         quick.open(page.data.files.gpa, kind);
         var room: [quick_zig.bytes_max]u8 = undefined;
-        const text = if (kind == .name) page.name_at_cursor(&room) else kind.sign();
+        const text = switch (kind) {
+            .name => page.name_at_cursor(&room),
+            .text => page.selected_text(&room),
+            else => kind.sign(),
+        };
         {
             var field = context.lease(page.state.fields.quick) orelse return;
             defer field.release();
@@ -2137,6 +2142,22 @@ pub const Page = struct {
         }
         page.go_to_box(context, page.state.fields.quick);
         page.fill_quick(text);
+    }
+
+    /// What is selected in one line, to look for it in all the files, after the sign of that list.
+    fn selected_text(page: *Page, room: *[quick_zig.bytes_max]u8) []const u8 {
+        const model = page.model_of();
+        const sign = quick_zig.Kind.text.sign();
+        @memcpy(room[0..sign.len], sign);
+        const first = model.selected()[0];
+        const start = @min(first.anchor, first.cursor);
+        const size = @max(first.anchor, first.cursor) - start;
+        const rest = room[sign.len..];
+        var count: u64 = 0;
+        const text = c.blk_document_text(model.document);
+        if (size > rest.len or c.blk_text_read(text, start, rest.ptr, size, &count) != c.BLK_OK) return sign;
+        if (std.mem.findAny(u8, rest[0..count], "\r\n") != null) return sign;
+        return room[0 .. sign.len + count];
     }
 
     fn name_at_cursor(page: *Page, room: []u8) []const u8 {
@@ -2156,7 +2177,12 @@ pub const Page = struct {
         const quick = &page.data.quick;
         const work = &page.data.files.work;
         const model = page.model_of();
-        quick.fill(page.data.files, page.data.shown) catch |failure| page.say("Cannot make the list: {t}", .{failure});
+        if (quick.kind == .text) {
+            const files = page.data.files;
+            // What was written a moment ago is searched too.
+            files.send(true);
+            if (files.client.session) |*session| quick.search(session.files.items, letters) catch |failure| page.say("Cannot search: {t}", .{failure});
+        } else quick.fill(page.data.files, page.data.shown) catch |failure| page.say("Cannot make the list: {t}", .{failure});
         quick.is_waiting = switch (quick.kind) {
             .symbols => work.ask_symbols(model),
             .project_symbols => work.ask_project_symbols(model, letters[@min(1, letters.len)..]),
@@ -2195,7 +2221,7 @@ pub const Page = struct {
         const text = context.read(page.state.fields.quick).?.text();
         const is_other = quick.turn(text);
         // The server finds the ones of the project, for each letter.
-        if (is_other or quick.kind == .project_symbols) page.fill_quick(text) else quick.ask(text);
+        if (is_other or quick.kind == .project_symbols or quick.kind == .text) page.fill_quick(text) else quick.ask(text);
     }
 
     pub fn submit_quick(page: *Page, context: *Context) void {

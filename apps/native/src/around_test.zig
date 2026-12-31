@@ -254,6 +254,41 @@ test "a folder gets another name with all that it has, and goes away whole" {
     try testing.expectEqualStrings("main.py", stage.files.current().path);
 }
 
+test "a text is searched in all the files, as they are now" {
+    var stage: Stage = undefined;
+    var many: [2 * 250]u8 = undefined;
+    for (&many, 0..) |*letter, index| letter.* = if (index % 2 == 0) 'q' else '\n';
+    try stage.offline("py", &.{ .{ "main.py", "one = 1\n" }, .{ "lib/a.py", "x = 2\n    Total = x\n" }, .{ "many.txt", &many } });
+    defer stage.deinit();
+    try stage.write("total = 0 ");
+    try stage.press("primary+shift+f");
+    try testing.expect(!stage.sees("nothing matches"));
+    try stage.write("total");
+    try stage.expect_seen("total = 0 one = 1 main.py:1");
+    try stage.expect_seen("Total = x lib/a.py:2");
+    try stage.expect_seen("2 lines · ↵ go · esc close");
+    try stage.press("down");
+    try stage.press("enter");
+    try stage.expect_seen("tab lib/a.py");
+    const place = stage.model().cursor_position();
+    try testing.expectEqual(1, place.line);
+    try testing.expectEqual(4, place.column);
+    // From the box of the files too, and it says how many it does not show.
+    try stage.press("primary+k");
+    try stage.write("%q");
+    try stage.expect_seen("the first 200 of 250 lines · ↵ go · esc close");
+    try stage.write("nowhere");
+    try stage.expect_seen("nothing matches");
+    try stage.press("escape");
+    // What is selected is what it looks for.
+    try stage.press("shift+right");
+    try stage.press("shift+right");
+    try stage.press("shift+right");
+    try stage.press("primary+shift+f");
+    try stage.expect_seen("Total = x lib/a.py:2");
+    try stage.expect_seen("2 lines · ↵ go · esc close");
+}
+
 test "files of the computer fall in a folder of the tree, or beside the entry" {
     var own = testing.tmpDir(.{});
     defer own.cleanup();
